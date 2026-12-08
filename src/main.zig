@@ -235,7 +235,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (argv.len < 2) return usage();
         const a1 = std.mem.sliceTo(argv[1], 0);
         if (std.mem.eql(u8, a1, "--version")) {
-            util.out("cmdbox 0.3.0\n");
+            util.out("cmdbox 0.4.0\n");
             return 0;
         }
         if (std.mem.eql(u8, a1, "--list") or std.mem.eql(u8, a1, "-l")) {
@@ -254,7 +254,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         };
         util.setProcName(a1);
         util.applet_name = a1;
-        return run(sliceArgs(argv[2..]));
+        return runApplet(a1, run, sliceArgs(argv[2..]));
     }
 
     // invoked via symlink / argv[0]
@@ -263,10 +263,23 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     if (findApplet(self_name)) |run| {
         util.applet_name = self_name;
-        return run(sliceArgs(argv[1..]));
+        return runApplet(self_name, run, sliceArgs(argv[1..]));
     }
     util.errf("{s}: applet not found\n", .{self_name});
     return 127;
+}
+
+// simple filter applets: no fork/exec/exit, no direct fd 1 access, not interactive
+const buffered_applets = [_][]const u8{ "cut", "grep", "wc", "tac", "rev", "nl", "fold", "paste", "comm", "expand", "unexpand", "sort", "head", "base64", "md5sum", "sha256sum" };
+
+fn runApplet(name: []const u8, run: *const fn (args: []const []const u8) u8, args: []const []const u8) u8 {
+    for (buffered_applets) |n| if (std.mem.eql(u8, n, name)) {
+        util.buffered = true;
+        const rc = run(args);
+        util.flush();
+        return rc;
+    };
+    return run(args);
 }
 
 fn sliceArgs(argv: []const [*:0]const u8) []const []const u8 {

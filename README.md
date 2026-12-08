@@ -126,7 +126,7 @@ HTTPS uses the system PEM CA bundle or `--ca-certificate`, without an external d
 
 All 68 implemented legacy command paths replace the existing commands.
 If GNU or other packages also own these paths, RPM requires explicit file replacement.
-Check the transaction with `rpm -Uvh --test --replacefiles rpmbuild/RPMS/x86_64/cmdbox-0.3.0-b3.x86_64.rpm`.
+Check the transaction with `rpm -Uvh --test --replacefiles rpmbuild/RPMS/x86_64/cmdbox-0.4.0-b1.x86_64.rpm`.
 `make rpm` builds packages without installing them.
 
 Legacy command paths follow the reference package `busybox-1.22.1-b2.i686`:

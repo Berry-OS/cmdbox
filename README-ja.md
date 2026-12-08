@@ -124,7 +124,7 @@ Zig実装のHTTP/HTTPSにより`Provides: wget`も提供します。外部のダ
 HTTPSの検証にはシステムのPEM CA bundleまたは`--ca-certificate`を使用します。
 対応済み68コマンドは旧BusyBoxの所有パスに配置し、既存コマンドを置き換えます。
 旧BusyBoxに加えてGNU等も同じパスを所有している環境では、RPMのファイル置換指定が必要です。
-事前検査は`rpm -Uvh --test --replacefiles rpmbuild/RPMS/x86_64/cmdbox-0.3.0-b3.x86_64.rpm`で行えます。
+事前検査は`rpm -Uvh --test --replacefiles rpmbuild/RPMS/x86_64/cmdbox-0.4.0-b1.x86_64.rpm`で行えます。
 `make rpm`はパッケージ作成だけを行い、インストールはしません。
 
 | 配置 | リンク先 |

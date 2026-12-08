@@ -36,8 +36,8 @@
 %endif
 
 Name: cmdbox
-Version: 0.3.0
-Release: b3
+Version: 0.4.0
+Release: b1
 Summary: Small static Zig multi-call Unix utilities
 License: MPL-2.0 AND MIT
 Source0: %{name}-%{version}.tar.bz2
@@ -133,6 +133,9 @@ python3 tests/wget_compat.py rpm-out/bin/cmdbox
 
 
 %changelog
+* Tue Dec 08 2026 Yuichiro Nakada <berry@berry-lab.net> - 0.4.0-b1
+- Bump cmdbox version to 0.4.0.
+
 * Mon Nov 16 2026 Yuichiro Nakada <berry@berry-lab.net> - 0.3.0-b3
 - Build for the host architecture by default; ELF32 on x86_64 is killed by
   SystemCallArchitectures=native in systemd units.
