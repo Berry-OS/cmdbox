@@ -35,7 +35,7 @@ const Options = struct {
     logfile: ?[]const u8 = null,
     append_log: bool = false,
 };
-const Url = struct {
+pub const Url = struct {
     https: bool,
     host: []const u8,
     port: u16,
@@ -43,7 +43,7 @@ const Url = struct {
     authority: []const u8,
     user: ?[]const u8 = null,
     password: ?[]const u8 = null,
-    fn parse(value: []const u8) !Url {
+    pub fn parse(value: []const u8) !Url {
         for (value) |byte| if (byte < 32 or byte == 127) return error.InvalidUrl;
         const https = std.mem.startsWith(u8, value, "https://");
         const start: usize = if (https) 8 else if (std.mem.startsWith(u8, value, "http://")) 7 else return error.UnsupportedScheme;
@@ -83,7 +83,7 @@ const Url = struct {
         }
         return .{ .https = https, .host = host, .port = port, .path = escaped.items, .authority = authority, .user = user, .password = password };
     }
-    fn resolve(self: Url, location: []const u8) ![]const u8 {
+    pub fn resolve(self: Url, location: []const u8) ![]const u8 {
         const scheme = if (self.https) "https" else "http";
         if (std.mem.startsWith(u8, location, "http://") or std.mem.startsWith(u8, location, "https://")) return u.alloc.dupe(u8, location);
         if (std.mem.startsWith(u8, location, "//")) return std.fmt.allocPrint(u.alloc, "{s}:{s}", .{ scheme, location });
@@ -98,7 +98,7 @@ const Url = struct {
 fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
-fn percent(text: []const u8) ![]const u8 {
+pub fn percent(text: []const u8) ![]const u8 {
     var output = std.ArrayList(u8).empty;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -113,7 +113,7 @@ fn percent(text: []const u8) ![]const u8 {
     }
     return output.items;
 }
-fn auth(user: []const u8, password: []const u8) ![]const u8 {
+pub fn auth(user: []const u8, password: []const u8) ![]const u8 {
     const text = try std.fmt.allocPrint(u.alloc, "{s}:{s}", .{ user, password });
     const output = try u.alloc.alloc(u8, std.base64.standard.Encoder.calcSize(text.len));
     return std.base64.standard.Encoder.encode(output, text);
@@ -147,8 +147,8 @@ fn proxyFor(url: Url, opts: Options) !?Url {
     }
     return null;
 }
-const Response = struct { status: u16, length: ?u64 = null, chunked: bool = false, location: ?[]const u8 = null, range: ?[]const u8 = null, filename: ?[]const u8 = null, raw: []const u8 = "" };
-fn line(reader: *Reader) ![]const u8 {
+pub const Response = struct { status: u16, length: ?u64 = null, chunked: bool = false, location: ?[]const u8 = null, range: ?[]const u8 = null, filename: ?[]const u8 = null, raw: []const u8 = "" };
+pub fn line(reader: *Reader) ![]const u8 {
     const text = try reader.takeDelimiterInclusive('\n');
     return std.mem.trimEnd(u8, text[0 .. text.len - 1], "\r");
 }
@@ -207,7 +207,7 @@ fn writeBody(reader: *Reader, file: u.File, count: ?u64) !void {
         if (remaining) |*n| n.* -= got;
     }
 }
-fn body(reader: *Reader, file: u.File, response: Response) !void {
+pub fn body(reader: *Reader, file: u.File, response: Response) !void {
     if (response.chunked) {
         while (true) {
             const header = try line(reader);

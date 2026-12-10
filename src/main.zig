@@ -206,6 +206,7 @@ pub const applets = [_]Applet{
     // network
     a("ping", @import("nettools2.zig").ping),
     a("wget", net.wget),
+    a("curl", net.curl),
     a("nslookup", @import("nettools2.zig").nslookup),
     a("ifconfig", @import("nettools.zig").ifconfig),
     a("netstat", @import("nettools.zig").netstat),

@@ -115,6 +115,8 @@ ifconfig、netstat、route、usleep、help を実装している。
 - ls の複数カラム・全 quoting style・device 番号等、tail の rotation/truncate 対応等に差分がある。
 - wget は HTTP/HTTPS、TLS 1.2/1.3、CA/ホスト名/IP SAN/用途/CA制約検証、redirect、chunked、Range再開、認証、HTTPプロキシとHTTPS CONNECT、POST、主要GNUオプションに対応する。
   FTP、再帰取得、cookie jar、HSTS、クライアント証明書、完全なGNU wgetオプションは未実装。
+- curl はHTTP/HTTPS/FTP（パッシブ）/file://に対応し、GET/HEAD/POST/PUT/任意メソッド、-L、-f/--fail-with-body、-o/-O、-d/--data-urlencode/--json、-F multipart、-H/-A/-e/-u、cookie jar(-b/-c)、--compressed(gzip/deflate)、-C 再開、-z、-R、進捗表示、HTTPプロキシ/CONNECT、-k/--cacert、-m/--connect-timeout、-w、--retry に対応する。
+  HTTP/2（フラグは受理するがHTTP/1.1で通信）、クライアント証明書、SOCKS/HTTPSプロキシ、SFTP/SCP等の他プロトコルは未実装。
   nameConstraints/policyConstraints等の未対応証明書制約は拒否する。失効確認（CRL/OCSP）は未対応。
   CA証明書はシステムのPEM bundle、`SSL_CERT_FILE`または`--ca-certificate`で指定する。
 - mount の fstab/`-a` 等は未実装。特権操作の実機検証は未実施。

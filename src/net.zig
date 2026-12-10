@@ -342,6 +342,7 @@ fn sleepOne() void {
 
 // ---------- wget ----------
 pub const wget = @import("wget.zig").run;
+pub const curl = @import("curl.zig").run;
 
 // ---------- nslookup ----------
 pub fn nslookup(args: []const []const u8) u8 {

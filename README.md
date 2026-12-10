@@ -122,6 +122,7 @@ The direct helper `./package.sh --target x86_64` builds the same package for an 
 The package declares `Provides: busybox` and `Obsoletes: busybox < 2.0`.
 Its single executable is `/usr/bin/cmdbox`, with `/bin/busybox` as a compatible dispatch entry point.
 HTTP/HTTPS downloads are implemented in Zig and advertised through `Provides: wget`.
+`cmdbox curl` is a curl-style client for HTTP, HTTPS, FTP (passive; RETR/LIST/NLST/STOR/REST) and `file://`: redirects, Basic auth, proxy/CONNECT, cookie jars (`-b/-c`), `-F` multipart, `--data-urlencode`, `--json`, `--compressed` (gzip/deflate), `-C` resume, `-z`, `-R`, `-w`, `--retry`, progress meter, `--fail-with-body`. HTTP/2 flags are accepted but HTTP/1.1 is used; client certificates, SOCKS and other protocols are not supported.
 HTTPS uses the system PEM CA bundle or `--ca-certificate`, without an external download command.
 
 All 68 implemented legacy command paths replace the existing commands.
