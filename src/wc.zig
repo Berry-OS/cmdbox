@@ -9,6 +9,7 @@ const c = @cImport({
     @cInclude("wctype.h");
     @cInclude("stdlib.h");
     @cInclude("locale.h");
+    @cInclude("langinfo.h");
 });
 fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
@@ -16,50 +17,93 @@ fn same(a: []const u8, b: []const u8) bool {
 const Counts = struct { lines: u64 = 0, words: u64 = 0, chars: u64 = 0, bytes: u64 = 0, longest: u64 = 0 };
 const Flags = struct { lines: bool = false, words: bool = false, chars: bool = false, bytes: bool = false, longest: bool = false };
 const Result = struct { name: []const u8, counts: Counts };
-fn measure(data: []const u8) Counts {
-    var result = Counts{ .bytes = data.len };
-    const locale = std.mem.sliceTo(c.setlocale(c.LC_CTYPE, null), 0);
-    const multibyte = !same(locale, "C") and !same(locale, "POSIX");
-    var word = false;
-    var column: u64 = 0;
-    var pos: usize = 0;
-    var state: c.mbstate_t = std.mem.zeroes(c.mbstate_t);
-    while (pos < data.len) {
-        var wide: c.wchar_t = undefined;
-        const size = if (multibyte) c.mbrtowc(&wide, data[pos..].ptr, data.len - pos, &state) else blk: {
-            wide = data[pos];
-            break :blk @as(usize, 1);
+/// Incremental counter: feed() may be called with successive chunks; a multibyte sequence
+/// cut by a chunk boundary is left unconsumed so the caller can prepend it to the next chunk.
+const Meter = struct {
+    result: Counts = .{},
+    word: bool = false,
+    column: u64 = 0,
+    state: c.mbstate_t = std.mem.zeroes(c.mbstate_t),
+    multibyte: bool,
+    ascii_fast: bool,
+    posix: bool,
+
+    fn init() Meter {
+        const locale = std.mem.sliceTo(c.setlocale(c.LC_CTYPE, null), 0);
+        const multibyte = !same(locale, "C") and !same(locale, "POSIX");
+        return .{
+            .multibyte = multibyte,
+            // ASCII bytes are single-column, single-char in C and UTF-8 locales: skip libc per byte
+            .ascii_fast = !multibyte or same(std.mem.sliceTo(c.nl_langinfo(c.CODESET), 0), "UTF-8"),
+            .posix = u.getEnv("POSIXLY_CORRECT") != null,
         };
-        const valid = size != std.math.maxInt(usize) and size != std.math.maxInt(usize) - 1;
-        if (!valid) {
-            state = std.mem.zeroes(c.mbstate_t);
-            wide = 0;
-            pos += 1;
-        } else {
-            result.chars += 1;
-            pos += if (size == 0) @as(usize, 1) else size;
-        }
-        const extra_space = wide == 0xa0 or wide == 0x2007 or wide == 0x202f or wide == 0x2060;
-        const space = valid and (c.iswspace(@intCast(wide)) != 0 or multibyte and extra_space and u.getEnv("POSIXLY_CORRECT") == null);
-        if (space) word = false else if (!word) {
-            word = true;
-            result.words += 1;
-        }
-        if (wide == '\n') {
-            result.lines += 1;
-            result.longest = @max(result.longest, column);
-            column = 0;
-        } else if (wide == '\r' or wide == '\x0c') {
-            result.longest = @max(result.longest, column);
-            column = 0;
-        } else if (wide == '\t') column += 8 - column % 8 else if (valid) {
-            const width = if (multibyte) c.wcwidth(wide) else if (wide >= 32 and wide <= 126) @as(c_int, 1) else @as(c_int, 0);
-            if (width > 0) column += @intCast(width);
-        }
     }
-    result.longest = @max(result.longest, column);
-    return result;
-}
+
+    fn feed(self: *Meter, data: []const u8, final: bool) usize {
+        var pos: usize = 0;
+        while (pos < data.len) {
+            const b = data[pos];
+            if (self.ascii_fast and b < 0x80) {
+                pos += 1;
+                self.result.chars += 1;
+                if (b == ' ' or (b >= 9 and b <= 13)) self.word = false else if (!self.word) {
+                    self.word = true;
+                    self.result.words += 1;
+                }
+                if (b == '\n') {
+                    self.result.lines += 1;
+                    self.result.longest = @max(self.result.longest, self.column);
+                    self.column = 0;
+                } else if (b == '\r' or b == 0x0c) {
+                    self.result.longest = @max(self.result.longest, self.column);
+                    self.column = 0;
+                } else if (b == '\t') self.column += 8 - self.column % 8 else if (b >= 32 and b <= 126) self.column += 1;
+                continue;
+            }
+            var wide: c.wchar_t = undefined;
+            const size = if (self.multibyte) c.mbrtowc(&wide, data[pos..].ptr, data.len - pos, &self.state) else blk: {
+                wide = data[pos];
+                break :blk @as(usize, 1);
+            };
+            if (size == std.math.maxInt(usize) - 1 and !final) {
+                self.state = std.mem.zeroes(c.mbstate_t);
+                return pos; // incomplete sequence at the chunk end: retry with more input
+            }
+            const valid = size != std.math.maxInt(usize) and size != std.math.maxInt(usize) - 1;
+            if (!valid) {
+                self.state = std.mem.zeroes(c.mbstate_t);
+                wide = 0;
+                pos += 1;
+            } else {
+                self.result.chars += 1;
+                pos += if (size == 0) @as(usize, 1) else size;
+            }
+            const extra_space = wide == 0xa0 or wide == 0x2007 or wide == 0x202f or wide == 0x2060;
+            const space = valid and (c.iswspace(@intCast(wide)) != 0 or self.multibyte and extra_space and !self.posix);
+            if (space) self.word = false else if (!self.word) {
+                self.word = true;
+                self.result.words += 1;
+            }
+            if (wide == '\n') {
+                self.result.lines += 1;
+                self.result.longest = @max(self.result.longest, self.column);
+                self.column = 0;
+            } else if (wide == '\r' or wide == '\x0c') {
+                self.result.longest = @max(self.result.longest, self.column);
+                self.column = 0;
+            } else if (wide == '\t') self.column += 8 - self.column % 8 else if (valid) {
+                const width = if (self.multibyte) c.wcwidth(wide) else if (wide >= 32 and wide <= 126) @as(c_int, 1) else @as(c_int, 0);
+                if (width > 0) self.column += @intCast(width);
+            }
+        }
+        return pos;
+    }
+
+    fn finish(self: *Meter) Counts {
+        self.result.longest = @max(self.result.longest, self.column);
+        return self.result;
+    }
+};
 fn runInner(args: []const []const u8) u8 {
     var flags = Flags{};
     var names = u.Vec([]const u8).init(u.alloc);
@@ -127,12 +171,35 @@ fn runInner(args: []const []const u8) u8 {
     }
     var total = Counts{};
     var failed = false;
+    const bytes_only = flags.bytes and !flags.lines and !flags.words and !flags.chars and !flags.longest;
     for (names.items) |name| {
-        const data = input.read(name, false) orelse {
+        // wc -c on a regular file: the size is in the inode, no need to read it
+        if (bytes_only and !same(name, "-")) if (u.stat(name, true)) |st| if (st.mode & std.os.linux.S.IFMT == std.os.linux.S.IFREG) {
+            const value = Counts{ .bytes = st.size };
+            total.bytes += value.bytes;
+            if (!same(total_mode, "only")) print(value, flags, width, if (implicit) null else name);
+            continue;
+        };
+        var rd = input.Reader.open(name, false, '\n') orelse {
             failed = true;
             continue;
         };
-        const value = measure(data);
+        defer rd.close();
+        var meter = Meter.init();
+        var consumed: u64 = 0;
+        while (true) {
+            const more = rd.fill();
+            const used = meter.feed(rd.buf[rd.start..rd.end], !more);
+            rd.start += used;
+            consumed += used;
+            if (!more) break;
+        }
+        if (rd.failed) {
+            failed = true;
+            continue;
+        }
+        var value = meter.finish();
+        value.bytes = consumed;
         total.lines += value.lines;
         total.words += value.words;
         total.chars += value.chars;

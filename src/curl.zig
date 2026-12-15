@@ -555,7 +555,7 @@ fn ctypeOf(raw: []const u8) []const u8 {
     return "";
 }
 fn setMtime(path: []const u8, t: i64) void {
-    const ts = [2]linux.timespec{ .{ .sec = t, .nsec = 0 }, .{ .sec = t, .nsec = 0 } };
+    const ts = [2]linux.timespec{ .{ .sec = @intCast(t), .nsec = 0 }, .{ .sec = @intCast(t), .nsec = 0 } };
     _ = linux.utimensat(linux.AT.FDCWD, u.zstr(path), &ts, 0);
 }
 

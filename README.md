@@ -84,6 +84,17 @@ cmdbox sh -c "echo \$'\e[32mGreen\e[0m'"
 
 ANSI SGR sequences can express standard, 256-color, and true-color (RGB) text. How they appear depends on your terminal; `printf` can also output cursor movement and screen-clearing sequences.
 
+### 🗜️ Archives: zip, unzip, unrar (Windows-friendly names)
+
+```sh
+cmdbox unzip archive.zip                 # names from Japanese Windows (CP932/Shift_JIS) are detected automatically
+cmdbox unzip -O sjis -d out archive.zip  # or pick the charset: auto, utf-8, cp932/sjis, euc-jp, cp437, latin1
+cmdbox zip -r backup.zip dir             # UTF-8 names (default); --charset cp932 for old Windows tools
+cmdbox unrar x archive.rar dest/         # RAR 5.x/7.x and RAR 2.9-4.x (LZ, PPMd, filters); l/lb/t/p/e also work
+```
+
+ZIP names are decoded as UTF-8 flag → Info-ZIP Unicode Path field → `-O` charset → auto-detection (UTF-8, CP932, EUC-JP, CP437), and always written to disk as UTF-8. Unsafe paths (`..`, absolute) are refused. Password-protected archives work with `unzip -P PW`, `unrar x -pPW` (ZipCrypto, WinZip AES, RAR 3/4/5 incl. encrypted headers; the password is asked on the terminal when omitted), and `zip -P PW [--aes256]` creates them. Split ZIPs (`.z01`/`.zip`) and multi-volume RARs (`.part1.rar`, `.rar/.r00`) are read across all volumes. Not supported: RAR 1.x/2.0.
+
 ## 🔧 Build for your target
 
 | Target | Command |

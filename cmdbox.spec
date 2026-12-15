@@ -1,3 +1,5 @@
+%global build_date %(TZ=Asia/Tokyo date +%Y%m%d)
+
 # Native RPM architecture selects the Zig target. Use --target i686 for ELF32.
 %global debug_package %{nil}
 %global _binary_payload w9.bzdio
@@ -36,7 +38,7 @@
 %endif
 
 Name: cmdbox
-Version: 0.4.0
+Version: %{build_date}
 Release: b1
 Summary: Small static Zig multi-call Unix utilities
 License: MPL-2.0 AND MIT
@@ -54,7 +56,7 @@ BuildRequires: bzip2
 BuildRequires: gzip
 Requires: filesystem
 Provides: busybox = %{version}-%{release}
-Provides: wget
+Provides: wget, curl, awk, gawk, cpio, grep, gzip, sed, which, zip, unzip, unrar
 Obsoletes: busybox < 2.0
 # No blanket Provides for utilities whose full interfaces are not implemented.
 

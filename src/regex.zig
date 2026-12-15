@@ -8,6 +8,7 @@ const c = @cImport({
     @cInclude("regex.h");
 });
 pub const Match = struct { start: usize, end: usize, groups: [10]?struct { start: usize, end: usize } };
+var scratch: []u8 = &.{};
 pub const Regex = struct {
     compiled: c.regex_t,
     pub fn init(pattern: []const u8, extended: bool, insensitive: bool) ?Regex {
@@ -25,10 +26,35 @@ pub const Regex = struct {
     pub fn deinit(self: *Regex) void {
         c.regfree(&self.compiled);
     }
+    /// NUL-terminated copy of `s` in a reusable scratch buffer (avoids a malloc/free per line)
+    fn scratchZ(s: []const u8) [*:0]const u8 {
+        if (s.len + 1 > scratch.len) {
+            if (scratch.len > 0) u.alloc.free(scratch);
+            scratch = u.alloc.alloc(u8, @max(s.len + 1, scratch.len * 2, 4096)) catch @panic("oom");
+        }
+        @memcpy(scratch[0..s.len], s);
+        scratch[s.len] = 0;
+        return @ptrCast(scratch.ptr);
+    }
+    /// overall match span only: no submatch bookkeeping, so regexec is cheaper
+    pub fn span(self: *const Regex, input: []const u8, offset: usize) ?struct { start: usize, end: usize } {
+        if (offset > input.len) return null;
+        const text = scratchZ(input[offset..]);
+        var m: [1]c.regmatch_t = undefined;
+        if (c.regexec(&self.compiled, text, 1, &m, if (offset == 0) 0 else c.REG_NOTBOL) != 0) return null;
+        return .{ .start = offset + @as(usize, @intCast(m[0].rm_so)), .end = offset + @as(usize, @intCast(m[0].rm_eo)) };
+    }
+    /// like span() but the subject is a prefix of a longer line: '$' must not match at its end
+    pub fn spanLimit(self: *const Regex, input: []const u8, offset: usize) ?struct { start: usize, end: usize } {
+        if (offset > input.len) return null;
+        const text = scratchZ(input[offset..]);
+        var m: [1]c.regmatch_t = undefined;
+        if (c.regexec(&self.compiled, text, 1, &m, c.REG_NOTEOL | (if (offset == 0) 0 else c.REG_NOTBOL)) != 0) return null;
+        return .{ .start = offset + @as(usize, @intCast(m[0].rm_so)), .end = offset + @as(usize, @intCast(m[0].rm_eo)) };
+    }
     pub fn find(self: *const Regex, input: []const u8, offset: usize) ?Match {
         if (offset > input.len) return null;
-        const text = u.zstr(input[offset..]);
-        defer u.alloc.free(text);
+        const text = scratchZ(input[offset..]);
         var matches: [10]c.regmatch_t = undefined;
         if (c.regexec(&self.compiled, text, matches.len, &matches, if (offset == 0) 0 else c.REG_NOTBOL) != 0) return null;
         var result = Match{ .start = offset + @as(usize, @intCast(matches[0].rm_so)), .end = offset + @as(usize, @intCast(matches[0].rm_eo)), .groups = @splat(null) };

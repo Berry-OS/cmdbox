@@ -84,6 +84,17 @@ cmdbox sh -c "echo \$'\e[32mGreen\e[0m'"
 
 ANSI SGRシーケンスで通常色・256色・RGB（True Color）を出力できます。実際の色の表示は端末側の対応に依存します。`printf`からカーソル移動や画面消去のシーケンスも出力できます。
 
+### 🗜️ アーカイブ: zip / unzip / unrar（Windows のファイル名に対応）
+
+```sh
+cmdbox unzip archive.zip                 # 日本語Windows(CP932/Shift_JIS)のファイル名を自動判定
+cmdbox unzip -O sjis -d out archive.zip  # 文字コードを指定: auto, utf-8, cp932/sjis, euc-jp, cp437, latin1
+cmdbox zip -r backup.zip dir             # 既定はUTF-8名。古いWindowsツール向けは --charset cp932
+cmdbox unrar x archive.rar dest/         # RAR 5.x/7.x と RAR 2.9〜4.x（LZ・PPMd・フィルタ）。l/lb/t/p/e も使用可
+```
+
+ZIPのファイル名はUTF-8フラグ → Info-ZIP Unicode Path 拡張 → `-O` 指定 → 自動判定（UTF-8、CP932、EUC-JP、CP437）の順で解釈し、ディスクには常にUTF-8で書き出します。`..` や絶対パスは拒否します。パスワード付きアーカイブは `unzip -P PW`、`unrar x -pPW`（ZipCrypto・WinZip AES・RAR 3/4/5、ヘッダ暗号化も可。パスワード省略時は端末で入力）で展開でき、`zip -P PW [--aes256]` で作成できます。分割ZIP（`.z01`/`.zip`）と複数ボリュームRAR（`.part1.rar`、`.rar/.r00`）は全ボリュームを連結して読み込みます。RAR 1.x/2.0は未対応です。
+
 ## 🔧 ターゲット別のビルド
 
 | ターゲット | コマンド |

@@ -103,12 +103,15 @@ fn runInner(args: []const []const u8) u8 {
     const ending = [_]u8{record_delimiter};
     var failed = false;
     for (files.items) |name| {
-        const data = input.read(name, false) orelse {
+        var rd = input.Reader.open(name, false, record_delimiter) orelse {
             failed = true;
             continue;
         };
-        const records = input.records(data, record_delimiter);
-        for (records.items) |record| {
+        defer rd.close();
+        defer if (rd.failed) {
+            failed = true;
+        };
+        while (rd.next()) |record| {
             if (fields) {
                 if (std.mem.indexOfScalar(u8, record.text, delimiter) == null) {
                     if (!suppress) {

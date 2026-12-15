@@ -130,7 +130,23 @@ fn keyText(line: []const u8, key: Key, delimiter: ?u8, flags: Flags) []const u8 
 // ---------- numeric comparisons ----------
 const Number = struct { negative: bool, integer: []const u8, fraction: []const u8, end: usize };
 
-fn parseNumber(text: []const u8, thousands: bool) Number {
+// reusable per-operand scratch (slot 0 = left, 1 = right): no allocation per comparison
+var scratch: [2][]u8 = .{ &.{}, &.{} };
+fn scratchFor(slot: usize, n: usize) []u8 {
+    if (scratch[slot].len < n) {
+        if (scratch[slot].len > 0) u.alloc.free(scratch[slot]);
+        scratch[slot] = u.alloc.alloc(u8, @max(n, 256, scratch[slot].len * 2)) catch @panic("oom");
+    }
+    return scratch[slot];
+}
+fn zscratch(slot: usize, text: []const u8) [*:0]const u8 {
+    const b = scratchFor(slot, text.len + 1);
+    @memcpy(b[0..text.len], text);
+    b[text.len] = 0;
+    return @ptrCast(b.ptr);
+}
+
+fn parseNumber(text: []const u8, thousands: bool, slot: usize) Number {
     var i: usize = 0;
     while (i < text.len and isBlank(text[i])) i += 1;
     var negative = false;
@@ -139,11 +155,23 @@ fn parseNumber(text: []const u8, thousands: bool) Number {
         i += 1;
     }
     const ds = i;
-    var buf = u.Vec(u8).init(u.alloc);
-    while (i < text.len and (std.ascii.isDigit(text[i]) or (thousands and text[i] == ',' and i > ds))) : (i += 1) {
-        if (text[i] != ',') buf.push(text[i]);
+    var j0 = i;
+    var commas: usize = 0;
+    while (j0 < text.len and (std.ascii.isDigit(text[j0]) or (thousands and text[j0] == ',' and j0 > ds))) : (j0 += 1) {
+        commas += @intFromBool(text[j0] == ',');
     }
-    var integer: []const u8 = buf.items;
+    var digits: []const u8 = text[ds..j0];
+    if (commas > 0) { // thousands separators present: copy digits without them
+        const buf = scratchFor(slot, j0 - ds);
+        var n: usize = 0;
+        for (digits) |ch| if (ch != ',') {
+            buf[n] = ch;
+            n += 1;
+        };
+        digits = buf[0..n];
+    }
+    i = j0;
+    var integer: []const u8 = digits;
     while (integer.len > 0 and integer[0] == '0') integer = integer[1..];
     var fraction: []const u8 = "";
     if (i < text.len and text[i] == '.') {
@@ -171,7 +199,7 @@ fn cmpNumbers(x: Number, y: Number) std.math.Order {
 }
 
 fn numeric(a: []const u8, b: []const u8) std.math.Order {
-    return cmpNumbers(parseNumber(a, false), parseNumber(b, false));
+    return cmpNumbers(parseNumber(a, false, 0), parseNumber(b, false, 1));
 }
 
 fn suffixRank(ch: u8) ?u8 {
@@ -191,8 +219,8 @@ fn suffixRank(ch: u8) ?u8 {
 }
 
 fn human(a: []const u8, b: []const u8) std.math.Order {
-    const x = parseNumber(a, true);
-    const y = parseNumber(b, true);
+    const x = parseNumber(a, true, 0);
+    const y = parseNumber(b, true, 1);
     const xr: u8 = if (x.end < a.len) (suffixRank(a[x.end]) orelse 0) else 0;
     const yr: u8 = if (y.end < b.len) (suffixRank(b[y.end]) orelse 0) else 0;
     if (x.negative != y.negative) return if (x.negative) .lt else .gt;
@@ -205,12 +233,12 @@ fn human(a: []const u8, b: []const u8) std.math.Order {
 fn general(a: []const u8, b: []const u8) std.math.Order {
     var ea: [*c]u8 = undefined;
     var eb: [*c]u8 = undefined;
-    const za = u.zstr(std.mem.trimStart(u8, a, " \t"));
-    const zb = u.zstr(std.mem.trimStart(u8, b, " \t"));
-    const x = c.strtod(za.ptr, &ea);
-    const y = c.strtod(zb.ptr, &eb);
-    const xv = ea != @as([*c]u8, @ptrCast(@constCast(za.ptr)));
-    const yv = eb != @as([*c]u8, @ptrCast(@constCast(zb.ptr)));
+    const za = zscratch(0, std.mem.trimStart(u8, a, " \t"));
+    const zb = zscratch(1, std.mem.trimStart(u8, b, " \t"));
+    const x = c.strtod(za, &ea);
+    const y = c.strtod(zb, &eb);
+    const xv = ea != @as([*c]u8, @ptrCast(@constCast(za)));
+    const yv = eb != @as([*c]u8, @ptrCast(@constCast(zb)));
     // non-numbers sort before numbers; NaN sorts before real numbers
     if (!xv or !yv) return if (!xv and !yv) .eq else if (!xv) .lt else .gt;
     const xn = std.math.isNan(x);
@@ -303,16 +331,24 @@ fn compare(ctx: Context, a: []const u8, b: []const u8, fallback: bool) std.math.
 }
 
 fn readFd(fd: i32) ?[]u8 {
-    var data = u.Vec(u8).init(u.alloc);
-    var buffer: [16384]u8 = undefined;
-    while (true) {
-        const rc = linux.read(fd, &buffer, buffer.len);
-        if (u.errno(rc) == .INTR) continue;
-        if (!u.ok(rc)) return null;
-        if (rc == 0) break;
-        data.pushSlice(buffer[0..rc]);
+    var cap: usize = 64 * 1024;
+    if (u.statFd(fd)) |st| {
+        if (st.mode & linux.S.IFMT == linux.S.IFREG and st.size > 0) cap = @intCast(st.size +| 1);
     }
-    return data.items;
+    var buf = u.alloc.alloc(u8, cap) catch return null;
+    var len: usize = 0;
+    while (true) {
+        if (len == buf.len) buf = u.alloc.realloc(buf, buf.len + buf.len / 2 + 4096) catch return null;
+        const rc = linux.read(fd, buf.ptr + len, buf.len - len);
+        if (u.errno(rc) == .INTR) continue;
+        if (!u.ok(rc)) {
+            u.alloc.free(buf);
+            return null;
+        }
+        if (rc == 0) break;
+        len += rc;
+    }
+    return buf[0..len];
 }
 
 pub fn run(args: []const []const u8) u8 {
@@ -456,8 +492,16 @@ pub fn run(args: []const []const u8) u8 {
                 return 2;
             };
         }
-        const records = input.records(data, rec_delim);
-        for (records.items) |record| lines.push(record.text);
+        // build the line slices straight from the buffer: exact-size reserve, no Record vector
+        var nl: usize = 0;
+        for (data) |byte| nl += @intFromBool(byte == rec_delim);
+        lines.reserveExact(nl + 1);
+        var start: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, data, start, rec_delim)) |at| {
+            lines.push(data[start..at]);
+            start = at + 1;
+        }
+        if (start < data.len) lines.push(data[start..]);
         file_ends.push(lines.items.len);
     }
     if (check != 0) {

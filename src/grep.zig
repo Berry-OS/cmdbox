@@ -5,6 +5,11 @@ const std = @import("std");
 const u = @import("util.zig");
 const input = @import("input.zig");
 const re = @import("regex.zig");
+const dfa = @import("dfa.zig");
+const wcs = @cImport({
+    @cInclude("wchar.h");
+    @cInclude("wctype.h");
+});
 const color = @import("color.zig");
 const Options = struct {
     color_mode: color.Mode = .never,
@@ -35,7 +40,7 @@ const Options = struct {
     after: usize = 0,
     max: usize = std.math.maxInt(usize),
 };
-const Pattern = struct { text: []const u8, regex: ?re.Regex = null };
+const Pattern = struct { text: []const u8, regex: ?re.Regex = null, literal: bool = false, dfa: ?*dfa.Dfa = null };
 const Hit = struct { start: usize, end: usize };
 fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
@@ -147,12 +152,26 @@ pub fn run(args: []const []const u8) u8 {
         files.items = files.items[1..];
     }
     for (patterns.items) |*pattern| if (!opts.fixed) {
+        // no regex metacharacters (and ASCII when case-folding): use the fast substring search
+        pattern.literal = pattern.text.len > 0 and for (pattern.text) |ch| {
+            if (std.mem.indexOfScalar(u8, "\\.[]*^$+?(){}|", ch) != null or opts.insensitive and ch >= 0x80) break false;
+        } else true;
+        if (pattern.literal) continue;
+        if (opts.delimiter == '\n') pattern.dfa = dfa.compile(pattern.text, opts.extended, opts.insensitive);
         pattern.regex = re.Regex.init(pattern.text, opts.extended, opts.insensitive) orelse return 2;
     };
     defer for (patterns.items) |*p| {
         if (p.regex) |*regex| regex.deinit();
     };
+    // single pattern with a required literal: lets the reader skip non-candidate records in bulk
+    const skip_lit: ?[]const u8 = blk: {
+        if (patterns.items.len != 1 or opts.invert or opts.insensitive) break :blk null;
+        const p = patterns.items[0];
+        if (opts.fixed or p.literal) break :blk if (p.text.len > 0) p.text else null;
+        break :blk requiredLiteral(p.text, opts.extended);
+    };
     if (files.items.len == 0) files.push(if (opts.recursive) "." else "-");
+    gnu_ow_quirk = u.getEnv("CMDBOX_GREP_CORRECT") == null;
     opts.colored = color.grepEnabled(opts.color_mode);
     var expanded = u.Vec([]const u8).init(u.alloc);
     var failed = false;
@@ -162,26 +181,40 @@ pub fn run(args: []const []const u8) u8 {
     var any = false;
     var group_printed = false;
     for (expanded.items) |name| {
-        const data = input.read(name, opts.silent) orelse {
+        var rd = input.Reader.open(name, opts.silent, opts.delimiter) orelse {
             failed = true;
             continue;
         };
-        defer u.alloc.free(data.ptr[0..data.len]);
-        const binary = !opts.text and opts.delimiter != 0 and std.mem.indexOfScalar(u8, data, 0) != null;
-        if (binary and opts.ignore_binary) {
-            if (opts.list_without) printName(name, opts);
-            continue;
-        }
-        const lines = input.records(data, opts.delimiter);
-        defer if (lines.cap > 0) u.alloc.free(lines.items.ptr[0..lines.cap]);
+        rd.split_nul = !opts.text and opts.delimiter != 0;
+        defer rd.close();
+        var ring = Ring{};
+        defer ring.deinit();
+        var skipped_binary = false;
         var matches: usize = 0;
         var printed_until: usize = 0;
         var after_until: usize = 0;
         var binary_reported = false;
         var file_printed = false;
-        for (lines.items, 0..) |record, index| {
-            const match = find(patterns.items, record.text, 0, opts);
-            const hit = (match != null) != opts.invert and matches < opts.max;
+        var index: usize = 0;
+        var cur: input.Record = undefined;
+        while (true) : ({
+            if (opts.before > 0) ring.push(index, cur, opts.before);
+            index += 1;
+        }) {
+            if (matches >= opts.max and index >= after_until) break;
+            // jump over whole records that cannot match (required literal absent)
+            if (skip_lit) |lit| if (opts.before == 0 and index >= after_until) {
+                index += rd.skipWithout(lit);
+            };
+            cur = rd.next() orelse break;
+            const record = cur;
+            const binary = !opts.text and opts.delimiter != 0 and rd.saw_nul;
+            if (binary and opts.ignore_binary) {
+                skipped_binary = true;
+                break;
+            }
+            const match = if (!opts.only and !opts.colored) anyMatch(patterns.items, record.text, opts) else find(patterns.items, record.text, 0, opts) != null;
+            const hit = match != opts.invert and matches < opts.max;
             if (hit) {
                 matches += 1;
                 any = true;
@@ -219,7 +252,7 @@ pub fn run(args: []const []const u8) u8 {
                         if (active) color.grepEnd();
                         u.out("\n");
                     }
-                    for (start..index) |j| emit(name, lines.items[j], j + 1, '-', show_name, opts, patterns.items);
+                    for (start..index) |j| emit(name, ring.get(j), j + 1, '-', show_name, opts, patterns.items);
                     emit(name, record, index + 1, ':', show_name, opts, patterns.items);
                     printed_until = index + 1;
                     after_until = index +| opts.after +| 1;
@@ -231,6 +264,11 @@ pub fn run(args: []const []const u8) u8 {
                 printed_until = index + 1;
             }
         }
+        if (rd.failed) failed = true;
+        if (skipped_binary) {
+            if (opts.list_without) printName(name, opts);
+            continue;
+        }
         if (opts.list and matches > 0 or opts.list_without and matches == 0) printName(name, opts);
         if (opts.count and !opts.list and !opts.list_without) {
             if (show_name) filenamePrefix(name, ':', opts);
@@ -238,6 +276,149 @@ pub fn run(args: []const []const u8) u8 {
         }
     }
     return if (failed) 2 else if (any) 0 else 1;
+}
+/// Ring of the last `before` records (copied, since reader slices are short-lived).
+const Ring = struct {
+    slots: u.Vec(Slot) = .{ .a = u.alloc },
+    const Slot = struct { text: []u8 = &.{}, len: usize = 0, offset: usize = 0, terminated: bool = true };
+    fn push(self: *Ring, idx: usize, rec: input.Record, cap: usize) void {
+        const at = idx % cap;
+        if (at >= self.slots.items.len) self.slots.push(.{});
+        const slot = &self.slots.items[at];
+        if (slot.text.len < rec.text.len) slot.text = (if (slot.text.len == 0) u.alloc.alloc(u8, rec.text.len) else u.alloc.realloc(slot.text, rec.text.len)) catch @panic("oom");
+        @memcpy(slot.text[0..rec.text.len], rec.text);
+        slot.offset = rec.offset;
+        slot.terminated = rec.terminated;
+        slot.len = rec.text.len;
+    }
+    fn get(self: *Ring, idx: usize) input.Record {
+        const slot = self.slots.items[idx % self.slots.items.len];
+        return .{ .text = slot.text[0..slot.len], .offset = slot.offset, .terminated = slot.terminated };
+    }
+    fn deinit(self: *Ring) void {
+        for (self.slots.items) |slot| if (slot.text.len > 0) u.alloc.free(slot.text);
+    }
+};
+
+/// Longest literal substring every match of the pattern must contain, or null when none
+/// can be proven (alternation, or nothing but metacharacters). Deliberately conservative:
+/// anything inside groups or brackets is ignored.
+fn requiredLiteral(pat: []const u8, ere: bool) ?[]const u8 {
+    var cur_run: [512]u8 = undefined;
+    var rlen: usize = 0;
+    var best: []const u8 = "";
+    var depth: usize = 0;
+    var i: usize = 0;
+    var best_buf: [512]u8 = undefined;
+    while (i < pat.len) : (i += 1) {
+        const ch = pat[i];
+        var kind: enum { lit, brk, quant, open, close, alt } = .lit;
+        var byte = ch;
+        if (ch == '\\') {
+            if (i + 1 >= pat.len) return null;
+            i += 1;
+            const e = pat[i];
+            if (ere) {
+                if (std.ascii.isAlphanumeric(e) or e == '<' or e == '>' or e == '`' or e == '\'') kind = .brk else byte = e;
+            } else switch (e) {
+                '(' => kind = .open,
+                ')' => kind = .close,
+                '|' => kind = .alt,
+                '{' => {
+                    kind = .quant;
+                    while (i + 1 < pat.len and !(pat[i] == '\\' and pat[i + 1] == '}')) i += 1;
+                    i += 1;
+                },
+                '+', '?' => kind = .quant,
+                else => if (std.ascii.isAlphanumeric(e) or e == '<' or e == '>' or e == '`' or e == '\'') {
+                    kind = .brk;
+                } else {
+                    byte = e;
+                },
+            }
+        } else switch (ch) {
+            '*' => kind = .quant,
+            '.', '^', '$' => kind = .brk,
+            '[' => {
+                kind = .brk;
+                var j = i + 1;
+                if (j < pat.len and pat[j] == '^') j += 1;
+                if (j < pat.len and pat[j] == ']') j += 1;
+                while (j < pat.len and pat[j] != ']') : (j += 1) {
+                    if (pat[j] == '[' and j + 1 < pat.len and (pat[j + 1] == ':' or pat[j + 1] == '.' or pat[j + 1] == '=')) {
+                        const t = pat[j + 1];
+                        j += 2;
+                        while (j + 1 < pat.len and !(pat[j] == t and pat[j + 1] == ']')) j += 1;
+                        j += 1;
+                    }
+                }
+                i = j;
+            },
+            '(' => if (ere) {
+                kind = .open;
+            },
+            ')' => if (ere) {
+                kind = .close;
+            },
+            '|' => if (ere) {
+                kind = .alt;
+            },
+            '+', '?' => if (ere) {
+                kind = .quant;
+            },
+            '{' => if (ere) {
+                kind = .quant;
+                while (i < pat.len and pat[i] != '}') i += 1;
+            },
+            else => {},
+        }
+        switch (kind) {
+            .alt => return null,
+            .open => {
+                if (rlen > 0) {
+                    if (rlen > best.len) {
+                        @memcpy(best_buf[0..rlen], cur_run[0..rlen]);
+                        best = best_buf[0..rlen];
+                    }
+                    rlen = 0;
+                }
+                depth += 1;
+            },
+            .close => {
+                if (depth == 0) return null;
+                depth -= 1;
+            },
+            .quant => {
+                if (depth == 0) {
+                    if (rlen > 0) rlen -= 1;
+                    if (rlen > best.len) {
+                        @memcpy(best_buf[0..rlen], cur_run[0..rlen]);
+                        best = best_buf[0..rlen];
+                    }
+                    rlen = 0;
+                }
+            },
+            .brk => {
+                if (depth == 0 and rlen > best.len) {
+                    @memcpy(best_buf[0..rlen], cur_run[0..rlen]);
+                    best = best_buf[0..rlen];
+                }
+                rlen = 0;
+            },
+            .lit => if (depth == 0) {
+                if (rlen == cur_run.len) return null;
+                cur_run[rlen] = byte;
+                rlen += 1;
+            },
+        }
+    }
+    if (depth != 0) return null;
+    if (rlen > best.len) {
+        @memcpy(best_buf[0..rlen], cur_run[0..rlen]);
+        best = best_buf[0..rlen];
+    }
+    if (best.len == 0) return null;
+    return u.alloc.dupe(u8, best) catch null;
 }
 fn bad(arg: []const u8) u8 {
     u.errf("grep: invalid argument: {s}\n", .{arg});
@@ -286,22 +467,75 @@ fn find(patterns: []const Pattern, line: []const u8, offset: usize, opts: Option
     for (patterns) |*pattern| {
         var position = offset;
         while (position <= line.len) {
-            const hit: Hit = if (opts.fixed) blk: {
+            const hit0: Hit = if (opts.fixed or pattern.literal) blk: {
                 var found: ?usize = null;
-                if (pattern.text.len <= line.len) while (position + pattern.text.len <= line.len) : (position += 1) {
-                    const candidate = line[position .. position + pattern.text.len];
-                    if (if (opts.insensitive) std.ascii.eqlIgnoreCase(candidate, pattern.text) else same(candidate, pattern.text)) {
-                        found = position;
-                        break;
+                if (pattern.text.len <= line.len) {
+                    if (!opts.insensitive) {
+                        found = std.mem.indexOfPos(u8, line, position, pattern.text);
+                    } else while (position + pattern.text.len <= line.len) : (position += 1) {
+                        if (std.ascii.eqlIgnoreCase(line[position .. position + pattern.text.len], pattern.text)) {
+                            found = position;
+                            break;
+                        }
                     }
-                };
+                }
                 const start = found orelse break;
                 break :blk .{ .start = start, .end = start + pattern.text.len };
             } else blk: {
-                const found = pattern.regex.?.find(line, position) orelse break;
+                // DFA says "no match anywhere in this line": skip the (much slower) regexec
+                if (pattern.dfa) |d| {
+                    if (position == 0 and d.run(line) == .no) break;
+                    var ds: usize = undefined;
+                    var de: usize = undefined;
+                    switch (d.leftmostLongest(line, position, &ds, &de)) {
+                        .yes => break :blk .{ .start = ds, .end = de },
+                        .no => break,
+                        .unknown => {},
+                    }
+                }
+                const found = pattern.regex.?.span(line, position) orelse break;
                 break :blk .{ .start = found.start, .end = found.end };
             };
-            const boundary = (!opts.whole or hit.start == 0 and hit.end == line.len) and (!opts.word or (hit.start == 0 or !word(line[hit.start - 1])) and (hit.end == line.len or !word(line[hit.end])));
+            var hit = hit0;
+            var boundary = boundaryOk(line, hit, opts);
+            // GNU -w: when the longest match fails the word test, retry shorter matches at the same start
+            if (!boundary and opts.word and !opts.whole and !(opts.fixed or pattern.literal)) {
+                var lim = hit.end;
+                while (lim > hit.start + 1) {
+                    lim -= 1;
+                    // GNU quirk (dfasearch.c): the retry's subject length is computed relative to the
+                    // -o search offset, so for later matches the window shrinks by that offset
+                    // CMDBOX_GREP_CORRECT=1 selects the intended behaviour (window not shrunk)
+                    const eff = if (gnu_ow_quirk) (if (lim > offset) lim - offset else 0) else lim;
+                    if (eff <= hit.start) break;
+                    var cand: Hit = undefined;
+                    var via_dfa = false;
+                    if (pattern.dfa) |d| {
+                        var e: usize = undefined;
+                        switch (d.longestAt(line, hit.start, eff, &e)) {
+                            .yes => {
+                                cand = .{ .start = hit.start, .end = e };
+                                via_dfa = true;
+                            },
+                            .no => break,
+                            .unknown => {},
+                        }
+                    }
+                    if (!via_dfa) {
+                        const m = pattern.regex.?.spanLimit(line[0..eff], hit.start) orelse break;
+                        if (m.start != hit.start) break;
+                        cand = .{ .start = m.start, .end = m.end };
+                    }
+                    if (cand.end == cand.start) break;
+                    const m = cand;
+                    if (boundaryOk(line, cand, opts)) {
+                        hit = cand;
+                        boundary = true;
+                        break;
+                    }
+                    lim = m.end;
+                }
+            }
             if (boundary) {
                 if (best == null or hit.start < best.?.start or hit.start == best.?.start and hit.end > best.?.end) best = hit;
                 break;
@@ -310,6 +544,45 @@ fn find(patterns: []const Pattern, line: []const u8, offset: usize, opts: Option
         }
     }
     return best;
+}
+/// does any pattern match the line? (no span needed, so the DFA can answer outright)
+fn anyMatch(patterns: []const Pattern, line: []const u8, opts: Options) bool {
+    for (patterns, 0..) |*p, k| {
+        if (p.dfa) |d| {
+            switch (d.run(line)) {
+                .no => continue,
+                .yes => if (!opts.whole and !opts.word) return true,
+                .unknown => {},
+            }
+        }
+        if (find(patterns[k .. k + 1], line, 0, opts) != null) return true;
+    }
+    return false;
+}
+/// word constituent at line[idx] (GNU: letters, digits, '_' in the current locale)
+fn wordAt(line: []const u8, idx: usize) bool {
+    const b = line[idx];
+    if (b < 0x80) return word(b);
+    var wide: wcs.wchar_t = undefined;
+    var st = std.mem.zeroes(wcs.mbstate_t);
+    const n = wcs.mbrtowc(&wide, line[idx..].ptr, line.len - idx, &st);
+    if (n == 0 or n == std.math.maxInt(usize) or n == std.math.maxInt(usize) - 1) return false;
+    return wcs.iswalnum(@intCast(wide)) != 0;
+}
+/// word constituent ending just before `end`
+fn wordBefore(line: []const u8, end: usize) bool {
+    var s = end - 1;
+    if (line[s] < 0x80) return word(line[s]);
+    var k: usize = 0;
+    while (s > 0 and k < 3 and (line[s] & 0xC0) == 0x80) : (k += 1) s -= 1;
+    return wordAt(line[0..end], s);
+}
+/// GNU grep 3.x computes the shorter-match window relative to the -o offset (a bug);
+/// reproduce it by default for output parity, unless CMDBOX_GREP_CORRECT is set.
+var gnu_ow_quirk = true;
+
+fn boundaryOk(line: []const u8, hit: Hit, opts: Options) bool {
+    return (!opts.whole or hit.start == 0 and hit.end == line.len) and (!opts.word or (hit.start == 0 or !wordBefore(line, hit.start)) and (hit.end == line.len or !wordAt(line, hit.end)));
 }
 fn displayName(name: []const u8) []const u8 {
     return if (same(name, "-")) "(standard input)" else name;

@@ -17,8 +17,13 @@ pub var applet_name: []const u8 = "cmdbox";
 // ---------- output ----------
 var pbuf: [8192]u8 = undefined;
 
-pub fn out(s: []const u8) void {
-    if (s.len == 0) return;
+// Opt-in stdout buffering. Enabled by main only for simple filter applets that never
+// fork/exec/exit or touch fd 1 directly; everything else keeps unbuffered write(2).
+var obuf: [64 * 1024]u8 = undefined;
+var olen: usize = 0;
+pub var buffered = false;
+
+fn rawWrite(s: []const u8) void {
     var n: usize = 0;
     while (n < s.len) {
         const rc = linux.write(1, s.ptr + n, s.len - n);
@@ -33,6 +38,26 @@ pub fn out(s: []const u8) void {
     }
 }
 
+pub fn flush() void {
+    if (olen > 0) {
+        const n = olen;
+        olen = 0;
+        rawWrite(obuf[0..n]);
+    }
+}
+
+pub fn out(s: []const u8) void {
+    if (s.len == 0) return;
+    if (!buffered) return rawWrite(s);
+    if (s.len >= obuf.len) {
+        flush();
+        return rawWrite(s);
+    }
+    if (olen + s.len > obuf.len) flush();
+    @memcpy(obuf[olen .. olen + s.len], s);
+    olen += s.len;
+}
+
 pub fn outf(comptime fmt: []const u8, args: anytype) void {
     const s = std.fmt.bufPrint(&pbuf, fmt, args) catch return;
     out(s);
@@ -40,6 +65,7 @@ pub fn outf(comptime fmt: []const u8, args: anytype) void {
 
 // ---------- stderr ----------
 pub fn err(s: []const u8) void {
+    flush(); // keep stdout/stderr ordering when stdout is buffered
     _ = linux.write(2, s.ptr, s.len);
 }
 
@@ -236,6 +262,16 @@ pub fn Vec(comptime T: type) type {
             self.items = nb[0..self.items.len];
             self.cap = nc;
         }
+        /// grow to exactly `extra` more elements (no power-of-two rounding)
+        pub fn reserveExact(self: *Self, extra: usize) void {
+            const need = self.items.len + extra;
+            if (need <= self.cap) return;
+            const nb = self.a.alloc(T, need) catch @panic("oom");
+            @memcpy(nb[0..self.items.len], self.items);
+            if (self.cap > 0) self.a.free(self.items.ptr[0..self.cap]);
+            self.items = nb[0..self.items.len];
+            self.cap = need;
+        }
         pub fn pushSlice(self: *Self, src: []const T) void {
             self.reserve(src.len);
             const n = self.items.len;
@@ -363,13 +399,25 @@ pub const File = struct {
         return true;
     }
     pub fn size(self: File) usize {
-        const cur = linux.lseek(self.fd, 0, std.posix.SEEK.CUR);
-        const end = linux.lseek(self.fd, 0, std.posix.SEEK.END);
-        _ = linux.lseek(self.fd, cur, std.posix.SEEK.SET);
-        if (errno(end) != .SUCCESS) return 0;
-        return end;
+        const cur = seek(self.fd, 0, std.posix.SEEK.CUR) orelse return 0;
+        const end = seek(self.fd, 0, std.posix.SEEK.END) orelse return 0;
+        _ = seek(self.fd, @intCast(cur), std.posix.SEEK.SET);
+        return @intCast(end);
     }
 };
+
+/// lseek that works with 64-bit offsets on 32-bit targets too
+pub fn seek(fd: i32, off: i64, whence: usize) ?u64 {
+    if (@sizeOf(usize) == 4) {
+        var res: u64 = 0;
+        const rc = linux.llseek(fd, @bitCast(off), &res, whence);
+        if (!ok(rc)) return null;
+        return res;
+    }
+    const rc = linux.lseek(fd, off, whence);
+    if (!ok(rc)) return null;
+    return rc;
+}
 
 pub fn copyFd(src: File, dst: File, buf: []u8) bool {
     while (true) {
@@ -614,73 +662,64 @@ pub fn readLine(f: *File, buf: []u8) ?[]const u8 {
     return buf[0..n];
 }
 
-// buffered line reader for bulk text processing
+// buffered line reader for bulk text processing.
+// Lines of any length are supported: a line wholly inside the chunk is returned
+// zero-copy; one spanning chunks is accumulated in a heap buffer that grows on demand.
 pub const LineReader = struct {
     f: File,
     chunk: [16384]u8 = undefined,
     pos: usize = 0,
     end: usize = 0,
-    line: [8192]u8 = undefined,
+    line: []u8 = &.{},
     llen: usize = 0,
 
     pub fn init(f: File) LineReader {
         return .{ .f = f };
     }
 
-    /// next line without trailing \n; caller must copy if retaining
+    pub fn deinit(self: *LineReader) void {
+        if (self.line.len > 0) alloc.free(self.line);
+        self.line = &.{};
+    }
+
+    fn append(self: *LineReader, s: []const u8) void {
+        if (self.llen + s.len > self.line.len) {
+            const nc = @max(self.llen + s.len, self.line.len * 2, 256);
+            self.line = if (self.line.len == 0) alloc.alloc(u8, nc) catch @panic("oom") else alloc.realloc(self.line, nc) catch @panic("oom");
+        }
+        @memcpy(self.line[self.llen .. self.llen + s.len], s);
+        self.llen += s.len;
+    }
+
+    /// next line without trailing \n; valid until the next call, caller must copy if retaining
     pub fn next(self: *LineReader) ?[]const u8 {
         self.llen = 0;
         while (true) {
-            // find newline in chunk
-            var p = self.pos;
-            while (p < self.end) : (p += 1) {
-                if (self.chunk[p] == '\n') {
-                    const avail = p - self.pos;
-                    if (avail > 0 and self.llen + avail <= self.line.len) {
-                        @memcpy(self.line[self.llen .. self.llen + avail], self.chunk[self.pos..p]);
-                        self.llen += avail;
-                    }
-                    self.pos = p + 1;
+            if (self.pos < self.end) {
+                const rest = self.chunk[self.pos..self.end];
+                if (std.mem.indexOfScalar(u8, rest, '\n')) |i| {
+                    self.pos += i + 1;
+                    if (self.llen == 0) return rest[0..i];
+                    self.append(rest[0..i]);
                     return self.line[0..self.llen];
                 }
-            }
-            // flush remainder
-            const avail = self.end - self.pos;
-            if (avail > 0) {
-                if (avail <= self.line.len - self.llen) {
-                    @memcpy(self.line[self.llen .. self.llen + avail], self.chunk[self.pos..self.end]);
-                    self.llen += avail;
-                }
-            }
-            self.pos = 0;
-            self.end = 0;
-            // EOF?
-            if (avail == 0) {
-                const r = self.f.read(&self.chunk);
-                if (r == 0) {
-                    if (self.llen > 0) {
-                        const ret = self.line[0..self.llen];
-                        self.llen = 0;
-                        return ret;
-                    }
-                    return null;
-                }
-                self.end = r;
-                continue;
+                self.append(rest);
+                self.pos = self.end;
             }
             const r = self.f.read(&self.chunk);
-            if (r == 0) {
-                const ret = self.line[0..self.llen];
-                self.llen = 0;
-                return ret;
-            }
+            self.pos = 0;
             self.end = r;
+            if (r == 0) {
+                if (self.llen > 0) return self.line[0..self.llen];
+                return null;
+            }
         }
     }
 };
 
 pub fn readAllLines(f: *File, lines: *Vec([]const u8)) void {
     var lr = LineReader.init(f.*);
+    defer lr.deinit();
     while (lr.next()) |l| {
         const m = alloc.alloc(u8, l.len) catch return;
         @memcpy(m, l);
@@ -937,7 +976,6 @@ pub fn waitAll() u8 {
     }
     return code;
 }
-pub fn flush() void {}
 // Kernel time64 layout is independent of libc's time_t padding on 32-bit.
 pub fn setTimes(path: []const u8, value: Stat, follow: bool) bool {
     const Time64 = extern struct { sec: i64, nsec: i64 };

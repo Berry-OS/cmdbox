@@ -574,7 +574,7 @@ pub fn dmesg(args: []const []const u8) u8 {
             return 1;
         }
         kfd = @intCast(fd_rc);
-        if (follow_new) _ = linux.lseek(kfd, 0, linux.SEEK.END);
+        if (follow_new) _ = u.seek(kfd, 0, linux.SEEK.END);
         var buf: [8192]u8 = undefined;
         while (!follow_new) {
             const r = linux.read(kfd, &buf, buf.len);

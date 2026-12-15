@@ -42,6 +42,8 @@ check: build
 	python3 tests/package_layout.py
 	python3 tests/extended_compat.py zig-out/bin/cmdbox
 	python3 tests/compression_compat.py zig-out/bin/cmdbox
+	python3 tests/archive_compat.py zig-out/bin/cmdbox
+	python3 tests/archive_crypt.py zig-out/bin/cmdbox
 	python3 tests/wget_compat.py zig-out/bin/cmdbox
 
 rpm:

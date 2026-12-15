@@ -7,7 +7,16 @@ case "${1-}" in
     --source-only) mode=source; shift ;;
     --srpm) mode=-bs; shift ;;
 esac
-version=$(sed -n 's/^Version:[[:space:]]*//p' cmdbox.spec)
+spec_version() {
+    # Keep the target argument, since rpmspec checks the architecture too.
+    case "${1-}" in
+        --target) set -- "$1" "$2" ;;
+        --target=*) set -- "$1" ;;
+        *) set -- ;;
+    esac
+    rpmspec -q --srpm --qf '%{version}' "$@" cmdbox.spec
+}
+version=$(spec_version "$@")
 topdir="${RPM_TOPDIR:-/tmp/cmdbox-rpmbuild}"
 mkdir -p "$topdir"
 topdir=$(cd "$topdir" && pwd)
@@ -21,13 +30,15 @@ if ! ln -s / "$topdir/.cmdbox-symlink-test" 2>/dev/null; then
 fi
 rm -f "$topdir/.cmdbox-symlink-test"
 mkdir -p "$topdir/SOURCES" "$topdir/SPECS"
+# Keep the resolved version in the packaged spec for later SRPM rebuilds.
+sed "s/^Version:.*/Version: $version/" cmdbox.spec > "$topdir/SPECS/cmdbox.spec"
 python3 packaging/layout.py --report > BUSYBOX-MIGRATION.md
 tar -cjf "$topdir/SOURCES/cmdbox-$version.tar.bz2" \
     --exclude=__pycache__ --exclude='*.pyc' \
     --transform="s,^,cmdbox-$version/," \
     Makefile build.zig src tests packaging README.md README-ja.md assets COMPATIBILITY.md BUSYBOX-MIGRATION.md \
-    LICENSE LICENSE.musl LICENSE.Zig cmdbox.spec package.sh
-cp cmdbox.spec "$topdir/SPECS/"
+    LICENSE LICENSE.musl LICENSE.Zig package.sh \
+    -C "$topdir/SPECS" cmdbox.spec
 if [ "$mode" = source ]; then
     printf '%s\n' "$topdir/SOURCES/cmdbox-$version.tar.bz2"
     exit 0
