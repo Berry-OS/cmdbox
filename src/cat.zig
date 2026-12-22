@@ -4,9 +4,7 @@
 const std = @import("std");
 const u = @import("util.zig");
 const linux = std.os.linux;
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 fn runInner(args: []const []const u8) u8 {
     var number = false;
     var nonblank = false;
@@ -61,6 +59,11 @@ fn runInner(args: []const []const u8) u8 {
     var failed = false;
     var buffer: [16384]u8 = undefined;
     const stdout = u.File{ .fd = 1 };
+    const plain = !number and !nonblank and !squeeze and !ends and !tabs and !visible;
+    var special: [256]bool = undefined; // bytes that are not copied as they are
+    for (&special, 0..) |*x, b| x.* = b == '\n' or b == '\t' and tabs or visible and (b < 32 and b != '\t' or b >= 127);
+    var output = u.Vec(u8).init(u.alloc);
+    defer output.deinit();
     for (files.items) |name| {
         const file = if (same(name, "-")) u.File{ .fd = 0 } else u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse {
             u.errf("cat: {s}: {s}\n", .{ name, u.strerr(u.errno(linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0))) });
@@ -76,57 +79,44 @@ fn runInner(args: []const []const u8) u8 {
                 break;
             }
             if (rc == 0) break;
-            if (!number and !nonblank and !squeeze and !ends and !tabs and !visible) {
+            if (plain) {
                 if (!stdout.write(buffer[0..rc])) return 1;
                 continue;
             }
-            var output = u.Vec(u8).init(u.alloc);
-            for (buffer[0..rc]) |byte| {
+            output.items.len = 0;
+            var i: usize = 0;
+            while (i < rc) {
                 if (first) {
-                    const blank = byte == '\n';
-                    if (squeeze and blank and previous_blank) continue;
+                    const blank = buffer[i] == '\n';
+                    if (squeeze and blank and previous_blank) {
+                        i += 1;
+                        continue;
+                    }
                     if (nonblank and !blank or number and !nonblank) {
-                        var buf: [32]u8 = undefined;
-                        const text = std.fmt.bufPrint(&buf, "{d: >6}\t", .{line}) catch return 1;
-                        for (text) |b| output.push(b);
+                        u.putUint(&output, line, 10, 6, ' ');
+                        output.push('\t');
                         line += 1;
                     }
                     previous_blank = blank;
+                    first = false;
                 }
-                first = byte == '\n';
+                const start = i;
+                while (i < rc and !special[buffer[i]]) i += 1;
+                output.pushSlice(buffer[start..i]);
+                if (i == rc) break;
+                const byte = buffer[i];
+                i += 1;
                 if (byte == '\n') {
                     if (ends) output.push('$');
                     output.push('\n');
+                    first = true;
                     continue;
                 }
-                if (byte == '\t' and tabs) {
-                    output.push('^');
-                    output.push('I');
-                    continue;
-                }
-                var b = byte;
-                if (visible) {
-                    if (b >= 128) {
-                        output.push('M');
-                        output.push('-');
-                        b -= 128;
-                    }
-                    if (b < 32 and (byte != '\t' or byte >= 128)) {
-                        output.push('^');
-                        output.push(b + 64);
-                        continue;
-                    }
-                    if (b == 127) {
-                        output.push('^');
-                        output.push('?');
-                        continue;
-                    }
-                }
-                output.push(b);
+                if (byte >= 128) output.pushSlice("M-");
+                const b = byte & 127;
+                if (b < 32) output.pushSlice(&.{ '^', b + 64 }) else if (b == 127) output.pushSlice("^?") else output.push(b);
             }
-            const success = stdout.write(output.items);
-            if (output.cap > 0) u.alloc.free(output.items.ptr[0..output.cap]);
-            if (!success) return 1;
+            if (!stdout.write(output.items)) return 1;
         }
     }
     return if (failed) 1 else 0;

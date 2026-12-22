@@ -8,8 +8,6 @@ const u = @import("util.zig");
 const g = @import("getopt.zig");
 const mnt = @import("mount.zig");
 
-const HELP: u8 = 200;
-const VERSION: u8 = 201;
 
 const hv = [_]g.Opt{
     .{ .name = "help", .key = 'h' },

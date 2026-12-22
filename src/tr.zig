@@ -4,9 +4,7 @@
 const std = @import("std");
 const u = @import("util.zig");
 const linux = std.os.linux;
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 fn character(s: []const u8, index: *usize) ?u8 {
     if (index.* >= s.len) return null;
     const byte = s[index.*];
@@ -150,7 +148,7 @@ fn runInner(args: []const []const u8) u8 {
         squeezed[byte] = true;
     };
     var last: ?u8 = null;
-    var buffer: [16384]u8 = undefined;
+    var buffer: [65536]u8 = undefined;
     const stdout = u.File{ .fd = 1 };
     while (true) {
         const rc = linux.read(0, &buffer, buffer.len);
@@ -158,7 +156,10 @@ fn runInner(args: []const []const u8) u8 {
         if (!u.ok(rc)) return 1;
         if (rc == 0) break;
         var used: usize = 0;
-        for (buffer[0..rc]) |original| {
+        if (!delete and !squeeze) {
+            for (buffer[0..rc]) |*byte| byte.* = map[byte.*];
+            used = rc;
+        } else for (buffer[0..rc]) |original| {
             if (removed[original]) continue;
             const byte = map[original];
             if (squeezed[byte] and last != null and last.? == byte) continue;

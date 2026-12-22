@@ -5,9 +5,9 @@
 const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
+const input = @import("input.zig");
 const g = @import("getopt.zig");
 
-const Mode = enum { first, all_but_last, from_start, last };
 
 const Amount = struct { n: u64 = 10, plus: bool = false, minus: bool = false };
 
@@ -35,19 +35,6 @@ fn parseAmount(text: []const u8) ?Amount {
     return r;
 }
 
-fn readAll(fd: i32) ?[]u8 {
-    var data = u.Vec(u8).init(u.alloc);
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const rc = linux.read(fd, &buf, buf.len);
-        if (u.errno(rc) == .INTR) continue;
-        if (!u.ok(rc)) return null;
-        if (rc == 0) break;
-        data.pushSlice(buf[0..rc]);
-    }
-    return data.items;
-}
-
 fn openFile(name: []const u8, prog: []const u8, silent: bool) ?i32 {
     if (std.mem.eql(u8, name, "-")) return 0;
     const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY, .NOCTTY = true }, 0);
@@ -71,7 +58,6 @@ fn headOne(fd: i32, name: []const u8, amt: Amount, bytes: bool, delim: u8) bool 
         // stream the first N units
         var remaining = amt.n;
         var buf: [65536]u8 = undefined;
-        var out = u.Vec(u8).init(u.alloc);
         while (remaining > 0) {
             const rc = linux.read(fd, &buf, buf.len);
             if (u.errno(rc) == .INTR) continue;
@@ -80,48 +66,68 @@ fn headOne(fd: i32, name: []const u8, amt: Amount, bytes: bool, delim: u8) bool 
                 return false;
             }
             if (rc == 0) break;
+            var end = rc;
             if (bytes) {
-                const take: usize = @intCast(@min(remaining, rc));
-                out.pushSlice(buf[0..take]);
-                remaining -= take;
+                end = @intCast(@min(remaining, rc));
+                remaining -= end;
             } else {
-                var i: usize = 0;
-                while (i < rc and remaining > 0) : (i += 1) {
-                    out.push(buf[i]);
-                    if (buf[i] == delim) remaining -= 1;
+                var at: usize = 0;
+                while (std.mem.indexOfScalarPos(u8, buf[0..rc], at, delim)) |k| {
+                    at = k + 1;
+                    remaining -= 1;
+                    if (remaining == 0) {
+                        end = at;
+                        break;
+                    }
                 }
             }
-            u.out(out.items);
-            out.items.len = 0;
+            u.out(buf[0..end]);
         }
         return true;
     }
-    // all but the last N units: needs the whole input
-    const data = readAll(fd) orelse {
-        u.errf("head: error reading '{s}'\n", .{name});
-        return false;
-    };
-    if (bytes) {
-        const keep: usize = if (amt.n >= data.len) 0 else data.len - @as(usize, @intCast(amt.n));
-        u.out(data[0..keep]);
-    } else {
-        // count delimiters from the end
-        var end = data.len;
-        var need = amt.n;
-        // a final unterminated line counts as a line
-        if (end > 0 and data[end - 1] != delim) {
-            if (need > 0) {
-                need -= 1;
-                while (end > 0 and data[end - 1] != delim) end -= 1;
-            }
-        }
-        while (need > 0 and end > 0) {
-            end -= 1; // the delimiter
-            while (end > 0 and data[end - 1] != delim) end -= 1;
-            need -= 1;
-        }
-        u.out(data[0..end]);
+    return lastUnits(fd, "head", name, amt.n, bytes, delim);
+}
+
+/// Where the last `n` bytes or lines of `data` start. An unterminated last line counts.
+fn lastStart(data: []const u8, n: u64, bytes: bool, delim: u8) usize {
+    if (bytes) return data.len - @as(usize, @intCast(@min(n, data.len)));
+    if (n == 0 or data.len == 0) return data.len;
+    var end = data.len;
+    if (data[end - 1] == delim) end -= 1;
+    var need = n;
+    while (std.mem.lastIndexOfScalar(u8, data[0..end], delim)) |at| {
+        need -= 1;
+        if (need == 0) return at + 1;
+        end = at;
     }
+    return 0;
+}
+
+/// Read everything, keeping little more than the last `n` units: tail prints those, head the rest.
+fn lastUnits(fd: i32, prog: []const u8, name: []const u8, n: u64, bytes: bool, delim: u8) bool {
+    const rest = prog[0] == 'h';
+    var buf = u.alloc.alloc(u8, 128 * 1024) catch @panic("oom");
+    defer u.alloc.free(buf);
+    var len: usize = 0;
+    while (true) {
+        if (len == buf.len) {
+            const start = lastStart(buf, n, bytes, delim);
+            if (rest) u.out(buf[0..start]);
+            std.mem.copyForwards(u8, buf, buf[start..]);
+            len -= start;
+            if (len > buf.len / 2) buf = u.alloc.realloc(buf, buf.len * 2) catch @panic("oom");
+        }
+        const rc = linux.read(fd, buf[len..].ptr, buf.len - len);
+        if (u.errno(rc) == .INTR) continue;
+        if (!u.ok(rc)) {
+            u.errf("{s}: error reading '{s}'\n", .{ prog, name });
+            return false;
+        }
+        if (rc == 0) break;
+        len += rc;
+    }
+    const start = lastStart(buf[0..len], n, bytes, delim);
+    u.out(if (rest) buf[0..start] else buf[start..len]);
     return true;
 }
 
@@ -289,6 +295,41 @@ fn run(args_in: []const []const u8, is_tail: bool) u8 {
     return rc;
 }
 
+/// Offset of the last `n` bytes or lines of a regular file, found by reading backwards;
+/// null when the input cannot be read that way (pipes, /proc, a descriptor already advanced).
+fn tailStart(fd: i32, n: u64, bytes: bool, delim: u8) ?u64 {
+    const st = u.statFd(fd) orelse return null;
+    if (st.mode & linux.S.IFMT != linux.S.IFREG or st.size == 0) return null;
+    if ((u.seek(fd, 0, 1) orelse return null) != 0) return null;
+    var buf: [32768]u8 = undefined;
+    if (bytes) {
+        // files in /sys claim a size they do not have
+        const start = st.size -| n;
+        return if (linux.pread(fd, &buf, 1, @intCast(start)) == 1) start else null;
+    }
+    var need = n;
+    var at = st.size;
+    while (at > 0) {
+        const want: usize = @intCast(@min(at, buf.len));
+        var got: usize = 0;
+        while (got < want) {
+            const rc = linux.pread(fd, buf[got..].ptr, want - got, @intCast(at - want + got));
+            if (u.errno(rc) == .INTR) continue;
+            if (!u.ok(rc) or rc == 0) return null;
+            got += rc;
+        }
+        var end = want;
+        if (at == st.size and buf[end - 1] == delim) end -= 1; // terminates the last line
+        while (std.mem.lastIndexOfScalar(u8, buf[0..end], delim)) |k| {
+            if (need <= 1) return at - want + k + 1;
+            need -= 1;
+            end = k;
+        }
+        at -= want;
+    }
+    return 0;
+}
+
 fn tailOne(fd: i32, name: []const u8, amt: Amount, bytes: bool, delim: u8) bool {
     if (amt.plus) {
         // from unit N (1-based) to the end, streaming
@@ -320,35 +361,11 @@ fn tailOne(fd: i32, name: []const u8, amt: Amount, bytes: bool, delim: u8) bool 
         }
         return true;
     }
-    const data = readAll(fd) orelse {
-        u.errf("tail: error reading '{s}'\n", .{name});
-        return false;
-    };
     if (amt.n == 0) return true;
-    if (bytes) {
-        const keep: usize = @intCast(@min(amt.n, data.len));
-        u.out(data[data.len - keep ..]);
-        return true;
+    if (tailStart(fd, amt.n, bytes, delim)) |start| {
+        if (u.seek(fd, @intCast(start), 0) != null) return tailOne(fd, name, .{ .n = 1, .plus = true }, true, delim);
     }
-    var start = data.len;
-    var need = amt.n;
-    var end = data.len;
-    if (end > 0 and data[end - 1] == delim) end -= 1;
-    // find the start of the last N lines
-    while (need > 0 and start > 0) {
-        if (end == 0) {
-            start = 0;
-            break;
-        }
-        var i = end;
-        while (i > 0 and data[i - 1] != delim) i -= 1;
-        start = i;
-        need -= 1;
-        if (i == 0) break;
-        end = i - 1;
-    }
-    u.out(data[start..]);
-    return true;
+    return lastUnits(fd, "tail", name, amt.n, bytes, delim);
 }
 
 // ---------- follow ----------

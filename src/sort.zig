@@ -7,6 +7,7 @@ const linux = std.os.linux;
 const u = @import("util.zig");
 const g = @import("getopt.zig");
 const input = @import("input.zig");
+const mem = @import("memops.zig");
 const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
     @cInclude("stdlib.h");
@@ -315,40 +316,127 @@ fn compareText(ctx: Context, a: []const u8, b: []const u8, flags: Flags) std.mat
     return if (flags.reverse) order.invert() else order;
 }
 
+fn keyFlags(ctx: Context, key: Key) Flags {
+    return if (key.own_flags and key.flags.any()) key.flags else ctx.flags;
+}
+
+/// A line and the leading part of its first key as an integer: rank(a) < rank(b) implies that a
+/// sorts before b, so most comparisons never touch the text. Equal ranks decide nothing.
+const Line = struct {
+    ptr: [*]const u8,
+    rank: u32,
+    // Without keys the length of the line. Otherwise where the first key is: its offset and,
+    // in the upper half, its length. `far` if that does not fit.
+    span: u32,
+
+    const far = std.math.maxInt(u32);
+    var delim: u8 = '\n';
+    var keyed = false;
+
+    fn init(line: []const u8, ctx: Context) Line {
+        const flags = if (keyed) keyFlags(ctx, ctx.keys[0]) else ctx.flags;
+        const key = if (keyed) keyText(line, ctx.keys[0], ctx.delimiter, flags) else line;
+        const at = @intFromPtr(key.ptr) - @intFromPtr(line.ptr);
+        return .{
+            .ptr = line.ptr,
+            .rank = rankOf(ctx, key, flags),
+            .span = if (!keyed) @intCast(@min(line.len, far)) else if (at < 0xffff and key.len < 0xffff) @intCast(key.len << 16 | at) else far,
+        };
+    }
+    /// Input without a final delimiter needs one behind it for this.
+    fn text(self: Line) []const u8 {
+        if (!keyed and self.span != far) return self.ptr[0..self.span];
+        var n: usize = if (keyed) 0 else far;
+        const V = @Vector(16, u8);
+        while (true) : (n += 16) {
+            // stay within the page: the input may end anywhere
+            if (@intFromPtr(self.ptr + n) & 4095 > 4096 - 16) {
+                for (self.ptr[n..][0..16], 0..) |ch, k| if (ch == delim) return self.ptr[0 .. n + k];
+                continue;
+            }
+            const v: V = self.ptr[n..][0..16].*;
+            const hit: u16 = @bitCast(v == @as(V, @splat(delim)));
+            if (hit != 0) return self.ptr[0 .. n + @ctz(hit)];
+        }
+    }
+    fn firstKey(self: Line, ctx: Context, flags: Flags) []const u8 {
+        if (self.span == far) return keyText(self.text(), ctx.keys[0], ctx.delimiter, flags);
+        return self.ptr[self.span & 0xffff ..][0 .. self.span >> 16];
+    }
+};
+
+fn rankOf(ctx: Context, key0: []const u8, flags: Flags) u32 {
+    var key = key0;
+    var rank: u32 = 0;
+    if (flags.numeric or flags.human and !flags.general) {
+        // sign, unit (-h only), number of integer digits, first digits
+        const human_ = !flags.numeric;
+        const n = parseNumber(key, human_, 0);
+        const long = n.integer.len >= 127;
+        if (human_ and n.end < key.len) rank = suffixRank(key[n.end]) orelse 0;
+        rank = rank << 7 | @as(u32, @intCast(@min(n.integer.len, 127)));
+        for (0..@as(usize, if (human_) 5 else 6)) |i| {
+            const digit = if (long) '0' else if (i < n.integer.len) n.integer[i] else if (i - n.integer.len < n.fraction.len) n.fraction[i - n.integer.len] else '0';
+            rank = rank << 4 | (digit - '0');
+        }
+        rank = if (n.negative) 0x7fffffff - rank else 0x80000000 | rank;
+    } else if (flags.general) {
+        // rounding to f32 keeps the order; texts that are not numbers and NaN come first
+        var end: [*c]u8 = undefined;
+        const z = zscratch(0, std.mem.trimStart(u8, key, " \t"));
+        const x = c.strtod(z, &end);
+        if (end == @as([*c]u8, @ptrCast(@constCast(z)))) {
+            rank = 0;
+        } else if (std.math.isNan(x)) {
+            rank = 1;
+        } else {
+            const bits: u32 = @bitCast(@as(f32, @floatCast(x)) + 0.0); // no -0
+            rank = if (bits >> 31 != 0) ~bits else bits | 1 << 31;
+        }
+    } else if (flags.month) {
+        rank = monthVal(key);
+    } else if (flags.version) {
+        return 0;
+    } else if (flags.random) {
+        rank = std.mem.readInt(u32, randomKey(ctx, key)[0..4], .big);
+    } else if (flags.dictionary or flags.nonprinting or flags.fold) {
+        if (flags.blank) key = std.mem.trimStart(u8, key, " \t");
+        var at: usize = 0;
+        for (0..4) |_| rank = rank << 8 | (nextChar(key, &at, flags) orelse 0);
+    } else {
+        if (flags.blank) key = std.mem.trimStart(u8, key, " \t");
+        for (0..4) |i| rank = rank << 8 | (if (i < key.len) key[i] else 0);
+    }
+    return if (flags.reverse) ~rank else rank;
+}
+
+fn lessLine(ctx: Context, a: Line, b: Line) bool {
+    if (a.rank != b.rank) return a.rank < b.rank;
+    if (Line.keyed) {
+        const flags = keyFlags(ctx, ctx.keys[0]);
+        const order = compareText(ctx, a.firstKey(ctx, flags), b.firstKey(ctx, flags), flags);
+        if (order != .eq) return order == .lt;
+        return compareFrom(ctx, 1, a.text(), b.text(), true) == .lt;
+    }
+    return compare(ctx, a.text(), b.text(), true) == .lt;
+}
+
 fn compare(ctx: Context, a: []const u8, b: []const u8, fallback: bool) std.math.Order {
+    return compareFrom(ctx, 0, a, b, fallback);
+}
+/// Compare from key number `skip` on; the ones before are known to be equal.
+fn compareFrom(ctx: Context, skip: usize, a: []const u8, b: []const u8, fallback: bool) std.math.Order {
     if (ctx.keys.len == 0) {
         const order = compareText(ctx, a, b, ctx.flags);
         if (order != .eq) return order;
-    } else for (ctx.keys) |key| {
-        var flags = if (key.own_flags) key.flags else ctx.flags;
-        if (key.own_flags and !key.flags.any()) flags = ctx.flags;
+    } else for (ctx.keys[skip..]) |key| {
+        const flags = keyFlags(ctx, key);
         const order = compareText(ctx, keyText(a, key, ctx.delimiter, flags), keyText(b, key, ctx.delimiter, flags), flags);
         if (order != .eq) return order;
     }
     if (!fallback or ctx.stable or ctx.unique) return .eq;
     const order = std.mem.order(u8, a, b);
     return if (ctx.flags.reverse) order.invert() else order;
-}
-
-fn readFd(fd: i32) ?[]u8 {
-    var cap: usize = 64 * 1024;
-    if (u.statFd(fd)) |st| {
-        if (st.mode & linux.S.IFMT == linux.S.IFREG and st.size > 0) cap = @intCast(st.size +| 1);
-    }
-    var buf = u.alloc.alloc(u8, cap) catch return null;
-    var len: usize = 0;
-    while (true) {
-        if (len == buf.len) buf = u.alloc.realloc(buf, buf.len + buf.len / 2 + 4096) catch return null;
-        const rc = linux.read(fd, buf.ptr + len, buf.len - len);
-        if (u.errno(rc) == .INTR) continue;
-        if (!u.ok(rc)) {
-            u.alloc.free(buf);
-            return null;
-        }
-        if (rc == 0) break;
-        len += rc;
-    }
-    return buf[0..len];
 }
 
 pub fn run(args: []const []const u8) u8 {
@@ -464,18 +552,20 @@ pub fn run(args: []const []const u8) u8 {
             u.errf("sort: extra operand '{s}' not allowed with --files0-from\n", .{files.items[0]});
             return 2;
         }
-        const d = (if (std.mem.eql(u8, f0, "-")) readFd(0) else input.read(f0, false)) orelse return 2;
+        const d = (if (std.mem.eql(u8, f0, "-")) input.readFd(0) else input.read(f0, false)) orelse return 2;
         var it = std.mem.splitScalar(u8, d, 0);
         while (it.next()) |nm| if (nm.len > 0) files.push(nm);
     }
     if (files.items.len == 0) files.push("-");
-    var lines = u.Vec([]const u8).init(u.alloc);
+    Line.delim = rec_delim;
+    Line.keyed = keys.items.len > 0;
+    var lines = u.Vec(Line).init(u.alloc);
     var file_ends = u.Vec(usize).init(u.alloc);
     var status: u8 = 0;
     for (files.items) |name| {
         var data: []u8 = undefined;
         if (std.mem.eql(u8, name, "-")) {
-            data = readFd(0) orelse {
+            data = input.readFd(0) orelse {
                 u.err("sort: read failed: -: Input/output error\n");
                 return 2;
             };
@@ -485,31 +575,34 @@ pub fn run(args: []const []const u8) u8 {
                 u.errf("sort: cannot read: {s}: {s}\n", .{ name, u.strerr(u.errno(rc)) });
                 return 2;
             }
-            const d = readFd(@intCast(rc));
+            const d = input.readFd(@intCast(rc));
             _ = linux.close(@intCast(rc));
             data = d orelse {
                 u.errf("sort: read failed: {s}: Is a directory\n", .{name});
                 return 2;
             };
         }
-        // build the line slices straight from the buffer: exact-size reserve, no Record vector
-        var nl: usize = 0;
-        for (data) |byte| nl += @intFromBool(byte == rec_delim);
-        lines.reserveExact(nl + 1);
+        if ((Line.keyed or data.len >= Line.far) and data.len > 0 and data[data.len - 1] != rec_delim) {
+            // Line.text() has to search for the end of the last line
+            data = u.alloc.realloc(data, data.len + 1) catch @panic("oom");
+            data.len -= 1;
+            data.ptr[data.len] = rec_delim;
+        }
+        lines.reserveExact(mem.count(data, rec_delim) + 1);
         var start: usize = 0;
         while (std.mem.indexOfScalarPos(u8, data, start, rec_delim)) |at| {
-            lines.push(data[start..at]);
+            lines.push(.init(data[start..at], ctx));
             start = at + 1;
         }
-        if (start < data.len) lines.push(data[start..]);
+        if (start < data.len) lines.push(.init(data[start..], ctx));
         file_ends.push(lines.items.len);
     }
     if (check != 0) {
         var idx: usize = 1;
         while (idx < lines.items.len) : (idx += 1) {
-            const order = compare(ctx, lines.items[idx - 1], lines.items[idx], true);
+            const order = compare(ctx, lines.items[idx - 1].text(), lines.items[idx].text(), true);
             if (order == .gt or (ctx.unique and order == .eq)) {
-                if (check == 'c') u.errf("sort: {s}:{d}: disorder: {s}\n", .{ if (files.items.len > 0) files.items[0] else "-", idx + 1, lines.items[idx] });
+                if (check == 'c') u.errf("sort: {s}:{d}: disorder: {s}\n", .{ if (files.items.len > 0) files.items[0] else "-", idx + 1, lines.items[idx].text() });
                 return 1;
             }
         }
@@ -520,23 +613,20 @@ pub fn run(args: []const []const u8) u8 {
         const nf = file_ends.items.len;
         const pos = u.alloc.alloc(usize, nf) catch return 2;
         for (pos, 0..) |*pp, k| pp.* = if (k == 0) 0 else file_ends.items[k - 1];
-        var merged = u.Vec([]const u8).init(u.alloc);
+        var merged = u.Vec(Line).init(u.alloc);
+        merged.reserveExact(lines.items.len);
         while (true) {
             var best: ?usize = null;
             for (0..nf) |k| {
                 if (pos[k] >= file_ends.items[k]) continue;
-                if (best == null or compare(ctx, lines.items[pos[k]], lines.items[pos[best.?]], true) == .lt) best = k;
+                if (best == null or lessLine(ctx, lines.items[pos[k]], lines.items[pos[best.?]])) best = k;
             }
             const bi = best orelse break;
             merged.push(lines.items[pos[bi]]);
             pos[bi] += 1;
         }
         lines = merged;
-    } else std.mem.sort([]const u8, lines.items, ctx, struct {
-        fn less(context: Context, a: []const u8, b: []const u8) bool {
-            return compare(context, a, b, true) == .lt;
-        }
-    }.less);
+    } else u.sort(Line, lines.items, ctx, lessLine);
     var dest_fd: i32 = 1;
     if (output) |name| {
         const rc = linux.open(u.zstr(name), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666);
@@ -547,14 +637,16 @@ pub fn run(args: []const []const u8) u8 {
         dest_fd = @intCast(rc);
     }
     var out = u.Vec(u8).init(u.alloc);
+    out.reserve(1 << 16);
     var previous: ?[]const u8 = null;
-    for (lines.items) |line| {
+    for (lines.items) |entry| {
+        const line = entry.text();
         if (ctx.unique and previous != null and compare(ctx, previous.?, line, false) == .eq) continue;
         out.pushSlice(line);
         out.push(rec_delim);
         previous = line;
         if (out.items.len > 1 << 16) {
-            _ = (u.File{ .fd = dest_fd }).write(out.items);
+            if (!(u.File{ .fd = dest_fd }).write(out.items)) status = 2;
             out.items.len = 0;
         }
     }

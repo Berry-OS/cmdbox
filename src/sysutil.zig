@@ -16,39 +16,15 @@ const c = @cImport({
     @cInclude("sys/resource.h");
 });
 
-const HELP: u8 = 200;
-const VERSION: u8 = 201;
+const HELP = g.HELP;
+const VERSION = g.VERSION;
 
-fn common(prog: []const u8, key: u8, usage: []const u8) ?u8 {
-    if (key == HELP) {
-        u.out(usage);
-        return 0;
-    }
-    if (key == VERSION) {
-        u.outf("{s} (cmdbox)\n", .{prog});
-        return 0;
-    }
-    return null;
-}
+const common = g.common;
 
-const hv = [_]g.Opt{
-    .{ .name = "help", .key = HELP },
-    .{ .name = "version", .key = VERSION },
-};
+const hv = g.help_version;
 
 fn readFile(path: []const u8) ?[]u8 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
-    if (!u.ok(rc)) return null;
-    defer _ = linux.close(@intCast(rc));
-    var data = u.Vec(u8).init(u.alloc);
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const r = linux.read(@intCast(rc), &buf, buf.len);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r) or r == 0) break;
-        data.pushSlice(buf[0..r]);
-    }
-    return data.items;
+    return @import("input.zig").readFile(path, true);
 }
 
 // ===================== renice =====================
@@ -775,7 +751,7 @@ pub fn chroot(args: []const []const u8) u8 {
     }
     var cmd = u.Vec([]const u8).init(u.alloc);
     if (rest.len > 1) {
-        for (rest[1..]) |a| cmd.push(a);
+        cmd.pushSlice(rest[1..]);
     } else {
         cmd.push(u.getEnv("SHELL") orelse "/bin/sh");
         cmd.push("-i");
@@ -1015,7 +991,7 @@ pub fn swapon(args: []const []const u8) u8 {
             devs.push(dev);
         }
     }
-    for (p.operands.items) |d| devs.push(d);
+    devs.pushSlice(p.operands.items);
     var rc: u8 = 0;
     for (devs.items) |d| {
         if (ifexists and u.stat(d, true) == null) continue;
@@ -1060,7 +1036,7 @@ pub fn swapoff(args: []const []const u8) u8 {
             if (t.next()) |nm| devs.push(nm);
         }
     }
-    for (p.operands.items) |d| devs.push(d);
+    devs.pushSlice(p.operands.items);
     if (devs.items.len == 0 and !all) {
         u.err("swapoff: no swap device or file specified\n");
         return 1;

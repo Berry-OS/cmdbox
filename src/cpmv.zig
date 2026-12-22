@@ -62,11 +62,6 @@ fn esc(en: linux.E) []const u8 {
     return u.strerr(en);
 }
 
-fn isTty(fd: i32) bool {
-    var t: [64]u8 = undefined;
-    return u.ok(linux.ioctl(fd, 0x5401, @intFromPtr(&t)));
-}
-
 fn confirm(ctx: *Ctx, comptime what: []const u8, path: []const u8) bool {
     u.errf("{s}: " ++ what ++ " '{s}'? ", .{ ctx.prog, path });
     var buf: [64]u8 = undefined;
@@ -88,15 +83,7 @@ fn joinPath(dir: []const u8, name: []const u8) []const u8 {
     return std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ dir, name }) catch name;
 }
 
-fn baseName(p: []const u8) []const u8 {
-    var s = p;
-    while (s.len > 1 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
-    if (std.mem.lastIndexOfScalar(u8, s, '/')) |i| {
-        if (s.len == 1) return s;
-        return s[i + 1 ..];
-    }
-    return s;
-}
+const baseName = @import("fileutil.zig").baseName;
 
 fn stripSlashes(p: []const u8) []const u8 {
     var s = p;
@@ -189,27 +176,16 @@ fn copyData(ctx: *Ctx, src_fd: i32, dst_fd: i32, st: u.Stat, dst_regular: bool) 
                         _ = linux.syscall3(.lseek, @as(usize, @intCast(dst_fd)), @intCast(pending_hole), 1);
                         pending_hole = 0;
                     }
-                    if (!writeAll(dst_fd, blk)) return false;
+                    if (!(u.File{ .fd = dst_fd }).write(blk)) return false;
                 }
                 off += n;
             }
-        } else if (!writeAll(dst_fd, buf[0..r])) return false;
+        } else if (!(u.File{ .fd = dst_fd }).write(buf[0..r])) return false;
         total += r;
     }
     if (sparse and pending_hole > 0) {
         _ = linux.syscall3(.lseek, @as(usize, @intCast(dst_fd)), @intCast(pending_hole), 1);
         _ = linux.syscall2(.ftruncate, @as(usize, @intCast(dst_fd)), @intCast(total));
-    }
-    return true;
-}
-
-fn writeAll(fd: i32, data: []const u8) bool {
-    var n: usize = 0;
-    while (n < data.len) {
-        const r = linux.write(fd, data.ptr + n, data.len - n);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r) or r == 0) return false;
-        n += r;
     }
     return true;
 }
@@ -488,23 +464,6 @@ fn makeSymlinkCopy(ctx: *Ctx, src: []const u8, dst: []const u8, backup_name: ?[]
     }
     verboseMsg(ctx, src, dst, backup_name);
     return true;
-}
-
-/// is `dst` (or, when it does not exist yet, its parent chain) the directory `st` or inside it?
-fn destInside(dst: []const u8, dst_lst: ?u.Stat, st: u.Stat) bool {
-    var cur: []const u8 = dst;
-    if (dst_lst == null) cur = std.fs.path.dirname(dst) orelse ".";
-    if (cur.len == 0) cur = ".";
-    var n: usize = 0;
-    while (n < 256) : (n += 1) {
-        const s = u.stat(cur, true) orelse return false;
-        if (sameFile(s, st)) return true;
-        const up = std.fmt.allocPrint(u.alloc, "{s}/..", .{cur}) catch return false;
-        const ps = u.stat(up, true) orelse return false;
-        if (sameFile(ps, s)) return false;
-        cur = up;
-    }
-    return false;
 }
 
 fn copyDir(ctx: *Ctx, src: []const u8, dst: []const u8, st: u.Stat, dst_lst: ?u.Stat, top: bool) bool {
@@ -997,7 +956,7 @@ fn moveOne(ctx: *Ctx, src: []const u8, dst: []const u8) void {
                 ctx.failed = true;
                 return;
             }
-        } else if (!ctx.force and isTty(0) and d.mode & 0o200 == 0 and !isDirSt(d)) {
+        } else if (!ctx.force and u.isTty(0) and d.mode & 0o200 == 0 and !isDirSt(d)) {
             u.errf("mv: replace '{s}', overriding mode {o:0>4} ({s})? ", .{ dst, d.mode & 0o7777, "-r--r--r--" });
             var b: [8]u8 = undefined;
             const n = linux.read(0, &b, 1);

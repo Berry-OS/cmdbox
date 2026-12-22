@@ -5,6 +5,7 @@
 const std = @import("std");
 const u = @import("util.zig");
 const g = @import("getopt.zig");
+const input = @import("input.zig");
 const c = @cImport({
     @cInclude("stdio.h");
 });
@@ -18,6 +19,7 @@ const Item = struct {
     bytes: usize = 0,
     radix: u8 = 'x', // for addr
     width: usize = 0, // for _c/_p/_u and blank padding
+    fill: u8 = 0, // unsigned conversion that is just padding and digits: the padding; 0 = use printf
 };
 
 const Unit = struct { reps: usize = 1, items: []Item, trim_last: bool = false };
@@ -131,6 +133,10 @@ fn parseFormat(text: []const u8) bool {
             const spec = text[i..jp]; // "%" flags width .prec
             if (jp >= text.len) return false;
             var it = Item{ .kind = .lit, .text = spec, .width = width };
+            const flags = text[i + 1 .. j];
+            if (prec) |pv| {
+                if (pv == width and pv > 0) it.fill = '0';
+            } else if (flags.len == 0) it.fill = ' ' else if (std.mem.eql(u8, flags, "0")) it.fill = '0';
             if (text[jp] == '_') {
                 if (jp + 1 >= text.len) return false;
                 const k = text[jp + 1];
@@ -204,26 +210,18 @@ fn unitBytes(un: Unit) usize {
     return t * un.reps;
 }
 
-var addr_out: u64 = 0;
-
 fn emitSpec(o: *u.Vec(u8), spec: []const u8, mod: []const u8, conv: u8, comptime T: type, v: T) void {
     var fmt: [64]u8 = undefined;
     const f = std.fmt.bufPrintZ(&fmt, "{s}{s}{c}", .{ spec, mod, conv }) catch return;
     var buf: [256]u8 = undefined;
     const n = c.snprintf(&buf, buf.len, f.ptr, v);
-    if (n > 0) for (buf[0..@min(@as(usize, @intCast(n)), buf.len - 1)]) |ch| o.push(ch);
+    if (n > 0) o.pushSlice(buf[0..@min(@as(usize, @intCast(n)), buf.len - 1)]);
 }
 
 fn pad(o: *u.Vec(u8), s: []const u8, width: usize, left: bool) void {
-    if (!left) {
-        var k = s.len;
-        while (k < width) : (k += 1) o.push(' ');
-    }
-    for (s) |ch| o.push(ch);
-    if (left) {
-        var k = s.len;
-        while (k < width) : (k += 1) o.push(' ');
-    }
+    if (!left) o.pushN(' ', width -| s.len);
+    o.pushSlice(s);
+    if (left) o.pushN(' ', width -| s.len);
 }
 
 fn leftFlag(spec: []const u8) bool {
@@ -240,13 +238,76 @@ fn readInt(data: []const u8, n: usize) u64 {
 }
 
 fn printAddr(o: *u.Vec(u8), it: Item, addr: u64) void {
-    const mod = "ll";
-    const conv = it.radix;
-    emitSpec(o, it.text, mod, conv, u64, addr);
+    emitUint(o, it, if (it.radix == 'd') 'u' else it.radix, addr);
 }
 
-fn render(o: *u.Vec(u8), un: Unit, data: []const u8, have: usize, base_off: *usize, line_addr: u64, first: bool) void {
-    _ = first;
+fn emitUint(o: *u.Vec(u8), it: Item, conv: u8, v: u64) void {
+    const base: u8 = switch (conv) {
+        'o' => 8,
+        'u' => 10,
+        'x' => 16,
+        else => 0,
+    };
+    if (it.fill != 0 and base != 0) u.putUint(o, v, base, it.width, it.fill) else emitSpec(o, it.text, "ll", conv, u64, v);
+}
+
+/// Units made of plain hex/octal numbers, printable characters and text (the standard formats
+/// except -c and -d), with all their data present: written without a call per item.
+fn renderPlain(o: *u.Vec(u8), un: Unit, data: []const u8) bool {
+    var room: usize = 0;
+    var need: usize = 0;
+    for (un.items) |it| switch (it.kind) {
+        .lit => room += it.text.len,
+        .int_u => {
+            if (it.fill != '0' or it.bytes > 4 or it.conv != 'x' and it.conv != 'o') return false;
+            if (it.width != if (it.conv == 'x') it.bytes * 2 else (it.bytes * 8 + 2) / 3) return false;
+            room += it.width;
+            need += it.bytes;
+        },
+        .c_print => {
+            if (it.width > 1) return false;
+            room += 1;
+            need += 1;
+        },
+        else => return false,
+    };
+    if (data.len < need * un.reps) return false;
+    o.reserve(room * un.reps);
+    var w = o.items.ptr + o.items.len;
+    var d = data.ptr;
+    for (0..un.reps) |_| for (un.items) |it| switch (it.kind) {
+        .lit => for (it.text) |ch| {
+            w[0] = ch;
+            w += 1;
+        },
+        .int_u => {
+            var v: u32 = 0;
+            for (0..it.bytes) |k| v |= @as(u32, d[k]) << @intCast(8 * k);
+            d += it.bytes;
+            const shift: u5 = if (it.conv == 'x') 4 else 3;
+            var k = it.width;
+            while (k > 0) : (v >>= shift) {
+                k -= 1;
+                w[k] = "0123456789abcdef"[v & ((@as(u32, 1) << shift) - 1)];
+            }
+            w += it.width;
+        },
+        else => {
+            w[0] = if (d[0] >= 0x20 and d[0] < 0x7f) d[0] else '.';
+            w += 1;
+            d += 1;
+        },
+    };
+    if (un.trim_last and un.items[un.items.len - 1].kind == .lit) w -= 1;
+    o.items.len = @intFromPtr(w) - @intFromPtr(o.items.ptr);
+    return true;
+}
+
+fn render(o: *u.Vec(u8), un: Unit, data: []const u8, have: usize, base_off: *usize, line_addr: u64) void {
+    if (un.reps > 0 and un.items.len > 0 and base_off.* <= have and renderPlain(o, un, data[base_off.*..have])) {
+        base_off.* += unitBytes(un);
+        return;
+    }
     var rep: usize = 0;
     while (rep < un.reps) : (rep += 1) {
         for (un.items, 0..) |it, item_idx| {
@@ -254,7 +315,7 @@ fn render(o: *u.Vec(u8), un: Unit, data: []const u8, have: usize, base_off: *usi
                 .lit => {
                     var text = it.text;
                     if (un.trim_last and rep == un.reps - 1 and item_idx == un.items.len - 1) text = text[0 .. text.len - 1];
-                    for (text) |ch| o.push(ch);
+                    o.pushSlice(text);
                 },
                 .addr => printAddr(o, it, line_addr),
                 .addr_end => {},
@@ -267,11 +328,10 @@ fn render(o: *u.Vec(u8), un: Unit, data: []const u8, have: usize, base_off: *usi
                         switch (it.kind) {
                             .c_name, .c_print, .c_ascii, .chr, .str => o.pushN(' ', it.width),
                             else => {
-                                var tv = u.Vec(u8).init(u.alloc);
+                                const from = o.items.len;
                                 const zero = [_]u8{0} ** 8;
-                                renderOne(&tv, it, zero[0..it.bytes]);
-                                var k: usize = 0;
-                                while (k < tv.items.len) : (k += 1) o.push(' ');
+                                renderOne(o, it, zero[0..it.bytes]);
+                                @memset(o.items[from..], ' ');
                             },
                         }
                         continue;
@@ -295,7 +355,7 @@ fn renderOne(o: *u.Vec(u8), it: Item, d: []const u8) void {
             }
             emitSpec(o, it.text, "ll", it.conv, i64, sv);
         },
-        .int_u => emitSpec(o, it.text, "ll", it.conv, u64, readInt(d, it.bytes)),
+        .int_u => emitUint(o, it, it.conv, readInt(d, it.bytes)),
         .flt => {
             var buf = [_]u8{0} ** 8;
             @memcpy(buf[0..d.len], d);
@@ -470,98 +530,50 @@ pub fn run(args: []const []const u8) u8 {
     }
     if (blocksize == 0) blocksize = 16;
 
-    // gather input
     var files = p.operands;
     if (files.items.len == 0) files.push("-");
-    var rc: u8 = 0;
-    var failed_files: usize = 0;
-    var data = u.Vec(u8).init(u.alloc);
-    defer if (failed_files > 0 and failed_files == files.items.len) u.err("hexdump: all input file arguments failed\n");
-    for (files.items) |name| {
-        var f: u.File = undefined;
-        const is_stdin = std.mem.eql(u8, name, "-");
-        if (is_stdin) f = .{ .fd = 0 } else f = u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse {
-            const e = std.os.linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
-            u.errf("hexdump: {s}: {s}\n", .{ name, u.strerr(u.errno(e)) });
-            rc = 1;
-            failed_files += 1;
-            continue;
-        };
-        var buf: [65536]u8 = undefined;
-        while (true) {
-            const n = f.read(&buf);
-            if (n == 0) break;
-            for (buf[0..n]) |b| data.push(b);
-            if (limit != null and data.items.len >= skip + limit.?) break;
-        }
-        if (!is_stdin) f.close();
-    }
-    var all = data.items;
-    if (skip >= all.len) {
-        if (data.items.len == 0 and rc != 0) return rc;
-        all = all[all.len..];
-    } else all = all[@intCast(skip)..];
-    if (limit) |l| if (all.len > l) {
-        all = all[0..@intCast(l)];
-    };
+    var in = input.Concat{ .names = files.items };
+    defer if (in.failed == files.items.len) u.err("hexdump: all input file arguments failed\n");
+    const skipped = in.skip(skip);
 
     var o = u.Vec(u8).init(u.alloc);
-    var off: usize = 0;
-    var prev: ?[]const u8 = null;
+    const block = u.alloc.alloc(u8, blocksize) catch @panic("oom");
+    const last = u.alloc.alloc(u8, blocksize) catch @panic("oom"); // the previous full block
+    var have_last = false;
     var squeezing = false;
-    const first_pass = true;
-    if (all.len == 0) {
-        // nothing to dump: hexdump prints nothing, except the end address when -s skipped everything
-        if (data.items.len > 0 and skip >= data.items.len) {
-            for (fss.items) |fs| {
-                if (!isEndFs(fs)) continue;
-                for (fs) |un| for (un.items) |it| switch (it.kind) {
-                    .addr_end => printAddr(&o, it, data.items.len),
-                    .lit => for (it.text) |ch| o.push(ch),
-                    else => {},
-                };
-            }
-            u.out(o.items);
-        }
-        return rc;
-    }
-    while (off < all.len) {
-        const end = @min(off + blocksize, all.len);
-        const chunk = all[off..end];
+    var off: u64 = 0;
+    while (true) {
+        const chunk = in.read(block[0..@intCast(@min(blocksize, if (limit) |l| l - off else blocksize))]);
+        if (chunk.len == 0) break;
+        defer off += chunk.len;
         const full = chunk.len == blocksize;
-        if (squeeze and full and prev != null and std.mem.eql(u8, prev.?, chunk)) {
-            if (!squeezing) {
-                o.push('*');
-                o.push('\n');
-                squeezing = true;
-            }
-            off = end;
+        if (squeeze and full and have_last and std.mem.eql(u8, last, chunk)) {
+            if (!squeezing) o.pushSlice("*\n");
+            squeezing = true;
             continue;
         }
         squeezing = false;
-        prev = if (full) chunk else null;
+        have_last = full;
+        if (full) @memcpy(last, chunk);
         for (fss.items) |fs| {
             if (isEndFs(fs)) continue;
             var bo: usize = 0;
-            for (fs) |un| render(&o, un, chunk, chunk.len, &bo, skip + off, first_pass);
+            for (fs) |un| render(&o, un, chunk, chunk.len, &bo, skip + off);
         }
-        off = end;
         if (o.items.len > 32768) {
             u.out(o.items);
             o.items.len = 0;
         }
     }
-    // end address (_A)
-    for (fss.items) |fs| {
+    // end address (_A); when nothing was dumped, only if -s skipped a non-empty input completely
+    if (off > 0 or skipped > 0 and in.read(block[0..1]).len == 0) for (fss.items) |fs| {
         if (!isEndFs(fs)) continue;
-        for (fs) |un| {
-            for (un.items) |it| switch (it.kind) {
-                .addr_end => printAddr(&o, it, skip + all.len),
-                .lit => for (it.text) |ch| o.push(ch),
-                else => {},
-            };
-        }
-    }
+        for (fs) |un| for (un.items) |it| switch (it.kind) {
+            .addr_end => printAddr(&o, it, skipped + off),
+            .lit => o.pushSlice(it.text),
+            else => {},
+        };
+    };
     u.out(o.items);
-    return rc;
+    return @intFromBool(in.failed > 0);
 }

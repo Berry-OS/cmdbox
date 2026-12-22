@@ -73,11 +73,11 @@ fn cell(o: *u.Vec(u8), bytes: u64, f: Fmt) void {
     o.push(' ');
     var k: usize = s.len;
     while (k < 11) : (k += 1) o.push(' ');
-    for (s) |ch| o.push(ch);
+    o.pushSlice(s);
 }
 
 fn label(o: *u.Vec(u8), l: []const u8) void {
-    for (l) |ch| o.push(ch);
+    o.pushSlice(l);
     var k = l.len;
     while (k < 7) : (k += 1) o.push(' ');
 }
@@ -86,7 +86,7 @@ fn hdrCell(o: *u.Vec(u8), l: []const u8) void {
     o.push(' ');
     var k = l.len;
     while (k < 11) : (k += 1) o.push(' ');
-    for (l) |ch| o.push(ch);
+    o.pushSlice(l);
 }
 
 fn once(f: Fmt, wide: bool, lohi: bool, total: bool, committed: bool) void {

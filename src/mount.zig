@@ -65,19 +65,7 @@ fn flushOut() void {
 
 // ---------------------------------------------------------------- file helpers
 pub fn readFile(path: []const u8) ?[]u8 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
-    if (!u.ok(rc)) return null;
-    defer _ = linux.close(@intCast(rc));
-    var data = u.Vec(u8).init(u.alloc);
-    var buf: [1 << 15]u8 = undefined;
-    while (true) {
-        const r = linux.read(@intCast(rc), &buf, buf.len);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r)) return null;
-        if (r == 0) break;
-        data.pushSlice(buf[0..r]);
-    }
-    return data.items;
+    return @import("input.zig").readFile(path, false);
 }
 
 fn unescapeOct(s: []const u8) []const u8 {

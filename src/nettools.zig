@@ -5,23 +5,12 @@
 const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
+const inet = @import("inet.zig");
 const g = @import("getopt.zig");
 
 // ---------------------------------------------------------------- helpers
 fn readFile(path: []const u8) ?[]u8 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
-    if (!u.ok(rc)) return null;
-    defer _ = linux.close(@intCast(rc));
-    var data = u.Vec(u8).init(u.alloc);
-    var buf: [1 << 15]u8 = undefined;
-    while (true) {
-        const r = linux.read(@intCast(rc), &buf, buf.len);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r)) return null;
-        if (r == 0) break;
-        data.pushSlice(buf[0..r]);
-    }
-    return data.items;
+    return @import("input.zig").readFile(path, false);
 }
 
 fn readTrim(path: []const u8) []const u8 {
@@ -222,38 +211,7 @@ fn loadV6() []AddrV6 {
     return out.items;
 }
 
-fn fmtV6(a: [16]u8) []const u8 {
-    var groups: [8]u16 = undefined;
-    for (0..8) |i| groups[i] = (@as(u16, a[i * 2]) << 8) | a[i * 2 + 1];
-    // longest run of zero groups (length >= 2) is compressed
-    var best_start: usize = 8;
-    var best_len: usize = 0;
-    var i: usize = 0;
-    while (i < 8) {
-        if (groups[i] == 0) {
-            var j = i;
-            while (j < 8 and groups[j] == 0) j += 1;
-            if (j - i > best_len) {
-                best_len = j - i;
-                best_start = i;
-            }
-            i = j;
-        } else i += 1;
-    }
-    var o = u.Vec(u8).init(u.alloc);
-    i = 0;
-    while (i < 8) {
-        if (best_len >= 2 and i == best_start) {
-            o.pushSlice("::");
-            i += best_len;
-            continue;
-        }
-        if (o.items.len > 0 and o.items[o.items.len - 1] != ':') o.push(':');
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "{x}", .{groups[i]}) catch "");
-        i += 1;
-    }
-    return o.items;
-}
+const fmtV6 = inet.fmtV6;
 
 fn scopeName(s: u32) []const u8 {
     return switch (s) {
@@ -431,10 +389,6 @@ fn setAddr(fd: i32, name: []const u8, req: u32, ip: u32) bool {
 fn ifconfigErr(what: []const u8) u8 {
     u.errf("SIOC{s}: {s}\n", .{ what, "Operation failed" });
     return 255;
-}
-
-fn errnoText(what: []const u8) void {
-    u.errf("{s}\n", .{what});
 }
 
 const help_text = "Usage:\n  ifconfig [-a] [-v] [-s] <interface> [[<AF>] <address>]\n  [add <address>[/<prefixlen>]]\n  [del <address>[/<prefixlen>]]\n  [[-]broadcast [<address>]]  [[-]pointopoint [<address>]]\n  [netmask <address>]  [dstaddr <address>]  [tunnel <address>]\n  [outfill <NN>] [keepalive <NN>]\n  [hw <HW> <address>]  [metric <NN>]  [mtu <NN>]\n  [[-]trailers]  [[-]arp]  [[-]allmulti]\n  [multicast]  [[-]promisc]\n  [mem_start <NN>]  [io_addr <NN>]  [irq <NN>]  [media <type>]\n  [txqueuelen <NN>]\n  [[-]dynamic]\n  [up|down] ...\n\n  <HW>=Hardware Type.\n  List of possible hardware types:\n    loop (Local Loopback) slip (Serial Line IP) cslip (VJ Serial Line IP)\n    slip6 (6-bit Serial Line IP) cslip6 (VJ 6-bit Serial Line IP) adaptive (Adaptive Serial Line IP)\n    ash (Ash) ether (Ethernet) ax25 (AMPR AX.25)\n    netrom (AMPR NET/ROM) rose (AMPR ROSE) tunnel (IPIP Tunnel)\n    ppp (Point-to-Point Protocol) hdlc ((Cisco)-HDLC) lapb (LAPB)\n    arcnet (ARCnet) dlci (Frame Relay DLCI) frad (Frame Relay Access Device)\n    sit (IPv6-in-IPv4) fddi (Fiber Distributed Data Interface) hippi (HIPPI)\n    irda (IrLAP) ec (Econet) x25 (generic X.25)\n    infiniband (InfiniBand) eui64 (Generic EUI-64)\n  <AF>=Address family. Default: inet\n  List of possible address families:\n    unix (UNIX Domain) inet (DARPA Internet) inet6 (IPv6)\n    ax25 (AMPR AX.25) netrom (AMPR NET/ROM) rose (AMPR ROSE)\n    ipx (Novell IPX) ddp (Appletalk DDP) ec (Econet)\n    ash (Ash) x25 (CCITT X.25)\n";
@@ -655,35 +609,10 @@ fn ipv6Change(name: []const u8, spec: []const u8, add: bool) u8 {
         addr_s = spec[0..i];
         plen = std.fmt.parseInt(u32, spec[i + 1 ..], 10) catch 64;
     }
-    var a: [16]u8 = [_]u8{0} ** 16;
-    // parse "a:b::c" style addresses
-    var groups = u.Vec(u16).init(u.alloc);
-    var tail = u.Vec(u16).init(u.alloc);
-    var dbl = false;
-    var it = std.mem.splitScalar(u8, addr_s, ':');
-    var empty_run: usize = 0;
-    while (it.next()) |p| {
-        if (p.len == 0) {
-            empty_run += 1;
-            if (empty_run == 1 or empty_run == 2) dbl = true;
-            continue;
-        }
-        const v = std.fmt.parseInt(u16, p, 16) catch return 255;
-        if (dbl) tail.push(v) else groups.push(v);
-    }
-    if (groups.items.len + tail.items.len > 8) return 255;
-    var gi: usize = 0;
-    for (groups.items) |gv| {
-        a[gi * 2] = @intCast(gv >> 8);
-        a[gi * 2 + 1] = @intCast(gv & 0xff);
-        gi += 1;
-    }
-    var ti: usize = 8 - tail.items.len;
-    for (tail.items) |tv| {
-        a[ti * 2] = @intCast(tv >> 8);
-        a[ti * 2 + 1] = @intCast(tv & 0xff);
-        ti += 1;
-    }
+    const a = inet.parseV6(addr_s) orelse {
+        u.errf("{s}: Resolver Error 0 (no error)\n", .{addr_s});
+        return 255;
+    };
     const fd = linux.socket(10, 2, 0);
     if (!u.ok(fd)) return 255;
     defer _ = linux.close(@intCast(fd));
@@ -949,6 +878,140 @@ fn routeChange(add: bool, args: []const []const u8) u8 {
     return 0;
 }
 
+// ---- IPv6 routes
+const RTF_ADDRCONF = 0x00040000;
+const RTF_CACHE = 0x01000000;
+
+fn route6Flags(f: u32) []const u8 {
+    const names = [_]struct { bit: u32, ch: u8 }{
+        .{ .bit = 0x2, .ch = 'G' },        .{ .bit = 0x4, .ch = 'H' },          .{ .bit = 0x00010000, .ch = 'D' },
+        .{ .bit = RTF_ADDRCONF, .ch = 'A' }, .{ .bit = RTF_CACHE, .ch = 'C' },    .{ .bit = 0x00020000, .ch = 'a' },
+        .{ .bit = 0x00400000, .ch = 'e' }, .{ .bit = 0x20, .ch = 'm' },         .{ .bit = 0x00200000, .ch = 'n' },
+    };
+    var o = u.Vec(u8).init(u.alloc);
+    o.push(if (f & 0x200 != 0) '!' else 'U');
+    for (names) |n| if (f & n.bit != 0) o.push(n.ch);
+    return o.items;
+}
+
+/// The next field of /proc/net/ipv6_route: 32 hex digits.
+fn hexAddr(t: ?[]const u8) ?[16]u8 {
+    const s = t orelse return null;
+    var a: [16]u8 = undefined;
+    if (s.len != 32) return null;
+    _ = std.fmt.hexToBytes(&a, s) catch return null;
+    return a;
+}
+
+fn showRoutes6(cache: bool) void {
+    var o = u.Vec(u8).init(u.alloc);
+    o.pushSlice("Kernel IPv6 routing table\nDestination                    Next Hop                   Flag Met Ref Use If\n");
+    const show = struct {
+        fn f(a: [16]u8) []const u8 { // as net-tools prints "any"
+            return if (std.mem.allEqual(u8, &a, 0)) "[::]" else inet.fmtV6(a);
+        }
+    }.f;
+    var lines = std.mem.splitScalar(u8, readFile("/proc/net/ipv6_route") orelse "", '\n');
+    while (lines.next()) |l| {
+        var it = std.mem.tokenizeAny(u8, l, " \t");
+        const dest = hexAddr(it.next()) orelse continue;
+        const plen = std.fmt.parseInt(u32, it.next() orelse continue, 16) catch continue;
+        _ = it.next(); // source and its length
+        _ = it.next();
+        const via = hexAddr(it.next()) orelse continue;
+        var v: [4]u32 = undefined; // metric, references, use, flags
+        for (&v) |*x| x.* = std.fmt.parseInt(u32, it.next() orelse "0", 16) catch 0;
+        if (v[3] & RTF_CACHE != 0 and !cache) continue;
+        const d = std.fmt.allocPrint(u.alloc, "{s}/{d}", .{ show(dest), plen }) catch continue;
+        const metric = std.fmt.allocPrint(u.alloc, "{d}", .{@as(i32, @bitCast(v[0]))}) catch continue;
+        o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <30} {s: <26} {s: <4} {s: <3} {d: <1} {d: >5} {s}\n", .{ d, show(via), route6Flags(v[3]), metric, v[1], v[2], it.next() orelse "" }) catch "");
+    }
+    u.out(o.items);
+}
+
+const In6Rtmsg = extern struct {
+    dst: [16]u8 = @splat(0),
+    src: [16]u8 = @splat(0),
+    gateway: [16]u8 = @splat(0),
+    kind: u32 = 0,
+    dst_len: u16 = 0,
+    src_len: u16 = 0,
+    metric: u32 = 1,
+    info: c_ulong = 0,
+    flags: u32 = 1, // up
+    ifindex: i32 = 0,
+};
+
+fn route6Change(add: bool, args: []const []const u8) u8 {
+    var rt = In6Rtmsg{};
+    var target: ?[]const u8 = null;
+    var dev: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const val: ?[]const u8 = if (i + 1 < args.len) args[i + 1] else null;
+        if (std.mem.eql(u8, a, "gw")) {
+            const v = val orelse return usageErr();
+            const gw = inet.resolve(v, .v6) orelse {
+                u.errf("route: resolving {s} failed\n", .{v});
+                return 255;
+            };
+            rt.gateway = gw.bytes;
+            rt.flags |= 2;
+            if (gw.scope != 0) rt.ifindex = @intCast(gw.scope);
+            i += 1;
+        } else if (std.mem.eql(u8, a, "metric")) {
+            rt.metric = std.fmt.parseInt(u32, val orelse return usageErr(), 10) catch return usageErr();
+            i += 1;
+        } else if (std.mem.eql(u8, a, "dev")) {
+            dev = val orelse return usageErr();
+            i += 1;
+        } else if (std.mem.eql(u8, a, "reject")) {
+            rt.flags |= 0x200;
+        } else if (std.mem.eql(u8, a, "mod")) {
+            rt.flags |= 0x20;
+        } else if (std.mem.eql(u8, a, "dyn")) {
+            rt.flags |= 0x10;
+        } else if (target == null) {
+            target = a;
+        } else if (dev == null) {
+            dev = a;
+        } else return usageErr();
+    }
+    const tgt = target orelse return usageErr();
+    if (!std.mem.eql(u8, tgt, "default")) {
+        const slash = std.mem.indexOfScalar(u8, tgt, '/') orelse tgt.len;
+        rt.dst_len = 128;
+        if (slash < tgt.len) rt.dst_len = std.fmt.parseInt(u16, tgt[slash + 1 ..], 10) catch 999;
+        if (rt.dst_len > 128) {
+            u.errf("route: bad prefix length {s}\n", .{tgt[slash + 1 ..]});
+            return 255;
+        }
+        const d = inet.resolve(tgt[0..slash], .v6) orelse {
+            u.errf("{s}: Unknown host\n", .{tgt[0..slash]});
+            return 255;
+        };
+        rt.dst = d.bytes;
+    }
+    if (rt.dst_len == 128) rt.flags |= 4;
+    if (dev) |dv| rt.ifindex = @intCast(inet.ifIndex(dv) orelse {
+        u.errf("SIOCGIFINDEX: No such device\n", .{});
+        return 255;
+    });
+    const s = linux.socket(linux.AF.INET6, 2, 0);
+    if (!u.ok(s)) {
+        u.errf("route: socket: {s}\n", .{u.strerr(u.errno(s))});
+        return 255;
+    }
+    defer _ = linux.close(@intCast(s));
+    const rc = linux.ioctl(@intCast(s), if (add) 0x890B else 0x890C, @intFromPtr(&rt));
+    if (!u.ok(rc)) {
+        u.errf("SIOC{s}RT: {s}\n", .{ if (add) "ADD" else "DEL", u.strerr(u.errno(rc)) });
+        return 7;
+    }
+    return 0;
+}
+
 fn usageErr() u8 {
     u.err("Usage: route [-nNvee] [-FC] [<AF>]           List kernel routing tables\n       route [-v] [-FC] {add|del|flush} ...        Modify routing table for AF.\n\n       route {-h|--help} [<AF>]                    Detailed usage syntax for specified AF.\n       route {-V|--version}                        Display version/author and exit.\n\n        -net            Net-style destination\n");
     return 255;
@@ -959,6 +1022,8 @@ pub fn route(args: []const []const u8) u8 {
     var ext: u32 = 0;
     var i: usize = 0;
     var cmd: ?[]const u8 = null;
+    var v6 = false;
+    var cache = false;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "add") or std.mem.eql(u8, a, "del") or std.mem.eql(u8, a, "delete")) {
@@ -976,19 +1041,42 @@ pub fn route(args: []const []const u8) u8 {
             for (a[1..]) |ch| switch (ch) {
                 'n' => numeric = true,
                 'e' => ext += 1,
-                'C', 'F', 'N', 'v' => {},
+                '4' => v6 = false,
+                '6' => v6 = true,
+                'C' => cache = true,
+                'F', 'N', 'v' => {},
                 else => is_opt = false,
             };
             if (is_opt) continue;
         }
-        if (std.mem.eql(u8, a, "-A")) {
-            i += 1;
+        if (std.mem.eql(u8, a, "-A")) continue; // the family follows
+        if (std.mem.eql(u8, a, "inet") or std.mem.eql(u8, a, "--inet")) {
+            v6 = false;
             continue;
         }
-        if (std.mem.eql(u8, a, "inet") or std.mem.eql(u8, a, "inet6")) continue;
+        if (std.mem.eql(u8, a, "inet6") or std.mem.eql(u8, a, "--inet6")) {
+            v6 = true;
+            continue;
+        }
         return usageErr();
     }
-    if (cmd) |c| return routeChange(!std.mem.startsWith(u8, c, "del"), args[i..]);
+    if (cmd) |c| {
+        const add = !std.mem.startsWith(u8, c, "del");
+        var rest = args[i..];
+        // "route add -A inet6 ..." as well
+        if (rest.len >= 2 and std.mem.eql(u8, rest[0], "-A")) {
+            v6 = std.mem.eql(u8, rest[1], "inet6");
+            rest = rest[2..];
+        } else if (rest.len >= 1 and std.mem.eql(u8, rest[0], "-6")) {
+            v6 = true;
+            rest = rest[1..];
+        }
+        return if (v6) route6Change(add, rest) else routeChange(add, rest);
+    }
+    if (v6) {
+        showRoutes6(cache);
+        return 0;
+    }
     showRoutes(numeric, ext, true);
     return 0;
 }
@@ -1351,6 +1439,10 @@ pub fn netstat(args: []const []const u8) u8 {
             } else if (std.mem.eql(u8, n, "unix")) {
                 cfg.unix = true;
                 any_proto = true;
+            } else if (std.mem.eql(u8, n, "inet")) {
+                cfg.v6 = false;
+            } else if (std.mem.eql(u8, n, "inet6")) {
+                cfg.v4 = false;
             } else if (std.mem.eql(u8, n, "route")) do_route = true else if (std.mem.eql(u8, n, "interfaces")) do_if = true else if (std.mem.eql(u8, n, "verbose") or std.mem.eql(u8, n, "symbolic") or std.mem.eql(u8, n, "continuous") or std.mem.eql(u8, n, "fib")) {} else if (std.mem.eql(u8, n, "help")) {
                 u.err(netstat_usage);
                 return 0;
@@ -1395,6 +1487,18 @@ pub fn netstat(args: []const []const u8) u8 {
                 },
                 '4' => cfg.v6 = false,
                 '6' => cfg.v4 = false,
+                'A' => {
+                    var v: []const u8 = a[k + 1 ..];
+                    if (v.len == 0 and i + 1 < args.len) {
+                        i += 1;
+                        v = args[i];
+                    }
+                    if (std.mem.eql(u8, v, "inet6")) cfg.v4 = false else if (std.mem.eql(u8, v, "inet")) cfg.v6 = false else {
+                        u.errf("netstat: unknown address family `{s}'\n", .{v});
+                        return 1;
+                    }
+                    k = a.len;
+                },
                 'r' => do_route = true,
                 'i' => do_if = true,
                 'I' => {
@@ -1425,7 +1529,7 @@ pub fn netstat(args: []const []const u8) u8 {
         }
     }
     if (do_route) {
-        showRoutes(cfg.numeric_hosts, if (cfg.extend) 1 else 0, true);
+        if (!cfg.v4) showRoutes6(false) else showRoutes(cfg.numeric_hosts, if (cfg.extend) 1 else 0, true);
         return 0;
     }
     if (do_if) {

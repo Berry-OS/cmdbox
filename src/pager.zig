@@ -28,11 +28,6 @@ const Opts = struct {
     page_lines: ?usize = null,
 };
 
-fn isTty(fd: i32) bool {
-    var t: linux.termios = undefined;
-    return u.ok(linux.ioctl(fd, TCGETS, @intFromPtr(&t)));
-}
-
 var saved: linux.termios = undefined;
 var tty_fd: i32 = 0;
 
@@ -460,7 +455,7 @@ fn pagerMain(args_in: []const []const u8, is_less: bool) u8 {
         var tok = std.mem.tokenizeAny(u8, env, " \t");
         while (tok.next()) |t| if (t.len > 1 and (t[0] == '-' or t[0] == '+')) merged.push(t);
     }
-    for (args_in) |a| merged.push(a);
+    merged.pushSlice(args_in);
     const args: []const []const u8 = merged.items;
     var files = u.Vec([]const u8).init(u.alloc);
     var i: usize = 0;
@@ -546,13 +541,13 @@ fn pagerMain(args_in: []const []const u8, is_less: bool) u8 {
             }
         }
     }
-    const out_tty = isTty(1);
+    const out_tty = u.isTty(1);
     if (!out_tty) return catAll(files.items, &o);
     // interactive: key input from stdin, or /dev/tty when stdin is the data pipe
     var data_files = files;
     var from_stdin = false;
     if (files.items.len == 0) {
-        if (isTty(0)) {
+        if (u.isTty(0)) {
             u.errf("{s}: missing filename (\"{s} --help\" for help)\n", .{ if (is_less) "Missing filename (\"less --help\" for help)" else "Usage", if (is_less) "less" else "more" });
             return 1;
         }
@@ -560,7 +555,7 @@ fn pagerMain(args_in: []const []const u8, is_less: bool) u8 {
         from_stdin = true;
     }
     tty_fd = 0;
-    if (from_stdin or !isTty(0)) {
+    if (from_stdin or !u.isTty(0)) {
         const t = linux.open("/dev/tty", .{ .ACCMODE = .RDWR }, 0);
         if (!u.ok(t)) return catAll(files.items, &o);
         tty_fd = @intCast(t);

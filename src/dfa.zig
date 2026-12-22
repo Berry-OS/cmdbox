@@ -20,6 +20,11 @@ const Set = [2]u64; // 128 ASCII code points
 const inf: u16 = 0xffff;
 const max_nodes = 6000;
 const max_states = 700;
+// special values in the transition table
+const t_todo = -1; // not computed yet
+const t_hit = -2; // unanchored search: the match is certain
+const t_foreign = -3; // byte >= 0x80
+const t_dead = -4; // anchored search: no match can follow
 
 const Tag = enum { empty, set, cat, alt, star, plus, quest, rep, bol, eol };
 const Ast = struct {
@@ -313,7 +318,7 @@ const State = struct {
     has_match: bool,
     accept_end: bool,
     kind: SKind,
-    next: [128]i32,
+    next: [256]i16,
 };
 
 pub const Dfa = struct {
@@ -394,7 +399,7 @@ pub const Dfa = struct {
         self.gen +%= 1;
         self.out.items.len = 0;
         self.stack.items.len = 0;
-        for (self.seeds.items) |s| self.stack.push(s);
+        self.stack.pushSlice(self.seeds.items);
         var matched = false;
         while (self.stack.items.len > 0) {
             const n = self.stack.items[self.stack.items.len - 1];
@@ -417,7 +422,7 @@ pub const Dfa = struct {
                 .bol => if (bol_ok) self.stack.push(node.a),
             }
         }
-        std.mem.sort(u16, self.out.items, {}, std.sort.asc(u16));
+        u.sort(u16, self.out.items, {}, std.sort.asc(u16));
         return matched;
     }
 
@@ -442,7 +447,7 @@ pub const Dfa = struct {
             return -1;
         };
         const acc = matched or self.acceptsAtEnd(copy, kind == .un_init0 or kind == .an_init0);
-        self.states.push(.{ .nfa = copy, .has_match = matched, .accept_end = acc, .kind = kind, .next = @splat(-1) });
+        self.states.push(.{ .nfa = copy, .has_match = matched, .accept_end = acc, .kind = kind, .next = @as([128]i16, @splat(t_todo)) ++ @as([128]i16, @splat(t_foreign)) });
         return @intCast(self.states.items.len - 1);
     }
 
@@ -459,8 +464,8 @@ pub const Dfa = struct {
         };
         if (!anchored) self.seeds.push(self.start);
         const matched = self.closure(false, false);
-        const t = self.intern(matched, if (anchored) .an else .un);
-        if (t >= 0) self.states.items[s].next[b] = t;
+        const t = if (matched and !anchored) t_hit else if (anchored and self.out.items.len == 0) t_dead else self.intern(matched, if (anchored) .an else .un);
+        if (t != -1) self.states.items[s].next[b] = @intCast(t);
         return t;
     }
 
@@ -478,6 +483,10 @@ pub const Dfa = struct {
     /// Longest match that starts exactly at `start` and ends at or before `limit`
     /// ('$' only matches when limit == line.len). .unknown = non-ASCII byte reached first.
     pub fn longestAt(self: *Dfa, line: []const u8, start: usize, limit: usize, end_out: *usize) Result {
+        var budget: usize = std.math.maxInt(usize);
+        return self.walk(line, start, limit, end_out, &budget);
+    }
+    fn walk(self: *Dfa, line: []const u8, start: usize, limit: usize, end_out: *usize, budget: *usize) Result {
         if (self.broken) return .unknown;
         const id = self.initialState(if (start == 0) .an_init0 else .an_init);
         if (id < 0) return .unknown;
@@ -491,34 +500,39 @@ pub const Dfa = struct {
                 if (limit == line.len and st.accept_end) last = pos;
                 break;
             }
-            if (st.nfa.len == 0) break; // dead state
-            const b = line[pos];
-            if (b >= 128) return .unknown;
-            var t = st.next[b];
+            var t: i32 = st.next[line[pos]];
             if (t < 0) {
-                t = self.step(s, b);
+                if (t == t_todo) t = self.step(s, line[pos]);
+                if (t == t_dead) break;
                 if (t < 0) return .unknown;
             }
             s = @intCast(t);
             pos += 1;
         }
-        if (last) |l| {
-            end_out.* = l;
-            return .yes;
-        }
-        return .no;
+        budget.* -|= pos - start;
+        end_out.* = last orelse return .no;
+        return .yes;
     }
 
-    /// POSIX leftmost-longest match at or after `from`.
+    /// POSIX leftmost-longest match at or after `from`. Trying one start after the other can
+    /// take quadratic time (`a*b` on a long run of a's): then the answer is .unknown.
     pub fn leftmostLongest(self: *Dfa, line: []const u8, from: usize, start_out: *usize, end_out: *usize) Result {
+        var budget = 8 * (line.len - from) + 1000;
         var st = from;
         while (st <= line.len) : (st += 1) {
-            switch (self.longestAt(line, st, line.len, end_out)) {
+            if (st > 0 and st < line.len and self.init_cache[@intFromEnum(SKind.an_init)] >= 0) {
+                // skip bytes that cannot start a match
+                const first = &self.states.items[@intCast(self.init_cache[@intFromEnum(SKind.an_init)])];
+                if (!first.has_match) while (st < line.len and first.next[line[st]] == t_dead) {
+                    st += 1;
+                };
+            }
+            switch (self.walk(line, st, line.len, end_out, &budget)) {
                 .yes => {
                     start_out.* = st;
                     return .yes;
                 },
-                .no => {},
+                .no => if (budget == 0) return .unknown,
                 .unknown => return .unknown,
             }
         }
@@ -531,24 +545,68 @@ pub const Dfa = struct {
         if (id0 < 0) return .unknown;
         var s: usize = @intCast(id0);
         if (self.states.items[s].has_match) return .yes;
+        var states = self.states.items;
         for (line) |b| {
-            if (b >= 128) return .unknown;
-            var t = self.states.items[s].next[b];
+            var t: i32 = states[s].next[b];
             if (t < 0) {
-                t = self.step(s, b);
+                if (t == t_todo) {
+                    t = self.step(s, b);
+                    states = self.states.items; // may have moved
+                }
+                if (t == t_hit) return .yes;
                 if (t < 0) return .unknown;
             }
             s = @intCast(t);
-            if (self.states.items[s].has_match) return .yes;
         }
         return if (self.states.items[s].accept_end) .yes else .no;
     }
 };
 
+/// Answers "does this subject match anywhere?" in front of a slow regexec. The automaton is
+/// only built for a pattern that is used repeatedly.
+pub const Filter = struct {
+    pattern: ?[]const u8 = null, // null: nothing to try (any more)
+    ere: bool = false,
+    icase: bool = false,
+    uses: u8 = 0,
+    dfa: ?*Dfa = null,
+
+    pub fn run(self: *Filter, subject: []const u8) Result {
+        if (self.dfa) |d| return d.run(subject);
+        const pattern = self.pattern orelse return .unknown;
+        self.uses += 1;
+        if (self.uses < 8) return .unknown;
+        self.pattern = null;
+        self.dfa = compile(pattern, self.ere, self.icase);
+        return if (self.dfa) |d| d.run(subject) else .unknown;
+    }
+
+    /// The match a search from `from` finds (`from` > 0: not at the beginning of the line).
+    pub fn find(self: *Filter, subject: []const u8, from: usize, start: *usize, end: *usize) Result {
+        if (from == 0) {
+            const any = self.run(subject);
+            if (any != .yes) return any;
+        }
+        const d = self.dfa orelse return .unknown;
+        return d.leftmostLongest(subject, from, start, end);
+    }
+};
+
 pub fn compile(pattern: []const u8, ere: bool, icase: bool) ?*Dfa {
-    var p = Parser{ .pat = pattern, .ere = ere, .icase = icase, .sets = u.Vec(Set).init(u.alloc) };
-    const ast = p.parseAlt(0) orelse return null;
-    if (p.i != pattern.len) return null; // stray close paren etc.
+    return compileAny(&.{pattern}, ere, icase);
+}
+/// An automaton for "one of these matches".
+pub fn compileAny(patterns: []const []const u8, ere: bool, icase: bool) ?*Dfa {
+    var p = Parser{ .pat = "", .ere = ere, .icase = icase, .sets = u.Vec(Set).init(u.alloc) };
+    var any: ?*Ast = null;
+    for (patterns) |pattern| {
+        p.pat = pattern;
+        p.i = 0;
+        const one = p.parseAlt(0) orelse return null;
+        if (p.i != pattern.len) return null; // stray close paren etc.
+        any = if (any) |rest| mk(.alt, rest, one) orelse return null else one;
+    }
+    const ast = any orelse return null;
     const d = u.alloc.create(Dfa) catch return null;
     d.* = .{
         .nodes = u.Vec(Node).init(u.alloc),

@@ -38,10 +38,7 @@ const usage_text =
 
 const Hit = struct { pid: i64, access: [5]u8, comm: []const u8, uid: u32 };
 
-fn userName(uid: u32) []const u8 {
-    if (c.getpwuid(uid)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
-    return std.fmt.allocPrint(u.alloc, "{d}", .{uid}) catch "?";
-}
+const userName = @import("ps.zig").userName;
 
 fn readSmall(path: []const u8) ?[]u8 {
     const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);

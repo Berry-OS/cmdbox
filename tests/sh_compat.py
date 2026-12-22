@@ -108,6 +108,14 @@ cases1 = [
 "/nonexistent/path; echo $?\n",
 "echo > ; echo after\n",
 "echo $(( 1 + )) ; echo after\n",
+'echo $((1/0)); echo same\necho "next $?"',
+'f(){ local v=2; echo $((1/0)); echo in; }; v=1; f; echo same\necho "next $? $v"',
+'for i in 1 2; do echo $i; echo ${i!x}; done; echo same\necho "next $?"',
+'(echo $((1/0)); echo in); echo "out $?"; y=$(echo $((1/0)); echo in); echo "out $? [$y]"',
+'eval "echo \\$((1/0)); echo ev"; echo "same $?"\necho next',
+'readonly r=1; r=2; echo same\necho "next $? $r"',
+'set -u; echo $nosuch; echo same\necho next',
+'x=abc; echo ${x: -2:-3}; echo same\necho "next $?"',
 "fi; echo after\n",
 ]
 

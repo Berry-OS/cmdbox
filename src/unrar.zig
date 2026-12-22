@@ -10,6 +10,7 @@
 // Not supported: RAR 1.x/2.0 compression.
 const std = @import("std");
 const u = @import("util.zig");
+const Crc32 = @import("crc32.zig").Crc32;
 const au = @import("arcutil.zig");
 const cs = @import("charset.zig");
 const rar3 = @import("rar3.zig");
@@ -19,9 +20,6 @@ const linux = std.os.linux;
 
 const Entry = rc.Entry;
 
-fn rd16(b: []const u8, o: usize) u16 {
-    return std.mem.readInt(u16, b[o..][0..2], .little);
-}
 fn rd32(b: []const u8, o: usize) u32 {
     return std.mem.readInt(u32, b[o..][0..4], .little);
 }
@@ -106,7 +104,7 @@ fn parseRar5(a: *Archive, fd: i32, size: u64, start: u64, pf: *rar3.ParseFlags) 
             if (pos + 16 + padded > size or !au.preadAll(fd, buf, pos + 16)) break;
             var c2 = ac.Cbc.init256(k.key, iv);
             c2.decrypt(buf);
-            if (std.hash.Crc32.hash(buf[4 .. 4 + len_bytes + total]) != rd32(buf, 0)) {
+            if (Crc32.hash(buf[4 .. 4 + len_bytes + total]) != rd32(buf, 0)) {
                 pf.bad_pw = true;
                 return;
             }
@@ -126,7 +124,7 @@ fn parseRar5(a: *Archive, fd: i32, size: u64, start: u64, pf: *rar3.ParseFlags) 
             total = @intCast(hsize);
             hdr = u.alloc.alloc(u8, len_bytes + total) catch return;
             if (!au.preadAll(fd, hdr, pos + 4)) break;
-            if (std.hash.Crc32.hash(hdr) != stored_crc) {
+            if (Crc32.hash(hdr) != stored_crc) {
                 u.err("unrar: warning: header checksum error\n");
                 break;
             }
@@ -278,9 +276,6 @@ fn parseRar5(a: *Archive, fd: i32, size: u64, start: u64, pf: *rar3.ParseFlags) 
     }
 }
 
-fn dosAttrDir(e: *const Entry) bool {
-    return e.attr & 0x10 != 0;
-}
 fn isUnixHost(e: *const Entry, ver: u8) bool {
     return if (ver == 5) e.host == 1 else e.host == 3;
 }

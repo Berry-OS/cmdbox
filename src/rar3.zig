@@ -4,6 +4,7 @@
 // (LZ, PPMd and the standard VM filters).
 const std = @import("std");
 const u = @import("util.zig");
+const Crc32 = @import("crc32.zig").Crc32;
 const au = @import("arcutil.zig");
 const cs = @import("charset.zig");
 const rc = @import("rarcore.zig");
@@ -53,7 +54,7 @@ fn readHeader(fd: i32, size: u64, pos: u64, enc: bool, out: *[]u8, consumed: *u6
     if (!au.preadAll(fd, buf, pos + 8)) return .end;
     var cb2 = ac.Cbc.init128(k.key[0..16].*, k.iv);
     cb2.decrypt(buf);
-    if ((std.hash.Crc32.hash(buf[2..hsize]) & 0xffff) != rd16(buf, 0) and first[2] != 0x7a and first[2] != 0x74) return .bad_pw;
+    if ((Crc32.hash(buf[2..hsize]) & 0xffff) != rd16(buf, 0) and first[2] != 0x7a and first[2] != 0x74) return .bad_pw;
     out.* = buf[0..hsize];
     consumed.* = 8 + padded;
     return .ok;
@@ -423,7 +424,7 @@ fn stdKind(code: []const u8) ?rc.FKind {
     var x: u8 = 0;
     for (code[1..]) |b| x ^= b;
     if (x != code[0]) return null;
-    const crc = std.hash.Crc32.hash(code);
+    const crc = Crc32.hash(code);
     const tab = [_]struct { len: usize, crc: u32, kind: rc.FKind }{
         .{ .len = 53, .crc = 0xad576887, .kind = .e8_3 },
         .{ .len = 57, .crc = 0x3cd7e57e, .kind = .e8e9_3 },

@@ -12,9 +12,7 @@ const c = @cImport({
     @cInclude("sys/types.h");
 });
 
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 
 fn tryHelp(prog: []const u8) u8 {
     u.errf("Try '{s} --help' for more information.\n", .{prog});
@@ -61,14 +59,14 @@ fn printId(o: *u.Vec(u8), idn: u32, want_name: bool, is_user: bool) void {
     if (want_name) {
         const nm = if (is_user) userName(idn) else groupNameOf(idn);
         if (nm) |n| {
-            for (n) |ch| o.push(ch);
+            o.pushSlice(n);
             return;
         }
         u.errf("id: cannot find name for {s} ID {d}\n", .{ if (is_user) "user" else "group", idn });
         id_failed = true;
     }
     const s = std.fmt.bufPrint(&tmp, "{d}", .{idn}) catch return;
-    for (s) |ch| o.push(ch);
+    o.pushSlice(s);
 }
 
 var id_failed = false;
@@ -76,11 +74,11 @@ var id_failed = false;
 fn idFull(o: *u.Vec(u8), idn: u32, is_user: bool) void {
     var tmp: [64]u8 = undefined;
     const s = std.fmt.bufPrint(&tmp, "{d}", .{idn}) catch return;
-    for (s) |ch| o.push(ch);
+    o.pushSlice(s);
     const nm = if (is_user) userName(idn) else groupNameOf(idn);
     if (nm) |n| {
         o.push('(');
-        for (n) |ch| o.push(ch);
+        o.pushSlice(n);
         o.push(')');
     }
 }
@@ -247,19 +245,19 @@ fn emit(op: IdOpts, only: bool, uid: u32, euid: u32, gid: u32, egid: u32, glist:
         u.out(o.items);
         return;
     }
-    for ("uid=") |ch| o.push(ch);
+    o.pushSlice("uid=");
     idFull(&o, uid, true);
-    for (" gid=") |ch| o.push(ch);
+    o.pushSlice(" gid=");
     idFull(&o, gid, false);
     if (euid != uid) {
-        for (" euid=") |ch| o.push(ch);
+        o.pushSlice(" euid=");
         idFull(&o, euid, true);
     }
     if (egid != gid) {
-        for (" egid=") |ch| o.push(ch);
+        o.pushSlice(" egid=");
         idFull(&o, egid, false);
     }
-    for (" groups=") |ch| o.push(ch);
+    o.pushSlice(" groups=");
     var firstg = true;
     for (glist.items, 0..) |g, i| {
         var dup = false;
@@ -356,7 +354,7 @@ pub fn uname(args: []const []const u8) u8 {
         };
         if (!first) o.push(' ');
         first = false;
-        for (v) |ch| o.push(ch);
+        o.pushSlice(v);
     }
     o.push('\n');
     u.out(o.items);
@@ -432,8 +430,9 @@ pub fn hostname(args: []const []const u8) u8 {
             return 1;
         };
         defer f.close();
-        var buf: [256]u8 = undefined;
-        while (u.readLine(&f, &buf)) |l| {
+        var lr = u.LineReader.init(f);
+        defer lr.deinit();
+        while (lr.next()) |l| {
             const t = std.mem.trim(u8, l, " \t\r");
             if (t.len == 0 or t[0] == '#') continue;
             newname = u.alloc.dupe(u8, t) catch return 1;

@@ -93,17 +93,8 @@ const Proc = struct {
     locked: bool = false,
 };
 
-fn readFile(path: []const u8) ?[]const u8 {
-    var f = u.File.open(path, .{ .ACCMODE = .RDONLY }, 0) orelse return null;
-    defer f.close();
-    var all = u.Vec(u8).init(u.alloc);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = f.read(&buf);
-        if (n == 0) break;
-        for (buf[0..n]) |b| all.push(b);
-    }
-    return all.items;
+fn readFile(path: []const u8) ?[]u8 {
+    return @import("input.zig").readFile(path, true);
 }
 
 fn loadProc(pid: i64) ?Proc {
@@ -167,7 +158,7 @@ fn loadProc(pid: i64) ?Proc {
     return p;
 }
 
-fn userName(uid: u32) []const u8 {
+pub fn userName(uid: u32) []const u8 {
     if (c.getpwuid(uid)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
     return std.fmt.allocPrint(u.alloc, "{d}", .{uid}) catch "?";
 }
@@ -512,7 +503,7 @@ pub fn run(args: []const []const u8) u8 {
         }
     };
     if (have_o) {
-        for (extra_o.items) |e| cols.push(e);
+        cols.pushSlice(extra_o.items);
         for (cols.items) |e| if (e.col == .args or e.col == .cmd) {
             cmd_full = true;
         };
@@ -615,7 +606,7 @@ pub fn run(args: []const []const u8) u8 {
     if (sorts.items.len > 0) {
         const Ctx = struct { keys: []const []const u8 };
         const ctx = Ctx{ .keys = sorts.items };
-        std.mem.sort(Proc, procs.items, ctx, struct {
+        u.sort(Proc, procs.items, ctx, struct {
             fn lt(cx: Ctx, a: Proc, b: Proc) bool {
                 for (cx.keys) |key| {
                     var k = key;
@@ -638,7 +629,7 @@ pub fn run(args: []const []const u8) u8 {
             }
         }.lt);
     } else {
-        std.mem.sort(Proc, procs.items, {}, struct {
+        u.sort(Proc, procs.items, {}, struct {
             fn lt(_: void, a: Proc, b: Proc) bool {
                 return a.pid < b.pid;
             }
@@ -667,23 +658,23 @@ pub fn run(args: []const []const u8) u8 {
                 const last = idx == cs.len - 1;
                 if (idx > 0) ln.push(' ');
                 if (last and (d.width == 0 or d.left)) {
-                    for (t) |ch| ln.push(ch);
+                    ln.pushSlice(t);
                 } else if (d.left) {
                     var shown = t;
                     if (shown.len > w and w > 1) shown = shown[0 .. w - 1];
-                    for (shown) |ch| ln.push(ch);
+                    ln.pushSlice(shown);
                     if (t.len > w and w > 1) ln.push('+');
                     var k = shown.len + @as(usize, @intFromBool(t.len > w and w > 1));
                     while (k < w) : (k += 1) ln.push(' ');
                 } else {
                     var k = t.len;
                     while (k < w) : (k += 1) ln.push(' ');
-                    for (t) |ch| ln.push(ch);
+                    ln.pushSlice(t);
                 }
             }
             var s = ln.items;
             if (lim > 0 and s.len > lim) s = s[0..lim];
-            for (s) |ch| out.push(ch);
+            out.pushSlice(s);
             out.push('\n');
         }
     }.line;

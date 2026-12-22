@@ -3,9 +3,9 @@
 
 // od - GNU coreutils: -A -j -N -t (a c d f o u x, sizes, z) -v -w -b -c -d -f -h -i -l -o -s -x --endian
 const std = @import("std");
-const linux = std.os.linux;
 const u = @import("util.zig");
 const g = @import("getopt.zig");
+const input = @import("input.zig");
 const c = @cImport({
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
@@ -57,8 +57,34 @@ fn readInt(data: []const u8, size: usize, big: bool) u64 {
     return v;
 }
 
+/// An integer, right-aligned in `field`.
+fn putInt(s: Spec, data: []const u8, big: bool, field: []u8) void {
+    var v = if (s.size == 1) data[0] else readInt(data, s.size, big);
+    @memset(field, ' ');
+    var i = field.len;
+    if (s.kind == .o or s.kind == .x) {
+        const shift: u6 = if (s.kind == .x) 4 else 3;
+        for (0..valueWidth(s)) |_| {
+            i -= 1;
+            field[i] = "0123456789abcdef"[@intCast(v & (@as(u64, 1) << shift) - 1)];
+            v >>= shift;
+        }
+        return;
+    }
+    const sign: u6 = @intCast(s.size * 8 - 1);
+    const negative = s.kind == .d and v >> sign & 1 != 0;
+    if (negative) v = 0 -% v & (@as(u64, 2) << sign) -% 1;
+    while (true) {
+        const q = if (v >> 32 == 0) v * 0xCCCCCCCD >> 35 else v / 10;
+        i -= 1;
+        field[i] = '0' + @as(u8, @intCast(v - q * 10));
+        v = q;
+        if (v == 0) break;
+    }
+    if (negative) field[i - 1] = '-';
+}
+
 fn fmtValue(s: Spec, data: []const u8, big: bool, o: *u.Vec(u8)) void {
-    var tmp: [96]u8 = undefined;
     switch (s.kind) {
         .a => {
             const b = data[0] & 0x7f;
@@ -75,32 +101,11 @@ fn fmtValue(s: Spec, data: []const u8, big: bool, o: *u.Vec(u8)) void {
                 11 => "\\v",
                 12 => "\\f",
                 13 => "\\r",
-                else => if (b >= 32 and b < 127) &[_]u8{b} else (std.fmt.bufPrint(&tmp, "{o:0>3}", .{b}) catch ""),
+                else => return if (b >= 32 and b < 127) o.push(b) else u.putUint(o, b, 8, 3, '0'),
             };
-            if (b >= 32 and b < 127) o.push(b) else o.pushSlice(t);
+            o.pushSlice(t);
         },
-        .o => {
-            const v = readInt(data, s.size, big);
-            o.pushSlice(std.fmt.bufPrint(&tmp, "{o:0>[1]}", .{ v, valueWidth(s) }) catch "");
-        },
-        .x => {
-            const v = readInt(data, s.size, big);
-            o.pushSlice(std.fmt.bufPrint(&tmp, "{x:0>[1]}", .{ v, valueWidth(s) }) catch "");
-        },
-        .u => {
-            const v = readInt(data, s.size, big);
-            o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{v}) catch "");
-        },
-        .d => {
-            const raw = readInt(data, s.size, big);
-            const bits: u7 = @intCast(s.size * 8);
-            var sv: i64 = @bitCast(raw);
-            if (bits < 64) {
-                const sh: u6 = @intCast(64 - bits);
-                sv = (sv << sh) >> sh;
-            }
-            o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{sv}) catch "");
-        },
+        .d, .u, .o, .x => unreachable, // putInt
         .f => {
             const raw = readInt(data, s.size, big);
             var f: f64 = 0;
@@ -306,41 +311,13 @@ pub fn run(args: []const []const u8) u8 {
         width = maxsz;
     }
     if (width == 0) width = 16;
-    // read the input
-    var data = u.Vec(u8).init(u.alloc);
     var files = p.operands;
     if (files.items.len == 0) files.push("-");
-    var rc: u8 = 0;
-    for (files.items) |name| {
-        var fd: i32 = 0;
-        if (!std.mem.eql(u8, name, "-")) {
-            const r = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
-            if (!u.ok(r)) {
-                u.errf("od: {s}: {s}\n", .{ name, u.strerr(u.errno(r)) });
-                rc = 1;
-                continue;
-            }
-            fd = @intCast(r);
-        }
-        var buf: [65536]u8 = undefined;
-        while (true) {
-            const r = linux.read(fd, &buf, buf.len);
-            if (u.errno(r) == .INTR) continue;
-            if (!u.ok(r) or r == 0) break;
-            data.pushSlice(buf[0..r]);
-            if (limit != null and data.items.len >= skip + limit.?) break;
-        }
-        if (fd != 0) _ = linux.close(fd);
-    }
-    var all: []const u8 = data.items;
-    if (skip > all.len) {
+    var in = input.Concat{ .names = files.items };
+    if (in.skip(skip) < skip) {
         u.err("od: cannot skip past end of combined input\n");
         return 1;
     }
-    all = all[@intCast(skip)..];
-    if (limit) |l| if (all.len > l) {
-        all = all[0..@intCast(l)];
-    };
     // field geometry
     var max_total: usize = 0;
     for (specs.items) |s| {
@@ -356,31 +333,29 @@ pub fn run(args: []const []const u8) u8 {
     const addr = struct {
         fn put(out: *u.Vec(u8), rdx: u8, w: usize, v: u64) void {
             if (rdx == 'n') return;
-            var tmp: [32]u8 = undefined;
-            const s = switch (rdx) {
-                'x' => std.fmt.bufPrint(&tmp, "{x:0>[1]}", .{ v, w }) catch "",
-                'd' => std.fmt.bufPrint(&tmp, "{d:0>[1]}", .{ v, w }) catch "",
-                else => std.fmt.bufPrint(&tmp, "{o:0>[1]}", .{ v, w }) catch "",
-            };
-            out.pushSlice(s);
+            u.putUint(out, v, if (rdx == 'x') 16 else if (rdx == 'd') 10 else 8, w, '0');
         }
     }.put;
-    var off: usize = 0;
-    var prev: ?[]const u8 = null;
+    const block = u.alloc.alloc(u8, width) catch @panic("oom");
+    const last = u.alloc.alloc(u8, width) catch @panic("oom"); // the previous full line
+    var have_last = false;
+    var vb = u.Vec(u8).init(u.alloc);
+    var off: u64 = 0;
     var squeezing = false;
-    while (off < all.len) {
-        const end = @min(all.len, off + width);
-        const chunk = all[off..end];
-        if (!verbose and prev != null and chunk.len == width and std.mem.eql(u8, prev.?, chunk)) {
+    while (true) {
+        const chunk = in.read(block[0..@intCast(@min(width, if (limit) |l| l - off else width))]);
+        if (chunk.len == 0) break;
+        defer off += chunk.len;
+        if (!verbose and have_last and chunk.len == width and std.mem.eql(u8, last, chunk)) {
             if (!squeezing) {
                 o.pushSlice("*\n");
                 squeezing = true;
             }
-            off = end;
             continue;
         }
         squeezing = false;
-        prev = if (chunk.len == width) chunk else null;
+        have_last = chunk.len == width;
+        if (have_last) @memcpy(last, chunk);
         for (specs.items, 0..) |s, si| {
             if (si == 0) addr(&o, radix, addrW, skip + off) else o.pushN(' ', addrW);
             const nfull = width / s.size;
@@ -391,7 +366,14 @@ pub fn run(args: []const []const u8) u8 {
             while (k < n) : (k += 1) {
                 const lo = k * s.size;
                 const hi = @min(chunk.len, lo + s.size);
-                var vb = u.Vec(u8).init(u.alloc);
+                if (s.kind != .a and s.kind != .c and s.kind != .f) {
+                    const at = o.items.len;
+                    o.reserve(1 + w + pad);
+                    o.items.len += 1 + w + pad;
+                    putInt(s, chunk[lo..hi], big, o.items[at..]);
+                    continue;
+                }
+                vb.items.len = 0;
                 fmtValue(s, chunk[lo..hi], big, &vb);
                 o.push(' ');
                 if (vb.items.len < w + pad) o.pushN(' ', w + pad - vb.items.len);
@@ -407,12 +389,15 @@ pub fn run(args: []const []const u8) u8 {
             }
             o.push('\n');
         }
-        off = end;
+        if (o.items.len >= 32 * 1024) {
+            u.out(o.items);
+            o.items.len = 0;
+        }
     }
     if (radix != 'n') {
-        addr(&o, radix, addrW, skip + all.len);
+        addr(&o, radix, addrW, skip + off);
         o.push('\n');
     }
     u.out(o.items);
-    return rc;
+    return @intFromBool(in.failed > 0);
 }

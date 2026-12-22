@@ -4,9 +4,7 @@
 const std = @import("std");
 const u = @import("util.zig");
 const linux = std.os.linux;
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 const Missing = enum { none, last, all };
 fn canonical(path: []const u8, missing: Missing, symbolic: bool) ?[]const u8 {
     if (path.len == 0) return null;

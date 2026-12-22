@@ -31,11 +31,6 @@ fn loadIds(path: ?[]const u8) void {
     }
 }
 
-fn hex4(s: []const u8) ?u16 {
-    if (s.len < 4) return null;
-    return std.fmt.parseInt(u16, s[0..4], 16) catch null;
-}
-
 /// find the line range of a vendor's block
 fn vendorBlock(v: u16) ?[]const u8 {
     const d = ids_data orelse return null;
@@ -169,13 +164,6 @@ const Dev = struct {
     cfg_len: usize = 0,
 };
 
-fn readHexFile(path: []const u8) ?u32 {
-    const d = mnt.readFile(path) orelse return null;
-    const t = std.mem.trim(u8, d, " \n\t");
-    const s = if (std.mem.startsWith(u8, t, "0x")) t[2..] else t;
-    return std.fmt.parseInt(u32, s, 16) catch null;
-}
-
 fn scanDevices() []Dev {
     var out = u.Vec(Dev).init(u.alloc);
     var ents = u.Vec(u.DirEnt).init(u.alloc);
@@ -223,7 +211,7 @@ fn scanDevices() []Dev {
         }
         out.push(d);
     }
-    std.mem.sort(Dev, out.items, {}, struct {
+    u.sort(Dev, out.items, {}, struct {
         fn lt(_: void, a: Dev, b: Dev) bool {
             if (a.domain != b.domain) return a.domain < b.domain;
             if (a.bus != b.bus) return a.bus < b.bus;
@@ -1005,7 +993,7 @@ fn showTree(ctx: *TreeCtx) void {
             };
             if (!dup) roots.push(t.d.bus);
         }
-        std.mem.sort(u8, roots.items, {}, std.sort.asc(u8));
+        u.sort(u8, roots.items, {}, std.sort.asc(u8));
         for (roots.items, 0..) |rb, n| {
             const multi = roots.items.len > 1;
             const last = n + 1 == roots.items.len;
@@ -1174,7 +1162,7 @@ fn scanUsb(a: std.mem.Allocator) []UsbDev {
             .maxchild = readNum(a, std.fmt.allocPrint(a, "{s}/maxchild", .{base}) catch continue, 10) orelse 0,
         });
     }
-    std.mem.sort(UsbDev, out.items, {}, struct {
+    u.sort(UsbDev, out.items, {}, struct {
         fn lt(_: void, x: UsbDev, y: UsbDev) bool {
             if (x.bus != y.bus) return x.bus < y.bus;
             return x.num < y.num;
@@ -1219,11 +1207,7 @@ fn usbTreeDev(a: std.mem.Allocator, devs: []const UsbDev, d: UsbDev, depth: usiz
     var ifaces = u.Vec([]const u8).init(a);
     const prefix = std.fmt.allocPrint(a, "{s}:", .{d.sysname}) catch return;
     for (ents.items) |e| if (std.mem.startsWith(u8, e.name, prefix)) ifaces.push(a.dupe(u8, e.name) catch e.name);
-    std.mem.sort([]const u8, ifaces.items, {}, struct {
-        fn lt(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lt);
+    u.sort([]const u8, ifaces.items, {}, u.lessText);
     const indent = spaces(a, 4 * depth);
     if (ifaces.items.len == 0) {
         u.outf("{s}|__ Port {d:0>3}: Dev {d:0>3}, If 0, Class={s}, Driver=[none], {s}\n", .{ indent, d.port, d.num, usbClassName(d.cls), speedText(a, d.speed) });
@@ -1240,7 +1224,7 @@ fn usbTreeDev(a: std.mem.Allocator, devs: []const UsbDev, d: UsbDev, depth: usiz
     // children sorted by port
     var kids = u.Vec(UsbDev).init(a);
     for (devs) |cd| if (std.mem.eql(u8, cd.parent, d.sysname)) kids.push(cd);
-    std.mem.sort(UsbDev, kids.items, {}, struct {
+    u.sort(UsbDev, kids.items, {}, struct {
         fn lt(_: void, x: UsbDev, y: UsbDev) bool {
             return x.port < y.port;
         }
@@ -1331,7 +1315,7 @@ pub fn lsusb(args: []const []const u8) u8 {
             u.outf("/:  Bus {d:0>3}.Port 001: Dev {d:0>3}, Class=root_hub, Driver={s}/{d}p, {s}\n", .{ d.bus, d.num, drv, d.maxchild, speedText(a, d.speed) });
             var kids = u.Vec(UsbDev).init(a);
             for (devs) |cd| if (std.mem.eql(u8, cd.parent, d.sysname)) kids.push(cd);
-            std.mem.sort(UsbDev, kids.items, {}, struct {
+            u.sort(UsbDev, kids.items, {}, struct {
                 fn lt(_: void, x: UsbDev, y: UsbDev) bool {
                     return x.port < y.port;
                 }

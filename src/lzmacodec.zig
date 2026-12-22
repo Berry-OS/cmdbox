@@ -11,8 +11,6 @@ pub const Error = error{ Corrupt, Truncated, Unsupported, NoMem, Io };
 const PROB_INIT: u16 = 1024;
 const NUM_STATES = 12;
 const POS_STATES_MAX = 16;
-const LEN_LOW = 8;
-const LEN_MID = 8;
 const MATCH_MIN = 2;
 const MATCH_MAX = 273;
 
@@ -248,7 +246,7 @@ const RangeDec = struct {
         }
     }
 
-    fn bit(self: *RangeDec, prob: *u16) Error!u1 {
+    inline fn bit(self: *RangeDec, prob: *u16) Error!u1 {
         try self.norm();
         const bound = (self.range >> 11) * prob.*;
         if (self.code < bound) {
@@ -623,19 +621,19 @@ pub const Encoder = struct {
     data: []const u8,
     head: []i32,
     prev: []i32,
-    hash_mask: usize,
+    hash_shift: u5,
     prev_mask: usize,
     inserted: usize = 0,
 
     pub fn init(data: []const u8, opt: EncOptions) Error!Encoder {
         var hbits: u5 = 16;
-        while (hbits < 24 and (@as(usize, 1) << hbits) < data.len) hbits += 1;
+        while (hbits < 24 and (@as(usize, 1) << hbits) < @min(data.len, opt.dict_size)) hbits += 1;
         const head = u.alloc.alloc(i32, @as(usize, 1) << hbits) catch return error.NoMem;
         @memset(head, -1);
         var psz: usize = 1 << 12;
         while (psz < opt.dict_size and psz < data.len) psz <<= 1;
         const prev = u.alloc.alloc(i32, psz) catch return error.NoMem;
-        return .{ .opt = opt, .m = try Model.init(opt.props), .rc = RangeEnc.init(), .data = data, .head = head, .prev = prev, .hash_mask = head.len - 1, .prev_mask = psz - 1 };
+        return .{ .opt = opt, .m = try Model.init(opt.props), .rc = RangeEnc.init(), .data = data, .head = head, .prev = prev, .hash_shift = @intCast(32 - @as(u6, hbits)), .prev_mask = psz - 1 };
     }
 
     pub fn deinit(self: *Encoder) void {
@@ -644,9 +642,8 @@ pub const Encoder = struct {
     }
 
     fn hash(self: *const Encoder, pos: usize) usize {
-        const d = self.data;
-        const v: u32 = @as(u32, d[pos]) | (@as(u32, d[pos + 1]) << 8) | (@as(u32, d[pos + 2]) << 16) | (@as(u32, d[pos + 3]) << 24);
-        return @intCast((v *% 2654435761) >> @intCast(32 - @as(u6, @intCast(std.math.log2_int(usize, self.head.len)))));
+        const v = std.mem.readInt(u32, self.data[pos..][0..4], .little);
+        return (v *% 2654435761) >> self.hash_shift;
     }
 
     fn insertUpTo(self: *Encoder, pos: usize) void {
@@ -665,6 +662,10 @@ pub const Encoder = struct {
     fn matchLen(self: *const Encoder, a: usize, b: usize, max: usize) usize {
         var n: usize = 0;
         const d = self.data;
+        while (n + 8 <= max) : (n += 8) {
+            const x = std.mem.readInt(u64, d[a + n ..][0..8], .little) ^ std.mem.readInt(u64, d[b + n ..][0..8], .little);
+            if (x != 0) return n + @ctz(x) / 8;
+        }
         while (n < max and d[a + n] == d[b + n]) n += 1;
         return n;
     }

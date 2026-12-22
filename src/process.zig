@@ -10,9 +10,7 @@ const c = @cImport({
     @cInclude("grp.h");
     @cInclude("errno.h");
 });
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 pub fn whoami(args: []const []const u8) u8 {
     if (args.len != 0) return bad("whoami");
     const user = c.getpwuid(c.geteuid()) orelse return 1;

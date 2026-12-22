@@ -402,7 +402,7 @@ fn renderFrame(o: *const Opts, procs_in: []Proc, a: CpuTimes, b: CpuTimes, per_a
         if (hl.peek() == null and l.len == 0) break;
         emitLine(&out, l, o.width, 0);
     }
-    std.mem.sort(Proc, procs_in, SortCtx{ .f = o.sort, .rev = o.sort_rev }, procLess);
+    u.sort(Proc, procs_in, SortCtx{ .f = o.sort, .rev = o.sort_rev }, procLess);
     const colhead = "    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND";
     emitLine(&out, colhead, o.width, o.row_cut);
     var rows: usize = 0;

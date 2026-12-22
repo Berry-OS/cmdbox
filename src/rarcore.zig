@@ -4,6 +4,7 @@
 // post-processing filters, and the RAR 5.x/7.x LZ decoder.
 const std = @import("std");
 const u = @import("util.zig");
+const Crc32 = @import("crc32.zig").Crc32;
 const au = @import("arcutil.zig");
 const cs = @import("charset.zig");
 const rar3 = @import("rar3.zig");
@@ -351,7 +352,7 @@ pub const Huff = struct {
 // ---------------------------------------------------------------
 pub const Sink = struct {
     fd: i32,
-    crc: std.hash.Crc32 = std.hash.Crc32.init(),
+    crc: Crc32 = Crc32.init(),
     count: u64 = 0,
     failed: bool = false,
     pub fn write(self: *Sink, data: []const u8) void {

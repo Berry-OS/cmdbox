@@ -7,6 +7,9 @@
 const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
+const dfa = @import("dfa.zig");
+const mem = @import("memops.zig");
+const regex = @import("regex.zig");
 const c = @cImport({
     @cInclude("regex.h");
     @cInclude("stdio.h");
@@ -106,6 +109,8 @@ const Rx = struct {
     ctx: bool = false,
     nsub: usize = 0,
     bre: bool = false,
+    literal: bool = false, // `orig` is plain text
+    filter: dfa.Filter = .{},
     single: u8 = 0, // pattern is exactly one word assertion: \b \B \< \>
 };
 const Match = [10]c.regmatch_t;
@@ -279,13 +284,14 @@ fn compileRx(src: []const u8, ext: bool, icase: bool, mline: bool) Fail!*Rx {
     if (ext and !bre) flags |= c.REG_EXTENDED;
     if (icase) flags |= c.REG_ICASE;
     if (mline) flags |= c.REG_NEWLINE;
-    rx.* = .{ .orig = A.dupe(u8, src) catch @panic("oom"), .ext = ext, .flags = flags, .ctx = mline, .bre = bre };
+    rx.* = .{ .orig = A.dupe(u8, src) catch @panic("oom"), .ext = ext, .flags = flags, .ctx = mline, .bre = bre, .literal = !icase and regex.isLiteral(src) };
     var out = Buf{};
     translate(src, ext, bre, 0, &out, &rx.ctx) catch |e| return switch (e) {
         error.Unterminated => die("unterminated address regex", .{}),
         error.Trailing => die("Trailing backslash", .{}),
         error.TooManyGroups => die("invalid reference on regex", .{}),
     };
+    if (!mline and !bre and !rx.ctx) rx.filter = .{ .pattern = A.dupe(u8, out.slice()) catch @panic("oom"), .ere = ext, .icase = icase };
     out.push(0);
     const rc = c.regcomp(&rx.re, @ptrCast(out.data.ptr), flags);
     if (rc != 0) {
@@ -329,6 +335,12 @@ fn rxSearch(rx: *Rx, z: [*:0]const u8, len: usize, from: usize, pm: *Match) bool
         m.rm_so = -1;
         m.rm_eo = -1;
     }
+    if (rx.literal) {
+        const at = mem.find(z[0..len], from, rx.orig) orelse return false;
+        pm[0].rm_so = @intCast(at);
+        pm[0].rm_eo = @intCast(at + rx.orig.len);
+        return true;
+    }
     if (rx.single != 0) {
         // musl treats every string edge as a word boundary; evaluate the assertion directly
         const t = z[0..len];
@@ -371,6 +383,18 @@ fn rxSearch(rx: *Rx, z: [*:0]const u8, len: usize, from: usize, pm: *Match) bool
         }
         return false;
     }
+    if (rx.nsub == 0) {
+        var start: usize = undefined;
+        var end: usize = undefined;
+        switch (rx.filter.find(z[0..len], from, &start, &end)) {
+            .no => return false,
+            .yes => {
+                pm[0] = .{ .rm_so = @intCast(start), .rm_eo = @intCast(end) };
+                return true;
+            },
+            .unknown => {},
+        }
+    } else if (from == 0 and rx.filter.run(z[0..len]) == .no) return false;
     var raw: Match = undefined;
     const n = @min(10, rx.nsub + 1);
     if (c.regexec(&rx.re, z + from, n, &raw, if (from > 0) c.REG_NOTBOL else 0) != 0) return false;
@@ -672,9 +696,9 @@ const Parser = struct {
                     const src = try yText(try self.delimited(d, false));
                     const dst = try yText(try self.delimited(d, false));
                     if (src.len != dst.len) return die("strings for `y' command are different lengths", .{});
-                    cmd.text = src;
-                    cmd.parts = A.alloc(Part, 1) catch @panic("oom");
-                    cmd.parts[0] = .{ .lit = dst };
+                    const map = A.alloc(u8, 256) catch @panic("oom");
+                    for (map, 0..) |*to, b| to.* = if (std.mem.indexOfScalar(u8, src, @intCast(b))) |at| dst[at] else @intCast(b);
+                    cmd.text = map;
                     try self.endCmd();
                 },
                 'a', 'i', 'c' => cmd.text = try self.textArg(),
@@ -1107,6 +1131,7 @@ const Sed = struct {
     }
 
     fn caseAppend(out: *Buf, text: []const u8, mode: *u8, once: *u8) void {
+        if (once.* == 0 and mode.* == 0) return out.append(text);
         for (text) |b| {
             var x = b;
             if (once.* != 0) {
@@ -1272,11 +1297,8 @@ const Sed = struct {
                         if (cmd.write_file) |name| if (self.writerFor(name)) |w| w.line(self.ps.slice(), self.ps_term);
                     }
                 },
-                'y' => {
-                    const dst = cmd.parts[0].lit;
-                    for (self.ps.data[0..self.ps.len]) |*b| if (std.mem.indexOfScalar(u8, cmd.text, b.*)) |at| {
-                        b.* = dst[at];
-                    };
+                'y' => for (self.ps.data[0..self.ps.len]) |*b| {
+                    b.* = cmd.text[b.*];
                 },
                 'p' => self.out.line(self.ps.slice(), self.ps_term),
                 'P' => {

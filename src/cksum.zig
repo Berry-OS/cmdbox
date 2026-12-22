@@ -5,12 +5,12 @@
 // --tag --untagged -c -l -z --raw --base64
 const std = @import("std");
 const u = @import("util.zig");
+const Crc32 = @import("crc32.zig").Crc32;
 const g = @import("getopt.zig");
+const crc32 = @import("crc32.zig");
 const crypto = std.crypto;
 
 const Algo = enum { crc, bsd, sysv, crc32b, md5, sha1, sha224, sha256, sha384, sha512, blake2b };
-
-const crc_poly: u32 = 0x04C11DB7;
 
 fn algoByName(s: []const u8) ?Algo {
     inline for (@typeInfo(Algo).@"enum".fields) |f| {
@@ -61,13 +61,13 @@ fn compute(algo: Algo, f: u.File, blen: usize) Digest {
                     const n = f.read(&buf);
                     if (n == 0) break;
                     d.size += n;
-                    for (buf[0..n]) |b| crc = crcStep(crc, b);
+                    crc = crc32.update(crc, buf[0..n]);
                 }
                 var rem = d.size;
-                while (rem != 0) : (rem >>= 8) crc = crcStep(crc, @truncate(rem));
+                while (rem != 0) : (rem >>= 8) crc = crc32.update(crc, &.{@truncate(rem)});
                 d.num = ~crc;
             } else {
-                var c = std.hash.Crc32.init();
+                var c = Crc32.init();
                 while (true) {
                     const n = f.read(&buf);
                     if (n == 0) break;
@@ -107,13 +107,6 @@ fn compute(algo: Algo, f: u.File, blen: usize) Digest {
         },
     }
     return d;
-}
-
-fn crcStep(crc_in: u32, b: u8) u32 {
-    var crc = crc_in ^ (@as(u32, b) << 24);
-    var k: usize = 0;
-    while (k < 8) : (k += 1) crc = if (crc & 0x80000000 != 0) (crc << 1) ^ crc_poly else crc << 1;
-    return crc;
 }
 
 fn tagName(a: Algo, blen: usize, buf: []u8) []const u8 {
@@ -274,19 +267,19 @@ pub fn run(args: []const []const u8) u8 {
                 const enc = std.base64.standard.Encoder;
                 const out = u.alloc.alloc(u8, enc.calcSize(d.len)) catch return 1;
                 _ = enc.encode(out, d.bytes[0..d.len]);
-                for (out) |ch| hv.push(ch);
+                hv.pushSlice(out);
             } else hexOf(&hv, d.bytes[0..d.len]);
             if (use_tag) {
-                for (tg) |ch| o.push(ch);
+                o.pushSlice(tg);
                 for (" (") |ch| o.push(ch);
-                for (name) |ch| o.push(ch);
+                o.pushSlice(name);
                 for (") = ") |ch| o.push(ch);
-                for (hv.items) |ch| o.push(ch);
+                o.pushSlice(hv.items);
             } else {
-                for (hv.items) |ch| o.push(ch);
+                o.pushSlice(hv.items);
                 o.push(' ');
                 o.push(if (bin) '*' else ' ');
-                for (name) |ch| o.push(ch);
+                o.pushSlice(name);
             }
         } else {
             const s: []const u8 = switch (algo) {
@@ -295,18 +288,18 @@ pub fn run(args: []const []const u8) u8 {
                 else => std.fmt.bufPrint(&numbuf, "{d} {d}", .{ d.num, d.size }) catch "",
             };
             if (false) { // GNU ignores --tag for the traditional (non-digest) algorithms
-                for (tg) |ch| o.push(ch);
+                o.pushSlice(tg);
                 for (" (") |ch| o.push(ch);
-                for (name) |ch| o.push(ch);
+                o.pushSlice(name);
                 for (") = ") |ch| o.push(ch);
                 var nb2: [32]u8 = undefined;
                 const nstr = std.fmt.bufPrint(&nb2, "{d}", .{d.num}) catch "";
-                for (nstr) |ch| o.push(ch);
+                o.pushSlice(nstr);
             } else {
-                for (s) |ch| o.push(ch);
+                o.pushSlice(s);
                 if (!is_stdin) {
                     o.push(' ');
-                    for (name) |ch| o.push(ch);
+                    o.pushSlice(name);
                 }
             }
         }

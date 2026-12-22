@@ -5,30 +5,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
-
-fn readAll(fd: i32) ?[]u8 {
-    var data = u.Vec(u8).init(u.alloc);
-    var buf: [1 << 16]u8 = undefined;
-    while (true) {
-        const r = linux.read(fd, &buf, buf.len);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r)) return null;
-        if (r == 0) break;
-        data.pushSlice(buf[0..r]);
-    }
-    return data.items;
-}
-
-fn writeAll(fd: i32, data: []const u8) bool {
-    var off: usize = 0;
-    while (off < data.len) {
-        const r = linux.write(fd, data.ptr + off, data.len - off);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r)) return false;
-        off += r;
-    }
-    return true;
-}
+const input = @import("input.zig");
 
 fn headerEnd(d: []const u8, off: usize) ?usize {
     if (off + 16 > d.len) return null;
@@ -47,7 +24,7 @@ fn execDecoder(applet: []const u8, payload: []const u8) u8 {
     if (!u.ok(pid)) return 1;
     if (pid == 0) {
         _ = linux.close(fds[0]);
-        _ = writeAll(fds[1], payload);
+        _ = (u.File{ .fd = fds[1] }).write(payload);
         linux.exit_group(0);
     }
     _ = linux.close(fds[1]);
@@ -74,12 +51,12 @@ fn zstdPayload(payload: []const u8) u8 {
             return 1;
         };
         if (n == 0) break;
-        if (!writeAll(1, out[0..n])) return 1;
+        if (!(u.File{ .fd = 1 }).write(out[0..n])) return 1;
         if (n < out.len) {
             // a short read means the end of the stream
             const more = d.reader.readSliceShort(out[0..1]) catch return 1;
             if (more == 0) break;
-            if (!writeAll(1, out[0..more])) return 1;
+            if (!(u.File{ .fd = 1 }).write(out[0..more])) return 1;
         }
     }
     return 0;
@@ -103,13 +80,12 @@ pub fn run(args: []const []const u8) u8 {
         }
         fd = @intCast(rc);
     } else {
-        var t: linux.termios = undefined;
-        if (u.ok(linux.ioctl(0, 0x5401, @intFromPtr(&t)))) {
+        if (u.isTty(0)) {
             u.err("Usage: rpm2cpio [file.rpm]\n");
             return 1;
         }
     }
-    const d = readAll(fd) orelse {
+    const d = input.readFd(fd) orelse {
         u.err("rpm2cpio: read error\n");
         return 1;
     };
@@ -132,6 +108,6 @@ pub fn run(args: []const []const u8) u8 {
     if (p.len >= 3 and std.mem.eql(u8, p[0..3], "BZh")) return execDecoder("bzcat", p);
     if (p.len >= 4 and std.mem.eql(u8, p[0..4], "\x28\xb5\x2f\xfd")) return zstdPayload(p);
     if (p.len >= 3 and p[0] == 0x5d and p[1] == 0 and p[2] == 0) return execDecoder("lzcat", p);
-    if (!writeAll(1, p)) return 1;
+    if (!(u.File{ .fd = 1 }).write(p)) return 1;
     return 0;
 }

@@ -134,6 +134,7 @@ The package declares `Provides: busybox` and `Obsoletes: busybox < 2.0`.
 Its single executable is `/usr/bin/cmdbox`, with `/bin/busybox` as a compatible dispatch entry point.
 HTTP/HTTPS downloads are implemented in Zig and advertised through `Provides: wget`.
 `cmdbox curl` is a curl-style client for HTTP, HTTPS, FTP (passive; RETR/LIST/NLST/STOR/REST) and `file://`: redirects, Basic auth, proxy/CONNECT, cookie jars (`-b/-c`), `-F` multipart, `--data-urlencode`, `--json`, `--compressed` (gzip/deflate), `-C` resume, `-z`, `-R`, `-w`, `--retry`, progress meter, `--fail-with-body`. HTTP/2 flags are accepted but HTTP/1.1 is used; client certificates, SOCKS and other protocols are not supported.
+**IPv6:** `ping`, `traceroute`, `nslookup`, `telnet`, `whois`, `rdate`, `ntpd`, `ftpput`, `wget` and `curl` work over IPv4 and IPv6 (`-4` / `-6` choose one in `ping`, `traceroute`, `telnet`, `wget` and `curl`; `ping6` and `traceroute6` are applets too). Link-local addresses take a zone, as in `ping fe80::1%eth0` or `ping -I eth0 fe80::1`. `route -6` lists, adds and deletes IPv6 routes. `arping` and the DHCP applets are IPv4 only.
 HTTPS uses the system PEM CA bundle or `--ca-certificate`, without an external download command.
 
 All 68 implemented legacy command paths replace the existing commands.
@@ -171,6 +172,7 @@ python3 tests/temp_compat.py zig-out/bin/cmdbox
 python3 tests/extended_compat.py zig-out/bin/cmdbox
 python3 tests/compression_compat.py zig-out/bin/cmdbox
 python3 tests/wget_compat.py zig-out/bin/cmdbox
+sudo python3 tests/ipv6_compat.py zig-out/bin/cmdbox
 python3 tests/package_layout.py
 ```
 

@@ -739,7 +739,7 @@ fn push(comptime fmt: []const u8, args: anytype) void {
 }
 
 fn pushStr(s: []const u8) void {
-    for (s) |c| ob.push(c);
+    ob.pushSlice(s);
 }
 
 // emit display cells [from, to) of one buffer line with tabs expanded
@@ -1375,7 +1375,7 @@ fn normalKey(c: u8, count: usize) bool { // false = quit the editor
 
 // ---------- main ----------
 pub fn run(args: []const []const u8) u8 {
-    if (!isTty()) {
+    if (!u.isTty(0)) {
         u.errf("vi: standard input is not a tty\n", .{});
         return 1;
     }
@@ -1461,7 +1461,3 @@ pub fn run(args: []const []const u8) u8 {
     return 0;
 }
 
-fn isTty() bool {
-    var t: [64]u8 = undefined;
-    return u.ok(linux.ioctl(0, TCGETS, @intFromPtr(&t)));
-}

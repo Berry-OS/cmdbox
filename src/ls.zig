@@ -62,6 +62,8 @@ var now_nsec: i64 = 0;
 var color_started = false;
 var exit_status: u8 = 0;
 var out_buf = u.Vec(u8).init(u.alloc);
+/// column texts of the entry being measured or printed; recycled for every entry
+var scratch = std.heap.ArenaAllocator.init(u.alloc);
 
 const Ent = struct {
     name: []const u8, // as displayed
@@ -82,12 +84,6 @@ fn flush() void {
 fn emit(s: []const u8) void {
     out_buf.pushSlice(s);
     if (out_buf.items.len > 1 << 16) flush();
-}
-
-fn emitFmt(comptime fmt: []const u8, args: anytype) void {
-    var tmp: [512]u8 = undefined;
-    const s = std.fmt.bufPrint(&tmp, fmt, args) catch return;
-    emit(s);
 }
 
 fn spaces(n: usize) void {
@@ -230,7 +226,7 @@ fn humanSize(n: u64, o: *u.Vec(u8), base: u64) void {
 }
 
 fn sizeText(bytes: u64) []const u8 {
-    var o = u.Vec(u8).init(u.alloc);
+    var o = u.Vec(u8).init(scratch.allocator());
     if (opts.human != 0) {
         humanSize(bytes, &o, if (opts.human == 'H') 1000 else 1024);
     } else {
@@ -243,7 +239,7 @@ fn sizeText(bytes: u64) []const u8 {
 
 fn blocksText(st: u.Stat) []const u8 {
     const bytes = st.blocks * 512;
-    var o = u.Vec(u8).init(u.alloc);
+    var o = u.Vec(u8).init(scratch.allocator());
     if (opts.human != 0) {
         humanSize(bytes, &o, if (opts.human == 'H') 1000 else 1024);
     } else {
@@ -254,18 +250,39 @@ fn blocksText(st: u.Stat) []const u8 {
     return o.items;
 }
 
+/// getpwuid/getgrgid read the whole database every time; a listing has only a few owners
+const IdNames = struct {
+    seen: u.Vec(struct { id: u32, name: []const u8 }) = .init(u.alloc),
+
+    fn get(self: *IdNames, id: u32, comptime lookup: fn (u32) ?[*:0]const u8) []const u8 {
+        for (self.seen.items) |e| if (e.id == id) return e.name;
+        const found = if (opts.numeric) null else lookup(id);
+        const name = if (found) |n| u.alloc.dupe(u8, std.mem.sliceTo(n, 0)) catch "?" else std.fmt.allocPrint(u.alloc, "{d}", .{id}) catch "?";
+        self.seen.push(.{ .id = id, .name = name });
+        return name;
+    }
+};
+var users = IdNames{};
+var groups = IdNames{};
+
 fn userName(uid: u32) []const u8 {
-    if (!opts.numeric) if (c.getpwuid(uid)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
-    return std.fmt.allocPrint(u.alloc, "{d}", .{uid}) catch "?";
+    return users.get(uid, struct {
+        fn f(id: u32) ?[*:0]const u8 {
+            return if (c.getpwuid(id)) |p| p.*.pw_name else null;
+        }
+    }.f);
 }
 
 fn groupName(gid: u32) []const u8 {
-    if (!opts.numeric) if (c.getgrgid(gid)) |p| return std.mem.sliceTo(p.*.gr_name, 0);
-    return std.fmt.allocPrint(u.alloc, "{d}", .{gid}) catch "?";
+    return groups.get(gid, struct {
+        fn f(id: u32) ?[*:0]const u8 {
+            return if (c.getgrgid(id)) |p| p.*.gr_name else null;
+        }
+    }.f);
 }
 
-fn hasXattr(path: []const u8, name: [:0]const u8) bool {
-    const rc = linux.syscall4(.lgetxattr, @intFromPtr(u.zstr(path).ptr), @intFromPtr(name.ptr), 0, 0);
+fn hasXattr(path: [:0]const u8, name: [:0]const u8) bool {
+    const rc = linux.syscall4(.lgetxattr, @intFromPtr(path.ptr), @intFromPtr(name.ptr), 0, 0);
     return u.ok(rc);
 }
 
@@ -293,8 +310,9 @@ fn modeString(e: *const Ent) [11]u8 {
 
 fn aclFlag(e: *const Ent) u8 {
     if (e.st.mode & linux.S.IFMT == linux.S.IFLNK) return ' ';
-    if (hasXattr(e.path, "system.posix_acl_access")) return '+';
-    if (hasXattr(e.path, "security.selinux")) return '.';
+    const path = scratch.allocator().dupeZ(u8, e.path) catch @panic("oom");
+    if (hasXattr(path, "system.posix_acl_access")) return '+';
+    if (hasXattr(path, "security.selinux")) return '.';
     return ' ';
 }
 
@@ -338,43 +356,12 @@ fn timeText(st: u.Stat) []const u8 {
         fmt = "%b %e %H:%M";
         fmt_old = "%b %e  %Y";
     }
-    var o = u.Vec(u8).init(u.alloc);
+    var o = u.Vec(u8).init(scratch.allocator());
     dt.format(if (recent) fmt else fmt_old, ts, &tm, &o);
     return o.items;
 }
 
 // ---------- sorting ----------
-fn cmpVersion(a: []const u8, b: []const u8) std.math.Order {
-    var i: usize = 0;
-    var j: usize = 0;
-    while (i < a.len and j < b.len) {
-        if (std.ascii.isDigit(a[i]) and std.ascii.isDigit(b[j])) {
-            var si = i;
-            while (si < a.len and a[si] == '0') si += 1;
-            var sj = j;
-            while (sj < b.len and b[sj] == '0') sj += 1;
-            var ei = si;
-            while (ei < a.len and std.ascii.isDigit(a[ei])) ei += 1;
-            var ej = sj;
-            while (ej < b.len and std.ascii.isDigit(b[ej])) ej += 1;
-            const la = ei - si;
-            const lb = ej - sj;
-            if (la != lb) return std.math.order(la, lb);
-            const o = std.mem.order(u8, a[si..ei], b[sj..ej]);
-            if (o != .eq) return o;
-            const zi = si - i;
-            const zj = sj - j;
-            if (zi != zj) return std.math.order(zj, zi);
-            i = ei;
-            j = ej;
-        } else {
-            if (a[i] != b[j]) return std.math.order(a[i], b[j]);
-            i += 1;
-            j += 1;
-        }
-    }
-    return std.math.order(a.len - i, b.len - j);
-}
 
 fn extOf(name: []const u8) []const u8 {
     if (std.mem.lastIndexOfScalar(u8, name, '.')) |d| {
@@ -428,7 +415,7 @@ fn sortEnts(items: []Ent) void {
         }
         return;
     }
-    std.mem.sort(Ent, items, {}, lessEnt);
+    u.sort(Ent, items, {}, lessEnt);
 }
 
 // ---------- printing ----------
@@ -489,7 +476,7 @@ fn nameWidth(e: *const Ent) usize {
 }
 
 fn numText(v: u64) []const u8 {
-    return std.fmt.allocPrint(u.alloc, "{d}", .{v}) catch "";
+    return std.fmt.allocPrint(scratch.allocator(), "{d}", .{v}) catch "";
 }
 
 fn padL(s: []const u8, w: usize) void {
@@ -513,6 +500,7 @@ fn computeCols(ents: []const Ent) Cols {
 
 fn computeColsOne(cwp: *Cols, e: *const Ent) void {
     const cw = cwp;
+    _ = scratch.reset(.retain_capacity);
     {
         cw.inode = @max(cw.inode, numText(e.st.ino).len);
         cw.blocks = @max(cw.blocks, blocksText(e.st).len);
@@ -551,10 +539,11 @@ fn devMinor(rdev: u64) u64 {
     return (rdev & 0xff) | ((rdev >> 12) & ~@as(u64, 0xff));
 }
 fn devText(rdev: u64) []const u8 {
-    return std.fmt.allocPrint(u.alloc, "{d}, {d}", .{ devMajor(rdev), devMinor(rdev) }) catch "";
+    return std.fmt.allocPrint(scratch.allocator(), "{d}, {d}", .{ devMajor(rdev), devMinor(rdev) }) catch "";
 }
 
 fn printLong(e: *const Ent, cw: *const Cols) void {
+    _ = scratch.reset(.retain_capacity);
     if (opts.inode) {
         padL(numText(e.st.ino), cw.inode);
         emit(" ");
@@ -596,7 +585,7 @@ fn printLong(e: *const Ent, cw: *const Cols) void {
         // GNU ls colors and annotates only the link name; the target is
         // printed as plain text, even when it is a directory or an orphan.
         emit(" -> ");
-        var o = u.Vec(u8).init(u.alloc);
+        var o = u.Vec(u8).init(scratch.allocator());
         quoteName(tgt, &o);
         emit(o.items);
     }
@@ -772,11 +761,6 @@ fn statEnt(e: *Ent, follow: bool) bool {
     return true;
 }
 
-fn joinPath(dir: []const u8, name: []const u8) []const u8 {
-    if (std.mem.endsWith(u8, dir, "/")) return std.fmt.allocPrint(u.alloc, "{s}{s}", .{ dir, name }) catch name;
-    return std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ dir, name }) catch name;
-}
-
 var visited = u.Vec(struct { dev: u64, ino: u64 }).init(u.alloc);
 
 fn listDir(path: []const u8, header: bool, first: *bool) void {
@@ -811,7 +795,7 @@ fn listDir(path: []const u8, header: bool, first: *bool) void {
     var ents = u.Vec(Ent).init(u.alloc);
     if (opts.all) {
         for ([_][]const u8{ ".", ".." }) |dn| {
-            var e = Ent{ .name = dn, .path = joinPath(path, dn) };
+            var e = Ent{ .name = dn, .path = u.joinPath(path, dn) };
             if (statEnt(&e, opts.deref == .always)) ents.push(e);
         }
     }
@@ -821,7 +805,7 @@ fn listDir(path: []const u8, header: bool, first: *bool) void {
         if (opts.ignore_backups and name[name.len - 1] == '~') continue;
         if (!opts.all and !opts.almost and hide_pats.items.len > 0 and matchAny(hide_pats.items, name)) continue;
         if (ignore_pats.items.len > 0 and matchAny(ignore_pats.items, name)) continue;
-        var e = Ent{ .name = name, .path = joinPath(path, name) };
+        var e = Ent{ .name = name, .path = u.joinPath(path, name) };
         if (!statEnt(&e, opts.deref == .always)) {
             flush();
             u.errf("ls: cannot access '{s}': No such file or directory\n", .{e.path});
@@ -844,6 +828,12 @@ fn listDir(path: []const u8, header: bool, first: *bool) void {
             listDir(e.path, true, first);
         }
     }
+    for (ents.items) |e| {
+        u.alloc.free(e.path);
+        if (e.link_target) |t| u.alloc.free(t);
+    }
+    ents.deinit();
+    u.freeDir(&names);
 }
 
 fn parseSizeArg(s: []const u8) ?u64 {
@@ -873,11 +863,6 @@ fn quotingFromName(s: []const u8) ?Quoting {
     return null;
 }
 
-fn isTty(fd: i32) bool {
-    var t: [64]u8 = undefined;
-    return u.ok(linux.ioctl(fd, 0x5401, @intFromPtr(&t)));
-}
-
 fn badArg(comptime what: []const u8, v: []const u8) u8 {
     u.errf("ls: invalid argument '{s}' for '--{s}'\nTry 'ls --help' for more information.\n", .{ v, what });
     return 2;
@@ -898,7 +883,7 @@ pub fn run(args: []const []const u8) u8 {
             now_nsec = tsp.nsec;
         } else now_sec = u.nowSecs();
     }
-    const tty = isTty(1);
+    const tty = u.isTty(1);
 
     const table = [_]g.Opt{
         .{ .name = "all", .key = 'a' },

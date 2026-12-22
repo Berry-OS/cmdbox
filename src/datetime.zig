@@ -744,7 +744,7 @@ pub fn format(fmt: []const u8, ts: Ts, tm_in: *const c.struct_tm, out: *u.Vec(u8
         while (i < fmt.len and fmt[i] == ':') : (i += 1) colons += 1;
         if (i < fmt.len and (fmt[i] == 'E' or fmt[i] == 'O')) i += 1;
         if (i >= fmt.len) {
-            for (fmt[start..]) |ch| out.push(ch);
+            out.pushSlice(fmt[start..]);
             return;
         }
         const conv = fmt[i];
@@ -850,6 +850,6 @@ pub fn format(fmt: []const u8, ts: Ts, tm_in: *const c.struct_tm, out: *u.Vec(u8
             var k: usize = s.len;
             while (k < width) : (k += 1) out.push(padc);
         }
-        for (s) |ch| out.push(ch);
+        out.pushSlice(s);
     }
 }

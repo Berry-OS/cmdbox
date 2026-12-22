@@ -8,19 +8,7 @@ const u = @import("util.zig");
 const g = @import("getopt.zig");
 
 fn readFile(path: []const u8) ?[]u8 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
-    if (!u.ok(rc)) return null;
-    defer _ = linux.close(@intCast(rc));
-    var data = u.Vec(u8).init(u.alloc);
-    var buf: [1 << 16]u8 = undefined;
-    while (true) {
-        const r = linux.read(@intCast(rc), &buf, buf.len);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r)) return null;
-        if (r == 0) break;
-        data.pushSlice(buf[0..r]);
-    }
-    return data.items;
+    return @import("input.zig").readFile(path, false);
 }
 
 fn runApplet(applet: []const u8, path: []const u8) ?[]u8 {
@@ -217,7 +205,7 @@ fn lookup(base: []const u8, kver: []const u8, arg: []const u8, use_alias: bool) 
                 if (dup) continue;
                 seen.push(nm);
                 // resolve through modules.dep
-                for (lookup(base, kver, nm, false)) |m| out.push(m);
+                out.pushSlice(lookup(base, kver, nm, false));
             }
         }
     }
@@ -320,7 +308,7 @@ pub fn run(args: []const []const u8) u8 {
         if (!modname_only and isPathLike(arg) and u.stat(arg, true) != null) {
             mods.push(.{ .path = absPath(arg), .name = modNameOf(arg) });
         } else {
-            for (lookup(base, release, arg, !modname_only)) |m| mods.push(m);
+            mods.pushSlice(lookup(base, release, arg, !modname_only));
         }
         if (mods.items.len == 0) {
             if (modname_only) u.errf("modinfo: ERROR: Module name {s} not found.\n", .{arg}) else u.errf("modinfo: ERROR: Module {s} not found.\n", .{arg});

@@ -43,8 +43,6 @@ const LoopConfig = extern struct {
     reserved: [8]u64,
 };
 
-const HELP: u8 = 200;
-const VERSION: u8 = 201;
 const SHOW: u8 = 202;
 const SIZELIMIT: u8 = 203;
 const OUTPUT_ALL: u8 = 204;
@@ -88,9 +86,7 @@ const all_cols = [_]Col{
 };
 const default_cols = "NAME,SIZELIMIT,OFFSET,AUTOCLEAR,RO,BACK-FILE,DIO,LOG-SEC";
 
-fn devMajor(d: u64) u64 {
-    return ((d >> 8) & 0xfff) | ((d >> 32) & ~@as(u64, 0xfff));
-}
+const devMajor = @import("fileutil.zig").devMajor;
 fn devMinor(d: u64) u64 {
     return (d & 0xff) | ((d >> 12) & ~@as(u64, 0xff));
 }
@@ -201,7 +197,7 @@ fn allLoops(devs: *u.Vec([]const u8), infos: *u.Vec(LoopInfo64)) void {
             nums.push(num);
         }
     }
-    std.mem.sort(u32, nums.items, {}, std.sort.asc(u32));
+    u.sort(u32, nums.items, {}, std.sort.asc(u32));
     for (nums.items) |num| {
         const path = std.fmt.allocPrint(u.alloc, "/dev/loop{d}", .{num}) catch continue;
         if (getInfo(path)) |info| {

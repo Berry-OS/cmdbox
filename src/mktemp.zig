@@ -4,9 +4,7 @@
 const std = @import("std");
 const u = @import("util.zig");
 const linux = std.os.linux;
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 pub fn run(args: []const []const u8) u8 {
     var directory = false;
     var dry = false;

@@ -4,6 +4,7 @@
 // compression, skip_to, progress meter).
 const std = @import("std");
 const u = @import("util.zig");
+const flate = @import("inflate.zig");
 const linux = std.os.linux;
 const wget = @import("wget.zig");
 const Url = wget.Url;
@@ -55,9 +56,7 @@ const Opts = struct {
     headers: []const []const u8 = &.{},
 };
 
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 fn fail(code: u8, comptime fmt: []const u8, args: anytype, o: Opts) u8 {
     if (!o.silent or o.show_error) u.errf("curl: ({d}) " ++ fmt ++ "\n", .{code} ++ args);
     return code;
@@ -405,17 +404,35 @@ fn expand(fmt: []const u8, r: Result, url: []const u8) void {
 const Result = struct { code: u8, status: u16 = 0, size: u64 = 0, url: []const u8 = "", redirects: usize = 0, content_type: []const u8 = "", seconds: f64 = 0 };
 
 fn inflate(data: []const u8, enc: []const u8) ?[]const u8 {
-    const containers: []const std.compress.flate.Container = if (std.ascii.indexOfIgnoreCase(enc, "gzip") != null) &.{.gzip} else &.{ .zlib, .raw };
-    for (containers) |c| {
+    const Container = enum { gzip, zlib, raw };
+    const containers: []const Container = if (std.ascii.indexOfIgnoreCase(enc, "gzip") != null) &.{.gzip} else &.{ .zlib, .raw };
+    const engine = u.alloc.create(flate.Inflate) catch return null;
+    defer u.alloc.destroy(engine);
+    for (containers) |container| {
         var r = Reader.fixed(data);
-        var window: [std.compress.flate.max_window_len]u8 = undefined;
-        var d = std.compress.flate.Decompress.init(&r, c, &window);
-        var w = std.Io.Writer.Allocating.init(u.alloc);
-        _ = d.reader.streamRemaining(&w.writer) catch {
-            w.deinit();
-            continue;
+        var out = u.Vec(u8).init(u.alloc);
+        const good = blk: {
+            switch (container) {
+                .gzip => flate.skipGzipHeader(&r) catch break :blk false,
+                .zlib => {
+                    const h = r.takeInt(u16, .big) catch break :blk false;
+                    // deflate, valid header check, no preset dictionary
+                    if (h & 0x0f00 != 0x0800 or h % 31 != 0 or h & 0x20 != 0) break :blk false;
+                },
+                .raw => {},
+            }
+            engine.init(&r);
+            while (engine.next() catch break :blk false) |bytes| out.pushSlice(bytes);
+            const trailer: usize = switch (container) {
+                .gzip => 8,
+                .zlib => 4,
+                .raw => 0,
+            };
+            r.discardAll(trailer) catch break :blk false;
+            break :blk true;
         };
-        return w.written();
+        if (good) return out.items;
+        out.deinit();
     }
     return null;
 }
@@ -839,12 +856,12 @@ const long_opts = [_]struct { []const u8, u8 }{
     .{ "--retry", 'Y' },          .{ "--cacert", 'K' },       .{ "--connect-timeout", 'Q' }, .{ "--max-redirs", 'M' },
     .{ "--noproxy", 'N' },        .{ "--url", 'V' },          .{ "--time-cond", 'z' },       .{ "--no-progress-meter", 'P' },
     .{ "--http2", 'n' },          .{ "--http1.1", 'n' },      .{ "--http1.0", 'n' },         .{ "--globoff", 'n' },
-    .{ "--no-keepalive", 'n' },   .{ "--no-buffer", 'n' },    .{ "--ipv4", 'n' },            .{ "--ipv6", 'n' },
+    .{ "--no-keepalive", 'n' },   .{ "--no-buffer", 'n' },    .{ "--ipv4", '4' },            .{ "--ipv6", '6' },
     .{ "--retry-delay", 'p' },    .{ "--proto-default", 'p' }, .{ "--proto", 'p' },          .{ "--tlsv1.2", 'n' },
     .{ "--silent-fail", 'n' },
 };
 const short_with_arg = "oDXAeuxrbcCFwTdHmz";
-const short_plain = "sSfLIivORkG#lZ";
+const short_plain = "sSfLIivORkG#lZ46";
 
 pub fn run(args: []const []const u8) u8 {
     var o = Opts{};
@@ -992,6 +1009,8 @@ const State = struct {
             'Z' => o.compressed = true,
             '#' => o.progress = true,
             'l' => o.list_only = true,
+            '4' => Connection.family = std.os.linux.AF.INET,
+            '6' => Connection.family = std.os.linux.AF.INET6,
             'n', 'p' => {},
             'o' => {
                 s.outputs.push(v);

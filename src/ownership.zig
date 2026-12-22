@@ -107,13 +107,13 @@ fn parseSpec(cfg: *Cfg, spec: []const u8, uid: *u32, gid: *u32, uname: *?[]const
 
 fn describe(cfg: *Cfg, buf: *u.Vec(u8), uid: u32, gid: u32, have_u: bool, have_g: bool) void {
     if (cfg.is_chgrp) {
-        for (nameOfGroup(gid)) |ch| buf.push(ch);
+        buf.pushSlice(nameOfGroup(gid));
         return;
     }
-    if (have_u) for (nameOfUser(uid)) |ch| buf.push(ch);
+    if (have_u) buf.pushSlice(nameOfUser(uid));
     if (have_g) {
         buf.push(':');
-        for (nameOfGroup(gid)) |ch| buf.push(ch);
+        buf.pushSlice(nameOfGroup(gid));
     }
 }
 
@@ -134,11 +134,11 @@ fn report(cfg: *Cfg, path: []const u8, st: u.Stat, changed: bool, ok: bool) void
     if (changed) {
         var from = u.Vec(u8).init(u.alloc);
         if (cfg.is_chgrp) {
-            for (nameOfGroup(st.gid)) |ch| from.push(ch);
+            from.pushSlice(nameOfGroup(st.gid));
         } else {
-            for (nameOfUser(st.uid)) |ch| from.push(ch);
+            from.pushSlice(nameOfUser(st.uid));
             from.push(':');
-            for (nameOfGroup(st.gid)) |ch| from.push(ch);
+            from.pushSlice(nameOfGroup(st.gid));
         }
         describe(cfg, &o, new_u, new_g, have_u, have_g);
         line = std.fmt.allocPrint(u.alloc, "changed {s} of '{s}' from {s} to {s}\n", .{ what, path, from.items, o.items }) catch return;

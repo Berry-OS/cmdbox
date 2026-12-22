@@ -5,16 +5,34 @@ const std = @import("std");
 const u = @import("util.zig");
 const input = @import("input.zig");
 const Range = struct { first: usize, last: usize };
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
-fn selected(ranges: []const Range, number: usize, complement: bool) bool {
-    var hit = false;
-    for (ranges) |range| if (number >= range.first and number <= range.last) {
-        hit = true;
-        break;
+const same = u.same;
+/// Sort the ranges, join overlapping and adjacent ones, and invert them for --complement.
+fn normalize(ranges: *u.Vec(Range), complement: bool) []const Range {
+    const S = struct {
+        fn less(_: void, a: Range, b: Range) bool {
+            return a.first < b.first;
+        }
     };
-    return hit != complement;
+    u.sort(Range, ranges.items, {}, S.less);
+    var n: usize = 0;
+    for (ranges.items) |r| {
+        if (n > 0 and r.first <= ranges.items[n - 1].last +| 1) {
+            ranges.items[n - 1].last = @max(ranges.items[n - 1].last, r.last);
+        } else {
+            ranges.items[n] = r;
+            n += 1;
+        }
+    }
+    if (!complement) return ranges.items[0..n];
+    var gaps = u.Vec(Range).init(u.alloc);
+    var from: usize = 1;
+    for (ranges.items[0..n]) |r| {
+        if (r.first > from) gaps.push(.{ .first = from, .last = r.first - 1 });
+        if (r.last == std.math.maxInt(usize)) return gaps.items;
+        from = r.last + 1;
+    }
+    gaps.push(.{ .first = from, .last = std.math.maxInt(usize) });
+    return gaps.items;
 }
 fn runInner(args: []const []const u8) u8 {
     var ranges = u.Vec(Range).init(u.alloc);
@@ -99,6 +117,7 @@ fn runInner(args: []const []const u8) u8 {
     }
     if (!mode_set or (!fields and (suppress or delimiter_set))) return bad();
     if (files.items.len == 0) files.push("-");
+    const spans = normalize(&ranges, complement);
     const separator = [_]u8{delimiter};
     const ending = [_]u8{record_delimiter};
     var failed = false;
@@ -120,33 +139,44 @@ fn runInner(args: []const []const u8) u8 {
                     }
                     continue;
                 }
-                var parts = std.mem.splitScalar(u8, record.text, delimiter);
+                const text = record.text;
+                const joined = output_delimiter == null; // neighbours can be copied together
+                var at: usize = 0; // start of field `number`
                 var number: usize = 1;
                 var emitted = false;
-                while (parts.next()) |part| : (number += 1) {
-                    if (selected(ranges.items, number, complement)) {
-                        if (emitted) u.out(output_delimiter orelse &separator);
+                line: for (spans) |span| {
+                    while (number < span.first) : (number += 1) at = fieldEnd(text, at, delimiter) + 1;
+                    if (at > text.len) break;
+                    if (joined) {
+                        const from = at;
+                        while (number <= span.last and at <= text.len) : (number += 1) at = if (span.last == std.math.maxInt(usize)) text.len + 1 else fieldEnd(text, at, delimiter) + 1;
+                        if (emitted) u.out(&separator);
                         emitted = true;
-                        u.out(part);
+                        u.out(text[from .. at - 1]);
+                    } else while (number <= span.last) : (number += 1) {
+                        if (at > text.len) break :line;
+                        const end = fieldEnd(text, at, delimiter);
+                        if (emitted) u.out(output_delimiter.?);
+                        emitted = true;
+                        u.out(text[at..end]);
+                        at = end + 1;
                     }
                 }
-            } else {
-                var previous = false;
-                var emitted = false;
-                for (record.text, 1..) |byte, number| {
-                    const hit = selected(ranges.items, number, complement);
-                    if (hit) {
-                        if (!previous and emitted and output_delimiter != null) u.out(output_delimiter.?);
-                        u.out(&.{byte});
-                        emitted = true;
-                    }
-                    previous = hit;
-                }
+            } else for (spans, 0..) |span, k| {
+                if (span.first > record.text.len) break;
+                if (k > 0) if (output_delimiter) |d| u.out(d);
+                u.out(record.text[span.first - 1 .. @min(span.last, record.text.len)]);
             }
             u.out(&ending);
         }
     }
     return if (failed) 1 else 0;
+}
+/// End of the field starting at `from`; stays at text.len once the text is used up.
+inline fn fieldEnd(text: []const u8, from: usize, delimiter: u8) usize {
+    var i = from;
+    while (i < text.len and text[i] != delimiter) i += 1;
+    return @max(i, @min(from, text.len));
 }
 fn parseRanges(list: []const u8, ranges: *u.Vec(Range)) bool {
     var parts = std.mem.splitAny(u8, list, ", \t");

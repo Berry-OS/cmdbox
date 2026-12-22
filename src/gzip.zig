@@ -2,15 +2,15 @@
 // SPDX-License-Identifier: MPL-2.0
 const std = @import("std");
 const u = @import("util.zig");
+const Crc32 = @import("crc32.zig").Crc32;
 const linux = std.os.linux;
 const Writer = std.Io.Writer;
 const Reader = std.Io.Reader;
-const flate = std.compress.flate;
+const Deflate = @import("deflate.zig").Deflate;
+const inflate = @import("inflate.zig");
 var warned = false;
 const Options = struct { decode: bool = false, stdout: bool = false, keep: bool = false, force: bool = false, quiet: bool = false, verbose: bool = false, recursive: bool = false, test_only: bool = false, save_name: bool = true, restore_name: bool = false, suffix: []const u8 = ".gz", level: usize = 6 };
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 const Sink = struct {
     writer: Writer,
     file: u.File,
@@ -92,13 +92,10 @@ fn compress(file: u.File, out: *Writer, name: ?[]const u8, st: ?u.Stat, opts: Op
         try out.writeAll(u.basename(name.?));
         try out.writeByte(0);
     }
-    const levels = [_]flate.Compress.Options{ .level_1, .level_2, .level_3, .level_4, .level_5, .level_6, .level_7, .level_8, .level_9 };
-    const window = try u.alloc.alloc(u8, flate.max_window_len);
-    defer u.alloc.free(window);
-    const engine = try u.alloc.create(flate.Compress);
+    const engine = try u.alloc.create(Deflate);
     defer u.alloc.destroy(engine);
-    engine.* = try flate.Compress.init(out, window, .raw, levels[opts.level - 1]);
-    var crc = std.hash.Crc32.init();
+    engine.init(out, opts.level);
+    var crc = Crc32.init();
     var size: u32 = 0;
     var buffer: [32768]u8 = undefined;
     while (true) {
@@ -108,7 +105,7 @@ fn compress(file: u.File, out: *Writer, name: ?[]const u8, st: ?u.Stat, opts: Op
         if (rc == 0) break;
         crc.update(buffer[0..rc]);
         size +%= @truncate(rc);
-        try engine.writer.writeAll(buffer[0..rc]);
+        try engine.write(buffer[0..rc]);
     }
     try engine.finish();
     var trailer: [8]u8 = undefined;
@@ -117,8 +114,8 @@ fn compress(file: u.File, out: *Writer, name: ?[]const u8, st: ?u.Stat, opts: Op
     try out.writeAll(&trailer);
 }
 fn decompress(reader: *Reader, out: *Writer, force: bool) !void {
-    const window = try u.alloc.alloc(u8, flate.max_window_len);
-    defer u.alloc.free(window);
+    const engine = try u.alloc.create(inflate.Inflate);
+    defer u.alloc.destroy(engine);
     var members: usize = 0;
     while (true) {
         const magic = reader.peek(2) catch |err| {
@@ -136,27 +133,23 @@ fn decompress(reader: *Reader, out: *Writer, force: bool) !void {
             }
             return error.BadGzipHeader;
         }
-        var engine = flate.Decompress.init(reader, .gzip, window);
-        var checksum = std.hash.Crc32.init();
+        try inflate.skipGzipHeader(reader);
+        engine.init(reader);
+        var checksum = Crc32.init();
         var count: u32 = 0;
-        var bytes: [32768]u8 = undefined;
-        while (true) {
-            const n = try engine.reader.readSliceShort(&bytes);
-            if (n == 0) break;
-            checksum.update(bytes[0..n]);
-            count +%= @truncate(n);
-            try out.writeAll(bytes[0..n]);
+        while (try engine.next()) |bytes| {
+            checksum.update(bytes);
+            count +%= @truncate(bytes.len);
+            try out.writeAll(bytes);
         }
-        const trailer = engine.container_metadata.gzip;
-        if (trailer.crc != checksum.final() or trailer.count != count) return error.WrongGzipChecksum;
+        if (try reader.takeInt(u32, .little) != checksum.final() or try reader.takeInt(u32, .little) != count) return error.WrongGzipChecksum;
         members += 1;
     }
 }
 fn process(name: []const u8, opts: Options) bool {
     const standard = same(name, "-");
     if (!opts.force) {
-        var tty: [64]u8 = undefined;
-        if ((!opts.decode and (opts.stdout or standard) and u.ok(linux.ioctl(1, 0x5401, @intFromPtr(&tty)))) or (opts.decode and standard and u.ok(linux.ioctl(0, 0x5401, @intFromPtr(&tty))))) return false;
+        if ((!opts.decode and (opts.stdout or standard) and u.isTty(1)) or (opts.decode and standard and u.isTty(0))) return false;
     }
     if (!opts.decode and !opts.stdout and !opts.force and std.mem.endsWith(u8, name, opts.suffix)) {
         warned = true;

@@ -11,12 +11,14 @@
 // Names are always written to the file system as UTF-8.
 const std = @import("std");
 const u = @import("util.zig");
+const Crc32 = @import("crc32.zig").Crc32;
 const au = @import("arcutil.zig");
 const cs = @import("charset.zig");
 const linux = std.os.linux;
 const Writer = std.Io.Writer;
 const Reader = std.Io.Reader;
-const flate = std.compress.flate;
+const Deflate = @import("deflate.zig").Deflate;
+const Inflate = @import("inflate.zig").Inflate;
 const ac = @import("arccrypt.zig");
 
 fn rd16(b: []const u8, o: usize) u16 {
@@ -129,7 +131,7 @@ fn decodeName(raw: []const u8, flags: u16, extra: []const u8, charset: cs.Charse
         return out.items;
     }
     if (findExtra(extra, 0x7075)) |up| {
-        if (up.len > 5 and up[0] == 1 and rd32(up, 1) == std.hash.Crc32.hash(raw) and cs.validUtf8(up[5..])) {
+        if (up.len > 5 and up[0] == 1 and rd32(up, 1) == Crc32.hash(raw) and cs.validUtf8(up[5..])) {
             return up[5..];
         }
     }
@@ -406,7 +408,7 @@ fn inflateOnce(z: *const Zip, e: *const Entry, ctx: anytype, comptime emit: fn (
     }
     if (method != 0 and method != 8) return .unsupported;
     if (start + clen > z.vols.items[z.vols.items.len - 1].start + z.size) return .corrupt;
-    var crc = std.hash.Crc32.init();
+    var crc = Crc32.init();
     var total: u64 = 0;
     var buf: [32768]u8 = undefined;
     if (method == 0) {
@@ -425,15 +427,13 @@ fn inflateOnce(z: *const Zip, e: *const Entry, ctx: anytype, comptime emit: fn (
     } else {
         var rbuf: [16384]u8 = undefined;
         var src = Range.init(z, &dec, start, clen, &rbuf);
-        const window = u.alloc.alloc(u8, flate.max_window_len) catch return .corrupt;
-        defer u.alloc.free(window);
-        var eng = flate.Decompress.init(&src.reader, .raw, window);
-        while (true) {
-            const n = eng.reader.readSliceShort(&buf) catch return .corrupt;
-            if (n == 0) break;
-            crc.update(buf[0..n]);
-            if (!emit(ctx, buf[0..n])) return .write;
-            total += n;
+        const engine = u.alloc.create(Inflate) catch return .corrupt;
+        defer u.alloc.destroy(engine);
+        engine.init(&src.reader);
+        while (engine.next() catch return .corrupt) |bytes| {
+            crc.update(bytes);
+            if (!emit(ctx, bytes)) return .write;
+            total += bytes.len;
         }
         if (!src.drain()) return .corrupt;
     }
@@ -927,7 +927,7 @@ fn makeExtra(utf8: []const u8, raw: []const u8, mtime: i64, with_unicode: bool) 
         wr16(&v, 0x7075);
         wr16(&v, @intCast(5 + utf8.len));
         v.push(1);
-        wr32(&v, std.hash.Crc32.hash(raw));
+        wr32(&v, Crc32.hash(raw));
         v.pushSlice(utf8);
     }
     return v.items;
@@ -1075,7 +1075,7 @@ fn addFile(o: *const ZOpts, out: *CountSink, disk: []const u8, st: u.Stat, name:
         return .{ .ok = true, .stored = true };
     }
     if (is_link) {
-        e.crc = std.hash.Crc32.hash(link_target);
+        e.crc = Crc32.hash(link_target);
         e.usize = link_target.len;
         e.csize = link_target.len;
         _ = out.put(link_target);
@@ -1093,17 +1093,14 @@ fn addFile(o: *const ZOpts, out: *CountSink, disk: []const u8, st: u.Stat, name:
     };
     defer f.close();
     const data_start = out.count;
-    var crc = std.hash.Crc32.init();
+    var crc = Crc32.init();
     var total: u64 = 0;
     var buf: [32768]u8 = undefined;
     var deflated = false;
     if (o.level > 0 and st.size > 0) {
-        const levels = [_]flate.Compress.Options{ .level_1, .level_2, .level_3, .level_4, .level_5, .level_6, .level_7, .level_8, .level_9 };
-        const window = u.alloc.alloc(u8, flate.max_window_len) catch return .{ .ok = false };
-        defer u.alloc.free(window);
-        const eng = u.alloc.create(flate.Compress) catch return .{ .ok = false };
+        const eng = u.alloc.create(Deflate) catch return .{ .ok = false };
         defer u.alloc.destroy(eng);
-        eng.* = flate.Compress.init(&out.writer, window, .raw, levels[o.level - 1]) catch return .{ .ok = false };
+        eng.init(&out.writer, o.level);
         while (true) {
             const rc = linux.read(f.fd, &buf, buf.len);
             if (u.errno(rc) == .INTR) continue;
@@ -1111,7 +1108,7 @@ fn addFile(o: *const ZOpts, out: *CountSink, disk: []const u8, st: u.Stat, name:
             if (rc == 0) break;
             crc.update(buf[0..rc]);
             total += rc;
-            eng.writer.writeAll(buf[0..rc]) catch return .{ .ok = false };
+            eng.write(buf[0..rc]) catch return .{ .ok = false };
         }
         eng.finish() catch return .{ .ok = false };
         out.writer.flush() catch return .{ .ok = false };
@@ -1128,7 +1125,7 @@ fn addFile(o: *const ZOpts, out: *CountSink, disk: []const u8, st: u.Stat, name:
         _ = u.seek(out.fd, @intCast(data_start), std.posix.SEEK.SET);
         out.count = data_start;
         _ = u.seek(f.fd, 0, std.posix.SEEK.SET);
-        crc = std.hash.Crc32.init();
+        crc = Crc32.init();
         total = 0;
         while (true) {
             const rc = linux.read(f.fd, &buf, buf.len);
@@ -1304,7 +1301,7 @@ pub fn zip(args: []const []const u8) u8 {
         archive = std.fmt.allocPrint(u.alloc, "{s}.zip", .{archive}) catch return 4;
     }
     var names = u.Vec([]const u8).init(u.alloc);
-    for (pos.items[1..]) |n| names.push(n);
+    names.pushSlice(pos.items[1..]);
     if (from_stdin) {
         var all = u.Vec(u8).init(u.alloc);
         var b: [4096]u8 = undefined;

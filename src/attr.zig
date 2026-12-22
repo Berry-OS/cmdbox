@@ -33,21 +33,11 @@ const flag_defs = [_]FlagDef{
 };
 
 const lsz: u32 = @sizeOf(c_ulong);
-fn ioc(dir: u32, nr: u32, size: u32) u32 {
-    return (dir << 30) | (size << 16) | (@as(u32, 'f') << 8) | nr;
-}
 const GETFLAGS: u32 = (2 << 30) | (lsz << 16) | (@as(u32, 'f') << 8) | 1;
 const SETFLAGS: u32 = (1 << 30) | (lsz << 16) | (@as(u32, 'f') << 8) | 2;
 const GETVERSION: u32 = (2 << 30) | (lsz << 16) | (@as(u32, 'v') << 8) | 1;
 const SETVERSION: u32 = (1 << 30) | (lsz << 16) | (@as(u32, 'v') << 8) | 2;
 
-fn isDirOrReg(path: []const u8) ?bool {
-    const st = u.stat(path, false) orelse return null;
-    const t = st.mode & linux.S.IFMT;
-    return t == linux.S.IFDIR or t == linux.S.IFREG;
-}
-
-const Err = struct { en: linux.E };
 
 fn openFor(path: []const u8) union(enum) { fd: i32, err: linux.E } {
     const st = u.stat(path, false) orelse return .{ .err = .NOENT };
@@ -135,14 +125,14 @@ fn lsDir(path: []const u8, o: LsOpts, header: bool, rc: *u8) void {
     var subdirs = u.Vec([]const u8).init(u.alloc);
     if (o.all) {
         for ([_][]const u8{ ".", ".." }) |n| {
-            const full = joinPath(path, n);
+            const full = u.joinPath(path, n);
             if (lsOne(full, full, o) != 0) rc.* = 1;
         }
     }
     for (ents.items) |e| {
         const name: []const u8 = e.name;
         if (!o.all and name[0] == '.') continue;
-        const full = joinPath(path, name);
+        const full = u.joinPath(path, name);
         if (o.rec) {
             if (u.stat(full, false)) |st| if (st.mode & linux.S.IFMT == linux.S.IFDIR) subdirs.push(full);
         }
@@ -152,11 +142,6 @@ fn lsDir(path: []const u8, o: LsOpts, header: bool, rc: *u8) void {
         u.out("\n");
         lsDir(sd, o, true, rc);
     };
-}
-
-fn joinPath(dir: []const u8, name: []const u8) []const u8 {
-    if (std.mem.endsWith(u8, dir, "/")) return std.fmt.allocPrint(u.alloc, "{s}{s}", .{ dir, name }) catch name;
-    return std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ dir, name }) catch name;
 }
 
 pub fn lsattr(args: []const []const u8) u8 {
@@ -203,7 +188,6 @@ pub fn lsattr(args: []const []const u8) u8 {
 }
 
 // ---------------- chattr ----------------
-const Mode = enum { add, remove, set };
 
 const ChOpts = struct { rec: bool = false, force: bool = false, verbose: bool = false, add: u32 = 0, rem: u32 = 0, set: ?u32 = null, version: ?c_ulong = null };
 
@@ -262,7 +246,7 @@ fn chRec(path: []const u8, o: *const ChOpts, rc: *u8) void {
     var ents = u.Vec(u.DirEnt).init(u.alloc);
     if (!u.listDir(path, &ents)) return;
     for (ents.items) |e| {
-        const full = joinPath(path, e.name);
+        const full = u.joinPath(path, e.name);
         const s2 = u.stat(full, false) orelse continue;
         const t = s2.mode & linux.S.IFMT;
         if (t == linux.S.IFDIR) chRec(full, o, rc) else if (t == linux.S.IFREG) chOne(full, o, rc);

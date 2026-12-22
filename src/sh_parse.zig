@@ -5,7 +5,10 @@
 const std = @import("std");
 const u = @import("util.zig");
 
-const A = u.alloc;
+/// Where trees are allocated; the caller decides how long they live.
+pub var A: std.mem.Allocator = u.alloc;
+/// Function definitions parsed so far.
+pub var functions: usize = 0;
 
 pub const Op = enum { in, out, append, dup_in, dup_out, rdwr, clobber, heredoc, herestr, both_out, both_append };
 
@@ -117,7 +120,7 @@ pub const Parser = struct {
                     found = true;
                     break;
                 }
-                for (ln) |ch| body.push(ch);
+                body.pushSlice(ln);
                 body.push('\n');
             }
             if (!found) {
@@ -482,6 +485,7 @@ pub const Parser = struct {
     }
 
     fn newNode(kind: Kind, line: u32) *Node {
+        if (kind == .funcdef) functions += 1;
         const n = A.create(Node) catch @panic("oom");
         n.* = .{ .kind = kind, .line = line };
         return n;
@@ -580,7 +584,7 @@ pub const Parser = struct {
             if (both) {
                 const prev = kids.items[kids.items.len - 1];
                 var rl = u.Vec(Redir).init(A);
-                for (prev.redirs) |rr| rl.push(rr);
+                rl.pushSlice(prev.redirs);
                 rl.push(.{ .fd = 2, .op = .dup_out, .word = "1" });
                 prev.redirs = rl.items;
             }
@@ -1193,9 +1197,9 @@ pub const Parser = struct {
                     // splice the alias text into the source in place of the word
                     const word_start = self.pos - t.text.len;
                     var ns = u.Vec(u8).init(A);
-                    for (self.src[0..word_start]) |ch| ns.push(ch);
-                    for (val) |ch| ns.push(ch);
-                    for (self.src[self.pos..]) |ch| ns.push(ch);
+                    ns.pushSlice(self.src[0..word_start]);
+                    ns.pushSlice(val);
+                    ns.pushSlice(self.src[self.pos..]);
                     self.delta += @as(isize, @intCast(val.len)) - @as(isize, @intCast(t.text.len));
                     self.src = ns.items;
                     self.pos = word_start;

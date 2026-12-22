@@ -103,7 +103,7 @@ fn printAll(to_err: bool, pretty: bool) void {
             if (s.num == RTMIN or s.num == RTMAX) continue;
             names.push(s.name);
         }
-        for (extra) |e| names.push(e);
+        names.pushSlice(&extra);
         for (names.items) |nm| {
             const lth = 1 + nm.len;
             if (lpos + lth > 72) {

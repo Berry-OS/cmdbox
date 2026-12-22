@@ -54,7 +54,6 @@ var opts = Opts{};
 var failed = false;
 var start_secs: i64 = 0;
 var quit_flag = false;
-var exec_plus: u.Vec(*Node) = undefined;
 
 const Entry = struct { path: []const u8, name_off: usize, depth: usize, st: u.Stat, dev0: u64 };
 
@@ -391,6 +390,7 @@ fn runExec(n: *Node, e: *const Entry, files: []const []const u8) bool {
         } else av.push(u.zstr(a));
     }
     _ = e;
+    u.flush();
     const pid = linux.fork();
     if (!u.ok(pid)) return false;
     if (pid == 0) {
@@ -804,9 +804,11 @@ fn walk(root: *Node, path: []const u8, depth: usize, dev0: u64, is_cmd: bool) vo
     }
     if (is_dir and depth < opts.maxdepth and !cx.pruned and !(opts.xdev and depth > 0 and st.dev != dev0)) {
         var ents = u.Vec(u.DirEnt).init(u.alloc);
+        defer u.freeDir(&ents);
         if (u.listDirRaw(path, &ents)) {
             for (ents.items) |en| {
                 const child = if (std.mem.endsWith(u8, path, "/")) std.fmt.allocPrint(u.alloc, "{s}{s}", .{ path, en.name }) catch continue else std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ path, en.name }) catch continue;
+                defer u.alloc.free(child);
                 walk(root, child, depth + 1, if (depth == 0) st.dev else dev0, false);
                 if (quit_flag) return;
             }
@@ -857,6 +859,8 @@ pub fn find(args: []const []const u8) u8 {
         }
         root = parsed.?;
     }
+    const was = u.beginBuffer();
+    defer u.endBuffer(was);
     for (paths.items) |path| {
         cur_root = path;
         walk(root, path, 0, 0, true);
@@ -898,6 +902,9 @@ pub fn xargs(args: []const []const u8) u8 {
     var repl: ?[]const u8 = null;
     var max_args: usize = 0;
     var max_lines: usize = 0;
+    var max_procs: usize = 1;
+    var ask = false;
+    var tty_input = false;
     var no_run_empty = false;
     var verbose = false;
     var max_chars: usize = 128 * 1024;
@@ -927,7 +934,20 @@ pub fn xargs(args: []const []const u8) u8 {
                     return 1;
                 }
             },
-            'P', 'p', 'x', 'o' => {},
+            'P' => {
+                const n = std.fmt.parseInt(i64, it.val.?, 10) catch {
+                    u.errf("xargs: invalid number \"{s}\" for -P option\nTry 'xargs --help' for more information.\n", .{it.val.?});
+                    return 1;
+                };
+                if (n < 0) {
+                    u.errf("xargs: value {s} for -P option should be >= 0\nTry 'xargs --help' for more information.\n", .{it.val.?});
+                    return 1;
+                }
+                max_procs = if (n == 0) std.math.maxInt(usize) else @intCast(n);
+            },
+            'p' => ask = true,
+            'o' => tty_input = true,
+            'x' => {},
             'r' => no_run_empty = true,
             's' => max_chars = std.fmt.parseInt(usize, it.val.?, 10) catch 128 * 1024,
             't' => verbose = true,
@@ -944,170 +964,318 @@ pub fn xargs(args: []const []const u8) u8 {
         }
     }
     var base_cmd = u.Vec([]const u8).init(u.alloc);
-    for (p.rest()) |a| base_cmd.push(a);
+    base_cmd.pushSlice(p.rest());
     if (base_cmd.items.len == 0) base_cmd.push("echo");
-    // read the input
-    var data = u.Vec(u8).init(u.alloc);
-    {
-        const fd: i32 = if (argfile) |f| blk: {
-            const rc = linux.open(u.zstr(f), .{ .ACCMODE = .RDONLY }, 0);
-            if (!u.ok(rc)) {
-                u.errf("xargs: {s}: {s}\n", .{ f, u.strerr(u.errno(rc)) });
-                return 1;
-            }
-            break :blk @intCast(rc);
-        } else 0;
-        var buf: [65536]u8 = undefined;
-        while (true) {
-            const rc = linux.read(fd, &buf, buf.len);
-            if (u.errno(rc) == .INTR) continue;
-            if (!u.ok(rc) or rc == 0) break;
-            data.pushSlice(buf[0..rc]);
+    var in = XargsInput{ .eof_text = eof_str };
+    if (use_null) in.delim = 0 else if (delim != null) in.delim = delim else if (repl != null) in.delim = '\n';
+    in.trim = repl != null and !use_null and delim == null;
+    if (argfile) |f| {
+        const rc = linux.open(u.zstr(f), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (!u.ok(rc)) {
+            u.errf("xargs: {s}: {s}\n", .{ f, u.strerr(u.errno(rc)) });
+            return 1;
         }
+        in.fd = @intCast(rc);
     }
-    // tokenise
-    var items = u.Vec([]const u8).init(u.alloc);
-    var line_ends = u.Vec(usize).init(u.alloc); // item indices where a line ended
-    const d: ?u8 = if (use_null) 0 else if (repl != null and delim == null) @as(?u8, '\n') else delim;
-    if (d) |dc| {
-        var it = std.mem.splitScalar(u8, data.items, dc);
-        while (it.next()) |t0| {
-            if (it.peek() == null and t0.len == 0) break;
-            var t = t0;
-            if (repl != null and !use_null) t = std.mem.trimStart(u8, t, " \t");
-            if (repl != null and !use_null and t.len == 0) continue;
-            items.push(t);
-        }
-    } else {
-        var i: usize = 0;
-        const s = data.items;
-        while (i < s.len) {
-            while (i < s.len and (s[i] == ' ' or s[i] == '\t' or s[i] == '\n')) : (i += 1) {
-                if (s[i] == '\n' and items.items.len > 0 and (line_ends.items.len == 0 or line_ends.items[line_ends.items.len - 1] != items.items.len)) line_ends.push(items.items.len);
-            }
-            if (i >= s.len) break;
-            var tok = u.Vec(u8).init(u.alloc);
-            while (i < s.len and s[i] != ' ' and s[i] != '\t' and s[i] != '\n') {
-                const ch = s[i];
-                if (ch == '\'' or ch == '"') {
-                    const q = ch;
-                    i += 1;
-                    while (i < s.len and s[i] != q and s[i] != '\n') : (i += 1) tok.push(s[i]);
-                    if (i >= s.len or s[i] == '\n') {
-                        u.err("xargs: unmatched " ++ "single quote; by default quotes are special to xargs unless you use the -0 option\n");
-                        return 1;
-                    }
-                    i += 1;
-                } else if (ch == '\\' and i + 1 < s.len) {
-                    tok.push(s[i + 1]);
-                    i += 2;
-                } else {
-                    tok.push(ch);
-                    i += 1;
-                }
-            }
-            items.push(tok.items);
-            if (i < s.len and s[i] == '\n') {
-                line_ends.push(items.items.len);
-            }
-        }
+    var cmd = XargsCommand{ .verbose = verbose, .ask = ask, .input = if (tty_input) "/dev/tty" else if (argfile == null) "/dev/null" else null, .max_procs = max_procs, .replacing = repl != null, .name = base_cmd.items[0] };
+    defer cmd.finish();
+    var have = in.next() catch return 1;
+    if (!have) {
+        if (no_run_empty or repl != null) return 0;
+        for (base_cmd.items) |a| cmd.add(a);
+        cmd.replacing = false;
+        cmd.run();
+        cmd.finish();
+        return cmd.status;
     }
-    // end-of-file string
-    if (eof_str) |es| {
-        for (items.items, 0..) |t, k| if (std.mem.eql(u8, t, es)) {
-            items.items.len = k;
-            break;
-        };
-    }
-    var rc: u8 = 0;
-    const run = struct {
-        fn go(cmd: []const []const u8, verb: bool) u8 {
-            if (verb) {
-                var o = u.Vec(u8).init(u.alloc);
-                for (cmd, 0..) |a, k| {
-                    if (k > 0) o.push(' ');
-                    o.pushSlice(a);
-                }
-                o.push('\n');
-                u.err(o.items);
+    while (have) {
+        cmd.clear();
+        if (repl) |rs| {
+            for (base_cmd.items) |a| {
+                const text = std.mem.replaceOwned(u8, u.alloc, a, rs, in.token.items) catch @panic("oom");
+                defer u.alloc.free(text);
+                cmd.add(text);
             }
-            const pid = linux.fork();
-            if (!u.ok(pid)) return 126;
-            if (pid == 0) {
-                var pb: [u.PATH_MAX]u8 = undefined;
-                const path = u.findInPath(cmd[0], &pb) orelse {
-                    u.errf("xargs: {s}: No such file or directory\n", .{cmd[0]});
-                    linux.exit_group(127);
-                };
-                var av = u.Vec([:0]const u8).init(u.alloc);
-                for (cmd) |a| av.push(u.zstr(a));
-                _ = linux.execve(path.ptr, u.argvp(av.items), u.envp(&.{}));
-                u.errf("xargs: {s}: cannot run\n", .{cmd[0]});
-                linux.exit_group(126);
-            }
-            var st: u32 = 0;
-            _ = linux.waitpid(@intCast(pid), &st, 0);
-            if (st & 0x7f != 0) return 125;
-            return @intCast((st >> 8) & 0xff);
-        }
-    }.go;
-    if (items.items.len == 0) {
-        if (no_run_empty) return 0;
-        const st0 = run(base_cmd.items, verbose);
-        return if (st0 == 0) 0 else if (st0 == 127 or st0 == 126) st0 else 123;
-    }
-    if (repl) |rs| {
-        for (items.items) |it| {
-            var cmd = u.Vec([]const u8).init(u.alloc);
-            for (base_cmd.items) |a| cmd.push(std.mem.replaceOwned(u8, u.alloc, a, rs, it) catch a);
-            const st = run(cmd.items, verbose);
-            if (st == 255) {
-                u.errf("xargs: {s}: exited with status 255; aborting\n", .{base_cmd.items[0]});
-                return 124;
-            }
-            if (st != 0) rc = 123;
-        }
-        return rc;
-    }
-    var start: usize = 0;
-    while (start < items.items.len) {
-        var end = items.items.len;
-        if (max_args > 0) end = @min(end, start + max_args);
-        if (max_lines > 0) {
-            // end at the max_lines-th line boundary after start
+            have = in.next() catch return 1;
+        } else {
+            for (base_cmd.items) |a| cmd.add(a);
+            var count: usize = 0;
             var lines: usize = 0;
-            var e2 = start;
-            for (line_ends.items) |le| {
-                if (le > start) {
-                    lines += 1;
-                    e2 = le;
-                    if (lines == max_lines) break;
-                }
+            while (have and (count == 0 or cmd.text.items.len + in.token.items.len + 1 <= max_chars)) {
+                cmd.add(in.token.items);
+                count += 1;
+                lines += @intFromBool(in.line_end);
+                const full = count == max_args or max_lines > 0 and lines == max_lines;
+                have = in.next() catch return 1;
+                if (full) break;
             }
-            if (lines > 0) end = @min(end, e2) else end = @min(end, items.items.len);
         }
-        // size limit
-        var size: usize = 0;
-        for (base_cmd.items) |a| size += a.len + 1;
-        var k = start;
-        while (k < end) : (k += 1) {
-            size += items.items[k].len + 1;
-            if (size > max_chars and k > start) {
-                end = k;
+        cmd.run();
+        if (cmd.stop) return cmd.status;
+    }
+    cmd.finish();
+    return cmd.status;
+}
+
+/// The arguments xargs reads, one at a time.
+const XargsInput = struct {
+    fd: i32 = 0,
+    delim: ?u8 = null, // null: blanks and newlines, with quoting
+    trim: bool = false, // -I: without leading blanks and empty lines
+    eof_text: ?[]const u8,
+    token: u.Vec(u8) = u.Vec(u8).init(u.alloc),
+    line_end: bool = false, // the token was the last one on its line
+    pos: usize = 0,
+    end: usize = 0,
+    eof: bool = false,
+    buf: [32768]u8 = undefined,
+
+    fn peek(self: *XargsInput) ?u8 {
+        while (self.pos == self.end) {
+            if (self.eof) return null;
+            const rc = linux.read(self.fd, &self.buf, self.buf.len);
+            if (u.errno(rc) == .INTR) continue;
+            if (!u.ok(rc) or rc == 0) {
+                self.eof = true;
+                return null;
+            }
+            self.pos = 0;
+            self.end = rc;
+        }
+        return self.buf[self.pos];
+    }
+
+    /// Read the next one into `token`; false at the end of the input.
+    fn next(self: *XargsInput) error{Quote}!bool {
+        if (!(if (self.delim) |d| self.delimited(d) else try self.quoted())) return false;
+        if (self.eof_text) |t| if (std.mem.eql(u8, t, self.token.items)) return false;
+        return true;
+    }
+    fn delimited(self: *XargsInput, d: u8) bool {
+        while (self.peek() != null) {
+            self.token.items.len = 0;
+            while (self.peek() != null) {
+                const rest = self.buf[self.pos..self.end];
+                const at = std.mem.indexOfScalar(u8, rest, d);
+                self.token.pushSlice(rest[0 .. at orelse rest.len]);
+                self.pos += if (at) |n| n + 1 else rest.len;
+                if (at != null) break;
+            }
+            if (!self.trim) return true;
+            const text = std.mem.trimStart(u8, self.token.items, " \t");
+            std.mem.copyForwards(u8, self.token.items, text);
+            self.token.items.len = text.len;
+            if (text.len > 0) return true;
+        }
+        return false;
+    }
+    fn quoted(self: *XargsInput) error{Quote}!bool {
+        self.token.items.len = 0;
+        self.line_end = false;
+        while (self.peek()) |ch| : (self.pos += 1) if (ch != ' ' and ch != '\t' and ch != '\n') break;
+        if (self.peek() == null) return false;
+        var quote: u8 = 0;
+        while (self.peek()) |ch| {
+            if (quote != 0) {
+                if (ch == '\n') break;
+                self.pos += 1;
+                if (ch == quote) quote = 0 else self.token.push(ch);
+                continue;
+            }
+            if (ch == ' ' or ch == '\t' or ch == '\n') break;
+            const start = self.pos;
+            while (self.pos < self.end and self.buf[self.pos] > ' ' and self.buf[self.pos] != '\'' and self.buf[self.pos] != '"' and self.buf[self.pos] != '\\') self.pos += 1;
+            if (self.pos > start) {
+                self.token.pushSlice(self.buf[start..self.pos]);
+                continue;
+            }
+            self.pos += 1;
+            if (ch == '\'' or ch == '"') {
+                quote = ch;
+            } else if (ch == '\\' and self.peek() != null) {
+                self.token.push(self.peek().?);
+                self.pos += 1;
+            } else self.token.push(ch);
+        }
+        if (quote != 0) {
+            u.err("xargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\n");
+            return error.Quote;
+        }
+        while (self.peek()) |ch| : (self.pos += 1) if (ch != ' ' and ch != '\t') break;
+        if (self.peek() == '\n') {
+            self.pos += 1;
+            self.line_end = true;
+        }
+        return true;
+    }
+};
+
+/// Append `text` the way it could be typed into a shell (as GNU xargs -t shows it).
+fn shellQuote(text: []const u8, o: *u.Vec(u8)) void {
+    var quote = text.len == 0 or text[0] == '#' or text[0] == '~' or std.mem.eql(u8, text, "{") or std.mem.eql(u8, text, "}");
+    var apostrophe = false;
+    var hard = false; // something double quotes would not protect
+    for (text) |ch| switch (ch) {
+        '\'' => apostrophe = true,
+        '"', '$', '`', '\\', '!', 0...31, 127 => hard = true,
+        ' ', '&', '(', ')', '*', ';', '<', '>', '?', '[', '^', '|', '=' => quote = true,
+        else => {},
+    };
+    if (!quote and !apostrophe and !hard) return o.pushSlice(text);
+    if (apostrophe and !hard) {
+        o.push('"');
+        o.pushSlice(text);
+        return o.push('"');
+    }
+    o.push('\'');
+    var escaping = false; // inside $'...'
+    for (text) |ch| {
+        const control = ch < 32 or ch == 127;
+        if (control != escaping) o.pushSlice(if (control) "'$'" else "''");
+        escaping = control;
+        if (control) {
+            const name = std.mem.indexOfScalar(u8, "\x07\x08\t\n\x0b\x0c\r", ch);
+            var buf: [4]u8 = undefined;
+            o.pushSlice(if (name) |k| &.{ '\\', "abtnvfr"[k] } else std.fmt.bufPrint(&buf, "\\{o:0>3}", .{ch}) catch unreachable);
+        } else if (ch == '\'') o.pushSlice("'\\''") else o.push(ch);
+    }
+    o.push('\'');
+}
+
+/// A command line, stored the way execve wants it so that the child need not allocate.
+const XargsCommand = struct {
+    text: u.Vec(u8) = u.Vec(u8).init(u.alloc), // NUL-terminated arguments
+    starts: u.Vec(usize) = u.Vec(usize).init(u.alloc),
+    argv: u.Vec(?[*:0]const u8) = u.Vec(?[*:0]const u8).init(u.alloc),
+    verbose: bool,
+    ask: bool, // -p: run only what is confirmed on the terminal
+    tty: i32 = -1,
+    input: ?[:0]const u8, // standard input of the command; null: that of xargs
+    max_procs: usize, // how many may run at the same time
+    name: []const u8, // for messages
+    replacing: bool, // -I: a command that cannot be run does not end xargs
+    running: u.Vec(i32) = u.Vec(i32).init(u.alloc),
+    status: u8 = 0, // exit status of xargs so far
+    stop: bool = false, // start nothing more
+
+    fn clear(self: *XargsCommand) void {
+        self.text.items.len = 0;
+        self.starts.items.len = 0;
+    }
+    fn add(self: *XargsCommand, arg: []const u8) void {
+        self.starts.push(self.text.items.len);
+        self.text.pushSlice(arg);
+        self.text.push(0);
+    }
+    /// Take note of how a command ended.
+    fn ended(self: *XargsCommand, wait_status: u32) void {
+        if (self.stop) return;
+        const code: u8 = if (wait_status & 0x7f != 0) 125 else @intCast((wait_status >> 8) & 0xff);
+        if (code == 0) return;
+        self.status = 123;
+        if (code == 255) {
+            u.errf("xargs: {s}: exited with status 255; aborting\n", .{self.name});
+            self.status = 124;
+            self.stop = true;
+        } else if ((code == 126 or code == 127) and !self.replacing) {
+            self.status = code;
+            self.stop = true;
+        }
+    }
+    /// Collect commands that have ended; if `at_least_one`, wait until one has.
+    fn collect(self: *XargsCommand, at_least_one: bool) void {
+        var wait = at_least_one;
+        while (self.running.items.len > 0) {
+            var st: u32 = 0;
+            const pid = linux.waitpid(-1, &st, if (wait) 0 else linux.W.NOHANG);
+            if (u.errno(pid) == .INTR) continue;
+            if (!u.ok(pid)) self.running.items.len = 0;
+            if (!u.ok(pid) or pid == 0) return;
+            const at = std.mem.indexOfScalar(i32, self.running.items, @intCast(pid)) orelse continue;
+            self.running.items[at] = self.running.items[self.running.items.len - 1];
+            self.running.items.len -= 1;
+            self.ended(st);
+            wait = false;
+        }
+    }
+    /// Wait for everything that still runs.
+    fn finish(self: *XargsCommand) void {
+        while (self.running.items.len > 0) self.collect(true);
+    }
+    /// Read a line from the terminal: does it start with y or Y?
+    fn confirmed(self: *XargsCommand) bool {
+        if (self.tty < 0) {
+            const rc = linux.open("/dev/tty", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+            if (!u.ok(rc)) return self.giveUp("/dev/tty", u.strerr(u.errno(rc)));
+            self.tty = @intCast(rc);
+        }
+        var first: u8 = 0;
+        var b: [1]u8 = undefined;
+        while (true) {
+            const rc = linux.read(self.tty, &b, 1);
+            if (u.errno(rc) == .INTR) continue;
+            if (!u.ok(rc) or rc == 0) {
+                if (first == 0) return self.giveUp("/dev/tty", "no answer");
                 break;
             }
+            if (first == 0) first = b[0];
+            if (b[0] == '\n') break;
         }
-        var cmd = u.Vec([]const u8).init(u.alloc);
-        for (base_cmd.items) |a| cmd.push(a);
-        for (items.items[start..end]) |a| cmd.push(a);
-        const st = run(cmd.items, verbose);
-        if (st == 255) {
-            u.errf("xargs: {s}: exited with status 255; aborting\n", .{base_cmd.items[0]});
-            return 124;
-        }
-        if (st == 127 or st == 126) return st;
-        if (st != 0) rc = 123;
-        start = end;
+        return first == 'y' or first == 'Y';
     }
-    return rc;
-}
+    fn giveUp(self: *XargsCommand, what: []const u8, why: []const u8) bool {
+        u.errf("\nxargs: {s}: {s}\n", .{ what, why });
+        self.status = 1;
+        self.stop = true;
+        return false;
+    }
+    /// Start the command, then wait until there is room for another.
+    fn run(self: *XargsCommand) void {
+        self.argv.items.len = 0;
+        for (self.starts.items) |at| self.argv.push(@ptrCast(self.text.items.ptr + at));
+        self.argv.push(null);
+        const name = std.mem.span(self.argv.items[0].?);
+        if (self.verbose or self.ask) {
+            var o = u.Vec(u8).init(u.alloc);
+            defer o.deinit();
+            for (self.argv.items[0 .. self.argv.items.len - 1], 0..) |a, k| {
+                if (k > 0) o.push(' ');
+                shellQuote(std.mem.span(a.?), &o);
+            }
+            o.pushSlice(if (self.ask) "?..." else "\n");
+            u.err(o.items);
+            if (self.ask and !self.confirmed()) return;
+        }
+        var pid = linux.fork();
+        while (!u.ok(pid) and self.running.items.len > 0) : (pid = linux.fork()) self.collect(true); // no more room for processes
+        if (!u.ok(pid)) {
+            u.errf("xargs: cannot fork: {s}\n", .{u.strerr(u.errno(pid))});
+            self.status = 126;
+            self.stop = true;
+            return;
+        }
+        if (pid == 0) {
+            if (self.input) |from| {
+                const rc = linux.open(from, .{ .ACCMODE = .RDONLY }, 0);
+                if (!u.ok(rc)) {
+                    u.errf("xargs: {s}: {s}\n", .{ from, u.strerr(u.errno(rc)) });
+                    linux.exit_group(125);
+                }
+                if (rc != 0) {
+                    _ = linux.dup2(@intCast(rc), 0);
+                    _ = linux.close(@intCast(rc));
+                }
+            }
+            var pb: [u.PATH_MAX]u8 = undefined;
+            const path = u.findInPath(name, &pb) orelse {
+                u.errf("xargs: {s}: No such file or directory\n", .{name});
+                linux.exit_group(127);
+            };
+            _ = linux.execve(path.ptr, @ptrCast(self.argv.items.ptr), u.envp(&.{}));
+            u.errf("xargs: {s}: cannot run\n", .{name});
+            linux.exit_group(126);
+        }
+        self.running.push(@intCast(pid));
+        self.collect(self.running.items.len >= self.max_procs);
+    }
+};

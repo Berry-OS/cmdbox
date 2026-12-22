@@ -71,6 +71,16 @@ try:
     sh.run('kill %1')
     out = sh.run('wait %1; echo st=$?')
     check('wait killed job', 'st=143' in out, out)
+    # a signal sent before the new process has set itself up must not get lost
+    for _ in range(20):
+        out = sh.run('sleep 30 & kill %1; wait %1; echo st=$?')
+        check('kill right after start', 'st=143' in out, out)
+
+    # an expansion error costs the rest of the line, not the shell
+    out = sh.run('echo $((1/0)); echo sa""me')
+    check('error drops the line', 'same' not in out, out)
+    out = sh.run('echo st=$?')
+    check('status after the error', 'st=1' in out, out)
 
     # stop with Ctrl-Z, list, resume in background, kill
     sh.send(b'sleep 40\n')

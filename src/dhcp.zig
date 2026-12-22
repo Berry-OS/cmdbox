@@ -176,17 +176,10 @@ fn nowS() i64 {
     return @intCast(ts.sec);
 }
 
-fn wallS() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &ts);
-    return @intCast(ts.sec);
-}
-
 // ---------------------------------------------------------------- udhcpc
 const DISCOVER = 1;
 const OFFER = 2;
 const REQUEST = 3;
-const DECLINE = 4;
 const ACK = 5;
 const NAK = 6;
 const RELEASE = 7;
@@ -677,22 +670,22 @@ fn loadLeases(path: []const u8, out: *u.Vec(LeaseRec)) void {
     const d = mnt.readFile(path) orelse return;
     if (d.len < 8) return;
     const written: i64 = @intCast(std.mem.readInt(u64, d[0..8], .big));
-    const elapsed = wallS() - written;
+    const elapsed = u.nowSecs() - written;
     var off: usize = 8;
     while (off + 36 <= d.len) : (off += 36) {
         const rem: i64 = std.mem.readInt(u32, d[off..][0..4], .big);
         const left = rem - elapsed;
-        out.push(.{ .expires = wallS() + left, .ip = d[off + 4 ..][0..4].*, .mac = d[off + 8 ..][0..6].*, .host = d[off + 14 ..][0..20].* });
+        out.push(.{ .expires = u.nowSecs() + left, .ip = d[off + 4 ..][0..4].*, .mac = d[off + 8 ..][0..6].*, .host = d[off + 14 ..][0..20].* });
     }
 }
 
 fn saveLeases(path: []const u8, leases: []const LeaseRec) void {
     var o = u.Vec(u8).init(u.alloc);
     var t8: [8]u8 = undefined;
-    std.mem.writeInt(u64, &t8, @intCast(wallS()), .big);
+    std.mem.writeInt(u64, &t8, @intCast(u.nowSecs()), .big);
     o.pushSlice(&t8);
     for (leases) |l| {
-        const left = l.expires - wallS();
+        const left = l.expires - u.nowSecs();
         if (left <= 0) continue;
         var t4: [4]u8 = undefined;
         std.mem.writeInt(u32, &t4, @intCast(left), .big);
@@ -780,15 +773,15 @@ pub fn udhcpd(args: []const []const u8) u8 {
     var act = linux.Sigaction{ .handler = .{ .handler = onSig }, .mask = linux.sigemptyset(), .flags = 0 };
     _ = linux.sigaction(linux.SIG.TERM, &act, null);
     _ = linux.sigaction(linux.SIG.INT, &act, null);
-    var last_save = wallS();
+    var last_save = u.nowSecs();
     var offers = u.Vec(struct { mac: [6]u8, ip: [4]u8, until: i64 }).init(u.alloc);
     if (cfg.max_leases == 0) cfg.max_leases = 1;
     while (!quit_flag) {
         var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
         const pr = linux.poll(&pfd, 1, 1000);
-        if (wallS() - last_save >= cfg.auto_time) {
+        if (u.nowSecs() - last_save >= cfg.auto_time) {
             saveLeases(cfg.lease_file, leases.items);
-            last_save = wallS();
+            last_save = u.nowSecs();
         }
         if (!u.ok(pr) or pr == 0) continue;
         var buf: [2048]u8 = undefined;
@@ -803,7 +796,7 @@ pub fn udhcpd(args: []const []const u8) u8 {
         if (m.op != 1 or m.hlen != 6) continue;
         const cmac: [6]u8 = m.chaddr[0..6].*;
         const mt = m.msgType();
-        const now = wallS();
+        const now = u.nowSecs();
         // expire old leases/offers
         var k: usize = 0;
         while (k < leases.items.len) {
@@ -930,7 +923,7 @@ fn sendReply(fd: i32, a: std.mem.Allocator, typ: u8, req: Msg, yi: [4]u8, server
             have_subnet = true;
         };
         if (!have_subnet) ol.push(.{ .code = 1, .data = a.dupe(u8, &mask) catch &.{} });
-        for (cfg.opts.items) |o| ol.push(o);
+        ol.pushSlice(cfg.opts.items);
         var t1: [4]u8 = undefined;
         std.mem.writeInt(u32, &t1, lease / 2, .big);
         ol.push(.{ .code = 58, .data = a.dupe(u8, &t1) catch &.{} });
@@ -982,7 +975,7 @@ pub fn dumpleases(args: []const []const u8) u8 {
             const when = written + rem;
             line.pushSlice(ctimeStr(when));
         } else {
-            const left = rem - (wallS() - written);
+            const left = rem - (u.nowSecs() - written);
             if (left <= 0) line.pushSlice("expired") else {
                 const dd = @divTrunc(left, 86400);
                 if (dd > 0) line.pushSlice(std.fmt.allocPrint(u.alloc, "{d} days ", .{dd}) catch "");

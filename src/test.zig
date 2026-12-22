@@ -4,8 +4,11 @@
 const std = @import("std");
 const u = @import("util.zig");
 const linux = std.os.linux;
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
+const same = u.same;
+fn access(path: []const u8, mode: u32) bool {
+    var z = u.PathZ{};
+    defer z.deinit();
+    return u.ok(linux.access(z.set(path), mode));
 }
 var bad_int: []const u8 = "";
 pub fn run(args: []const []const u8) u8 {
@@ -96,9 +99,9 @@ fn unary(op: []const u8, value: []const u8) !bool {
         var buf: [64]u8 = undefined;
         return u.ok(linux.ioctl(fd, 0x5401, @intFromPtr(&buf)));
     }
-    if (same(op, "-r")) return u.ok(linux.access(u.zstr(value), 4));
-    if (same(op, "-w")) return u.ok(linux.access(u.zstr(value), 2));
-    if (same(op, "-x")) return u.ok(linux.access(u.zstr(value), 1));
+    if (same(op, "-r")) return access(value, 4);
+    if (same(op, "-w")) return access(value, 2);
+    if (same(op, "-x")) return access(value, 1);
     if (std.mem.indexOf(u8, "abcdefghGkLOpSsu", op[1..]) == null) return error.Syntax;
     const st = u.stat(value, !same(op, "-L") and !same(op, "-h")) orelse return false;
     const typ = st.mode & linux.S.IFMT;

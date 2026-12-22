@@ -17,7 +17,6 @@ const c = @cImport({
 extern fn crypt(key: [*:0]const u8, salt: [*:0]const u8) ?[*:0]u8;
 
 // ---------------------------------------------------------------- files
-const Entry = struct { name: []const u8, line: []const u8 };
 
 fn rootPath(root: []const u8, p: []const u8) []const u8 {
     if (root.len == 0) return p;
@@ -204,7 +203,6 @@ fn readPassword(prompt: []const u8) ?[]const u8 {
 }
 
 // ---------------------------------------------------------------- passwd
-const HELP: u8 = 200;
 
 fn daysToDate(d: i64) [10]u8 {
     var buf: [10]u8 = undefined;
@@ -367,13 +365,13 @@ pub fn passwd(args: []const []const u8) u8 {
         }
     } else {
         var tmp = u.Vec([]const u8).init(u.alloc);
-        for (pf) |x| tmp.push(x);
+        tmp.pushSlice(pf);
         sf = tmp.items;
     }
     // layout differences: passwd keeps the hash in field 1 as well
     while (sf.len < 9 and use_shadow) {
         var tmp = u.Vec([]const u8).init(u.alloc);
-        for (sf) |x| tmp.push(x);
+        tmp.pushSlice(sf);
         tmp.push("");
         sf = tmp.items;
     }
@@ -556,7 +554,7 @@ pub fn chpasswd(args: []const []const u8) u8 {
             }
             while (sf.len < 9) {
                 var tmp = u.Vec([]const u8).init(u.alloc);
-                for (sf) |x| tmp.push(x);
+                tmp.pushSlice(sf);
                 tmp.push("");
                 sf = tmp.items;
             }
@@ -566,7 +564,7 @@ pub fn chpasswd(args: []const []const u8) u8 {
             shadow_changed = true;
         } else {
             var tmp = u.Vec([]const u8).init(u.alloc);
-            for (pf) |x| tmp.push(x);
+            tmp.pushSlice(pf);
             tmp.items[1] = hash;
             passwd_data = replaceLine(passwd_data, user, joinFields(tmp.items));
             passwd_changed = true;

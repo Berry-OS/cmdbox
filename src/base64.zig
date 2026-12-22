@@ -3,9 +3,13 @@
 const std = @import("std");
 const u = @import("util.zig");
 const input = @import("input.zig");
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
+const values = blk: {
+    var t: [256]u8 = @splat(255);
+    for (std.base64.standard_alphabet_chars, 0..) |ch, v| t[ch] = v;
+    t['='] = 64;
+    break :blk t;
+};
 pub fn run(args: []const []const u8) u8 {
     var decode = false;
     var ignore = false;
@@ -52,30 +56,66 @@ pub fn run(args: []const []const u8) u8 {
             name = arg;
         }
     }
-    const data = input.read(name orelse "-", false) orelse return 1;
+    var rd = input.Reader.open(name orelse "-", false, '\n') orelse return 1;
+    defer rd.close();
+    const was = u.beginBuffer();
+    defer u.endBuffer(was);
     if (!decode) {
-        const size = std.base64.standard.Encoder.calcSize(data.len);
-        const buffer = u.alloc.alloc(u8, size) catch return 1;
-        const encoded = std.base64.standard.Encoder.encode(buffer, data);
-        if (wrap == 0) u.out(encoded) else {
-            var pos: usize = 0;
-            while (pos < encoded.len) {
-                const end = @min(encoded.len, pos +| wrap);
-                u.out(encoded[pos..end]);
-                u.out("\n");
-                pos = end;
+        const encoder = std.base64.standard.Encoder;
+        var text: [4096]u8 = undefined;
+        var col: usize = 0;
+        while (true) {
+            const more = rd.fill();
+            while (rd.end - rd.start >= 3 or !more and rd.end > rd.start) {
+                // whole triples only, except at the end of the input
+                var n = @min(rd.end - rd.start, text.len / 4 * 3);
+                if (more or n > 3) n -= n % 3;
+                var encoded = encoder.encode(&text, rd.buf[rd.start..][0..n]);
+                rd.start += n;
+                if (wrap == 0) u.out(encoded) else while (encoded.len > 0) {
+                    const k = @min(encoded.len, wrap - col);
+                    u.out(encoded[0..k]);
+                    encoded = encoded[k..];
+                    col += k;
+                    if (col == wrap) {
+                        u.out("\n");
+                        col = 0;
+                    }
+                }
             }
+            if (!more) break;
         }
+        if (rd.failed) return 1;
+        if (col > 0) u.out("\n");
         return 0;
     }
     var quartet: [4]u8 = undefined;
     var count: usize = 0;
-    for (data) |byte| {
+    var plain: [3072]u8 = undefined;
+    while (rd.fill()) while (rd.start < rd.end) {
+        // whole groups without anything special between them
+        while (count == 0) {
+            var n: usize = 0;
+            while (n < plain.len and rd.end - rd.start >= 4) : (n += 3) {
+                const s = rd.buf[rd.start..][0..4];
+                const x = [4]u32{ values[s[0]], values[s[1]], values[s[2]], values[s[3]] };
+                if (x[0] | x[1] | x[2] | x[3] > 63) break;
+                const v = x[0] << 18 | x[1] << 12 | x[2] << 6 | x[3];
+                plain[n..][0..3].* = .{ @truncate(v >> 16), @truncate(v >> 8), @truncate(v) };
+                rd.start += 4;
+            }
+            if (n == 0) break;
+            u.out(plain[0..n]);
+        }
+        if (rd.start == rd.end) break;
+        const byte = rd.buf[rd.start];
+        rd.start += 1;
         if (byte == '\n') continue;
-        const value: u8 = if (byte >= 'A' and byte <= 'Z') byte - 'A' else if (byte >= 'a' and byte <= 'z') byte - 'a' + 26 else if (byte >= '0' and byte <= '9') byte - '0' + 52 else if (byte == '+') 62 else if (byte == '/') 63 else if (byte == '=') 64 else {
+        const value = values[byte];
+        if (value == 255) {
             if (ignore) continue;
             return bad();
-        };
+        }
         if (value == 64 and count < 2) return bad();
         quartet[count] = value;
         count += 1;
@@ -87,7 +127,8 @@ pub fn run(args: []const []const u8) u8 {
             if (value != 64) u.out(&.{(quartet[2] << 6) | value});
             count = 0;
         }
-    }
+    };
+    if (rd.failed) return 1;
     return if (count == 0 or count == 2 or count == 3 and quartet[2] != 64) 0 else bad();
 }
 fn bad() u8 {

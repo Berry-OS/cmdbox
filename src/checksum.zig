@@ -4,9 +4,7 @@ const std = @import("std");
 const u = @import("util.zig");
 const linux = std.os.linux;
 const input = @import("input.zig");
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 pub fn md5(args: []const []const u8) u8 {
     return run(std.crypto.hash.Md5, "MD5", args);
 }

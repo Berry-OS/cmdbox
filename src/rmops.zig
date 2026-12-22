@@ -11,16 +11,6 @@ const mode_mod = @import("mode.zig");
 const HELP: u8 = 200;
 const VERSION: u8 = 201;
 
-fn isTty(fd: i32) bool {
-    var t: [64]u8 = undefined;
-    return u.ok(linux.ioctl(fd, 0x5401, @intFromPtr(&t)));
-}
-
-fn joinPath(dir: []const u8, name: []const u8) []const u8 {
-    if (std.mem.endsWith(u8, dir, "/")) return std.fmt.allocPrint(u.alloc, "{s}{s}", .{ dir, name }) catch name;
-    return std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ dir, name }) catch name;
-}
-
 fn readAnswer() bool {
     var first: u8 = 0;
     var n: usize = 0;
@@ -50,7 +40,7 @@ const RmCtx = struct {
     stdin_tty: bool = false,
 };
 
-fn typeName(st: u.Stat) []const u8 {
+pub fn typeName(st: u.Stat) []const u8 {
     return switch (st.mode & linux.S.IFMT) {
         linux.S.IFREG => if (st.size == 0) "regular empty file" else "regular file",
         linux.S.IFDIR => "directory",
@@ -91,7 +81,7 @@ fn removeDir(ctx: *RmCtx, path: []const u8, st: u.Stat) void {
     var all_removed = true;
     const before = ctx.failed;
     for (ents.items) |e| {
-        const child = joinPath(path, e.name);
+        const child = u.joinPath(path, e.name);
         if (!removeOne(ctx, child, false, st.dev)) all_removed = false;
     }
     _ = before;
@@ -191,7 +181,7 @@ pub fn rm(args: []const []const u8) u8 {
         .{ .name = "version", .key = VERSION },
     };
     var ctx = RmCtx{};
-    ctx.stdin_tty = isTty(0);
+    ctx.stdin_tty = u.isTty(0);
     var p = g.Parser.init("rm", args, &opts);
     while (p.next() catch return 1) |it| {
         switch (it.key) {

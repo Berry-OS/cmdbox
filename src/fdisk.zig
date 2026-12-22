@@ -155,12 +155,6 @@ fn humanBytes(a: std.mem.Allocator, bytes: u64, decimals: u32, space: bool, long
     return std.fmt.allocPrint(a, "{s}{s}{s}", .{ txt, sp, unit }) catch "";
 }
 
-fn readSysNum(a: std.mem.Allocator, path: []const u8) ?u64 {
-    const d = mnt.readFile(path) orelse return null;
-    _ = a;
-    return std.fmt.parseInt(u64, std.mem.trim(u8, d, " \n"), 10) catch null;
-}
-
 const Row = struct { dev: []const u8, boot: bool, start: u64, end: u64, sectors: u64, size: []const u8, id: u8, type_name: []const u8, chs_s: [3]u8 = .{ 0, 0, 0 }, chs_e: [3]u8 = .{ 0, 0, 0 }, attr: u8 = 0 };
 
 fn chsText(a: std.mem.Allocator, b: [3]u8) []const u8 {

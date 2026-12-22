@@ -121,11 +121,6 @@ fn pkgStatusWord(p: Pkg) []const u8 {
     return p.fields.get("Status") orelse @as([]const u8, "unknown ok not-installed");
 }
 
-fn isInstalled(p: Pkg) bool {
-    const s = pkgStatusWord(p);
-    return std.mem.endsWith(u8, s, " installed");
-}
-
 fn saveStatus(pkgs: []const Pkg) bool {
     var o = u.Vec(u8).init(u.alloc);
     for (pkgs) |p| {
@@ -180,7 +175,7 @@ fn listPackages(patterns: []const []const u8) u8 {
         } else if (std.mem.endsWith(u8, pkgStatusWord(p), "not-installed") or std.mem.endsWith(u8, pkgStatusWord(p), " config-files") and false) continue;
         rows.push(p);
     }
-    std.mem.sort(Pkg, rows.items, {}, struct {
+    u.sort(Pkg, rows.items, {}, struct {
         fn lt(_: void, a: Pkg, b: Pkg) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }

@@ -108,7 +108,7 @@ fn human(n: u128, base: u128, out: *u.Vec(u8), si: bool) void {
     var tmp: [64]u8 = undefined;
     if (e == 0) {
         const s = std.fmt.bufPrint(&tmp, "{d}", .{n}) catch return;
-        for (s) |c| out.push(c);
+        out.pushSlice(s);
         return;
     }
     var tenths = (n * 10 + pw - 1) / pw;
@@ -120,10 +120,10 @@ fn human(n: u128, base: u128, out: *u.Vec(u8), si: bool) void {
     const sfx = if (si) suff_s[e] else suff_k[e];
     if (tenths < 100) {
         const s = std.fmt.bufPrint(&tmp, "{d}.{d}{s}", .{ tenths / 10, tenths % 10, sfx }) catch return;
-        for (s) |c| out.push(c);
+        out.pushSlice(s);
     } else {
         const s = std.fmt.bufPrint(&tmp, "{d}{s}", .{ (n + pw - 1) / pw, sfx }) catch return;
-        for (s) |c| out.push(c);
+        out.pushSlice(s);
     }
 }
 
@@ -135,7 +135,7 @@ fn fmtNum(n: u128, unit: Unit, inodes: bool) []const u8 {
         var tmp: [64]u8 = undefined;
         const v = if (inodes) n else (n + unit.bs - 1) / unit.bs;
         const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch "";
-        for (s) |c| o.push(c);
+        o.pushSlice(s);
     }
     return o.items;
 }
@@ -162,10 +162,10 @@ fn parseSizeSpec(s: []const u8) ?Unit {
     if (sfx.len > 0 and i == 0) {
         // header: 1K-blocks, 1M-blocks ...
         const pre = std.fmt.bufPrint(&tmp, "1{s}-blocks", .{sfx}) catch return null;
-        for (pre) |c| hb.push(c);
+        hb.pushSlice(pre);
     } else {
         const pre = std.fmt.bufPrint(&tmp, "{s}-blocks", .{s}) catch return null;
-        for (pre) |c| hb.push(c);
+        hb.pushSlice(pre);
     }
     return .{ .human = 0, .bs = mult, .header = hb.items };
 }
@@ -331,7 +331,7 @@ pub fn run(args: []const []const u8) u8 {
     hdr.push("Mounted on");
     cols = hdr.items.len;
     var cells = u.Vec([]const u8).init(u.alloc);
-    for (hdr.items) |h| cells.push(h);
+    cells.pushSlice(hdr.items);
     for (rows.items) |r| {
         cells.push(r.source);
         if (show_type) cells.push(r.fstype);
@@ -369,7 +369,7 @@ pub fn run(args: []const []const u8) u8 {
             const left = c == 0 or (show_type and c == 1) or last;
             if (c > 0) o.push(' ');
             if (left) {
-                for (s) |ch| o.push(ch);
+                o.pushSlice(s);
                 if (!last) {
                     var k = s.len;
                     while (k < widths.items[c]) : (k += 1) o.push(' ');
@@ -377,7 +377,7 @@ pub fn run(args: []const []const u8) u8 {
             } else {
                 var k = s.len;
                 while (k < widths.items[c]) : (k += 1) o.push(' ');
-                for (s) |ch| o.push(ch);
+                o.pushSlice(s);
             }
         }
         o.push('\n');

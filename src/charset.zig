@@ -156,7 +156,7 @@ fn buildRev() void {
         const lead: u16 = if (row < 31) @intCast(0x81 + row) else @intCast(0xe0 + row - 31);
         v.push(.{ .cp = cp, .code = (lead << 8) | @as(u16, @intCast(0x40 + idx % 189)) });
     }
-    std.mem.sort(Pair, v.items, {}, lessPair);
+    u.sort(Pair, v.items, {}, lessPair);
     rev = v.items;
 }
 fn revLookup(cp: u21) ?u16 {

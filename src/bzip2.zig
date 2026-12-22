@@ -9,22 +9,7 @@ const u = @import("util.zig");
 const Error = error{ NotBz, Truncated, Corrupt, Crc, NoMem, Io, Unsupported };
 
 // ---------------------------------------------------------------- CRC (MSB first, poly 0x04c11db7)
-const crc_table: [256]u32 = blk: {
-    @setEvalBranchQuota(10000);
-    var t: [256]u32 = undefined;
-    for (0..256) |i| {
-        var c: u32 = @as(u32, @intCast(i)) << 24;
-        for (0..8) |_| c = if (c & 0x80000000 != 0) (c << 1) ^ 0x04c11db7 else c << 1;
-        t[i] = c;
-    }
-    break :blk t;
-};
-
-fn crcUpdate(crc: u32, d: []const u8) u32 {
-    var c = crc;
-    for (d) |b| c = (c << 8) ^ crc_table[(c >> 24) ^ b];
-    return c;
-}
+const crcUpdate = @import("crc32.zig").update;
 
 // ---------------------------------------------------------------- bit reader
 const BitReader = struct {
@@ -34,7 +19,6 @@ const BitReader = struct {
     end: usize = 0,
     acc: u64 = 0,
     nbits: u6 = 0,
-    total: u64 = 0,
 
     fn fill(self: *BitReader) Error!bool {
         while (true) {
@@ -55,11 +39,21 @@ const BitReader = struct {
             }
             self.acc = (self.acc << 8) | self.buf[self.pos];
             self.pos += 1;
-            self.total += 1;
-            self.nbits += 8;
+                self.nbits += 8;
         }
         self.nbits -= n;
         return @intCast((self.acc >> self.nbits) & ((@as(u64, 1) << n) - 1));
+    }
+
+    /// Buffer enough for the longest code (20 bits) unless the input ends before that.
+    inline fn prepare(self: *BitReader) Error!void {
+        if (self.nbits >= 20) return;
+        while (self.nbits <= 48) {
+            if (self.pos >= self.end and !try self.fill()) return;
+            self.acc = (self.acc << 8) | self.buf[self.pos];
+            self.pos += 1;
+            self.nbits += 8;
+        }
     }
 
     fn bit(self: *BitReader) Error!u1 {
@@ -86,7 +80,6 @@ const Out = struct {
     fd: i32,
     discard: bool,
     buf: u.Vec(u8),
-    total: u64 = 0,
 
     fn flush(self: *Out) Error!void {
         if (self.buf.items.len > 0 and !self.discard) try writeAll(self.fd, self.buf.items);
@@ -95,19 +88,12 @@ const Out = struct {
 
     fn put(self: *Out, d: []const u8) Error!void {
         self.buf.pushSlice(d);
-        self.total += d.len;
         if (self.buf.items.len >= 1 << 16) try self.flush();
     }
 };
 
-fn writeAll(fd: i32, data: []const u8) Error!void {
-    var off: usize = 0;
-    while (off < data.len) {
-        const r = linux.write(fd, data.ptr + off, data.len - off);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r)) return error.Io;
-        off += r;
-    }
+fn writeAll(fd: i32, data: []const u8) error{Io}!void {
+    if (!(u.File{ .fd = fd }).write(data)) return error.Io;
 }
 
 fn magic48(br: *BitReader) Error!u64 {
@@ -115,6 +101,75 @@ fn magic48(br: *BitReader) Error!u64 {
     const lo = try br.bits(24);
     return (@as(u64, hi) << 24) | lo;
 }
+
+/// The Huffman-coded symbols of one block: up to six tables, switched every 50 symbols.
+const Symbols = struct {
+    const quick = 10; // codes up to this length take a single lookup
+    br: *BitReader,
+    selectors: []const u8,
+    group: usize = 0,
+    left: usize = 0, // symbols until the next selector
+    cur: usize = 0,
+    limit: [6][24]i32 = undefined,
+    base: [6][24]i32 = undefined,
+    perm: [6][258]u16 = undefined,
+    min_len: [6]usize = undefined,
+    table: [6][1 << quick]u16 = undefined, // symbol << 5 | length; 0 = use the slow path
+
+    fn addTable(self: *Symbols, t: usize, lengths: []const u8) void {
+        var mn: usize = 32;
+        var mx: usize = 0;
+        for (lengths) |l| {
+            mn = @min(mn, l);
+            mx = @max(mx, l);
+        }
+        self.min_len[t] = mn;
+        makeDecodeTables(&self.limit[t], &self.base[t], &self.perm[t], lengths, mn, mx, lengths.len);
+        const table = &self.table[t];
+        @memset(table, 0);
+        var at: usize = 0;
+        for (mn..@min(mx, quick) + 1) |l| for (lengths, 0..) |have, symbol| if (have == l) {
+            const n = @as(usize, 1) << @intCast(quick - l);
+            if (at + n > table.len) return @memset(table, 0); // not a prefix code: leave it to the slow path
+            @memset(table[at..][0..n], @intCast(symbol << 5 | l));
+            at += n;
+        };
+    }
+
+    inline fn next(self: *Symbols) Error!usize {
+        if (self.left == 0) {
+            if (self.group >= self.selectors.len) return error.Corrupt;
+            self.cur = self.selectors[self.group];
+            self.group += 1;
+            self.left = 50;
+        }
+        self.left -= 1;
+        const br = self.br;
+        try br.prepare();
+        if (br.nbits >= quick) {
+            const e = self.table[self.cur][@as(usize, @truncate(br.acc >> (br.nbits - quick))) & ((1 << quick) - 1)];
+            if (e != 0) {
+                br.nbits -= @intCast(e & 31);
+                return e >> 5;
+            }
+        }
+        return self.slow();
+    }
+    fn slow(self: *Symbols) Error!usize {
+        const t = self.cur;
+        var zn = self.min_len[t];
+        var zvec: i32 = @intCast(try self.br.bits(@intCast(zn)));
+        while (true) {
+            if (zn > 20) return error.Corrupt;
+            if (zvec <= self.limit[t][zn]) break;
+            zn += 1;
+            zvec = (zvec << 1) | @as(i32, try self.br.bit());
+        }
+        const idx = zvec - self.base[t][zn];
+        if (idx < 0 or idx >= 258) return error.Corrupt;
+        return self.perm[t][@intCast(idx)];
+    }
+};
 
 fn makeDecodeTables(limit: *[24]i32, base: *[24]i32, perm: *[258]u16, length: []const u8, min_len: usize, max_len: usize, alpha: usize) void {
     var pp: usize = 0;
@@ -223,54 +278,15 @@ fn decodeStream(br: *BitReader, out: *Out, first: bool) Error!bool {
                 lens[t][k] = @intCast(curr);
             }
         }
-        var limit: [6][24]i32 = undefined;
-        var base: [6][24]i32 = undefined;
-        var perm: [6][258]u16 = undefined;
-        var min_len: [6]usize = undefined;
-        t = 0;
-        while (t < n_groups) : (t += 1) {
-            var mn: usize = 32;
-            var mx: usize = 0;
-            for (lens[t][0..alpha]) |l| {
-                mn = @min(mn, l);
-                mx = @max(mx, l);
-            }
-            min_len[t] = mn;
-            makeDecodeTables(&limit[t], &base[t], &perm[t], lens[t][0..alpha], mn, mx, alpha);
-        }
+        var symbols = Symbols{ .br = br, .selectors = selectors };
+        for (0..n_groups) |g| symbols.addTable(g, lens[g][0..alpha]);
         // MTF / RLE2 decoding
         var yy: [256]u8 = undefined;
         for (0..256) |k| yy[k] = @intCast(k);
         var unzftab = [_]u32{0} ** 256;
         const eob = alpha - 1;
         var nblock: usize = 0;
-        var group_no: usize = 0;
-        var group_pos: usize = 0;
-        var cur: usize = 0;
-        const next = struct {
-            fn sym(brr: *BitReader, gn: *usize, gp: *usize, c: *usize, sels: []const u8, n_sel_: usize, lim: *const [6][24]i32, bas: *const [6][24]i32, prm: *const [6][258]u16, mnl: *const [6]usize) Error!usize {
-                if (gp.* == 0) {
-                    if (gn.* >= n_sel_) return error.Corrupt;
-                    c.* = sels[gn.*];
-                    gn.* += 1;
-                    gp.* = 50;
-                }
-                gp.* -= 1;
-                const tb = c.*;
-                var zn = mnl[tb];
-                var zvec: i32 = @intCast(try brr.bits(@intCast(zn)));
-                while (true) {
-                    if (zn > 20) return error.Corrupt;
-                    if (zvec <= lim[tb][zn]) break;
-                    zn += 1;
-                    zvec = (zvec << 1) | @as(i32, try brr.bit());
-                }
-                const idx = zvec - bas[tb][zn];
-                if (idx < 0 or idx >= 258) return error.Corrupt;
-                return prm[tb][@intCast(idx)];
-            }
-        }.sym;
-        var sym = try next(br, &group_no, &group_pos, &cur, selectors, n_sel, &limit, &base, &perm, &min_len);
+        var sym = try symbols.next();
         while (true) {
             if (sym == eob) break;
             if (sym <= 1) {
@@ -280,17 +296,14 @@ fn decodeStream(br: *BitReader, out: *Out, first: bool) Error!bool {
                     es += if (sym == 0) nn else 2 * nn;
                     nn *= 2;
                     if (nn > 1 << 24) return error.Corrupt;
-                    sym = try next(br, &group_no, &group_pos, &cur, selectors, n_sel, &limit, &base, &perm, &min_len);
+                    sym = try symbols.next();
                 }
                 es += 1;
                 const uc = seq_to_unseq[yy[0]];
                 unzftab[uc] += @intCast(es);
                 if (nblock + @as(usize, @intCast(es)) > block_max) return error.Corrupt;
-                var c: i64 = 0;
-                while (c < es) : (c += 1) {
-                    tt[nblock] = uc;
-                    nblock += 1;
-                }
+                @memset(tt[nblock..][0..@intCast(es)], uc);
+                nblock += @intCast(es);
                 continue;
             }
             if (nblock >= block_max) return error.Corrupt;
@@ -304,7 +317,7 @@ fn decodeStream(br: *BitReader, out: *Out, first: bool) Error!bool {
             unzftab[uc] += 1;
             tt[nblock] = uc;
             nblock += 1;
-            sym = try next(br, &group_no, &group_pos, &cur, selectors, n_sel, &limit, &base, &perm, &min_len);
+            sym = try symbols.next();
         }
         if (orig_ptr >= nblock) return error.Corrupt;
         // inverse BWT
@@ -372,82 +385,276 @@ const BitWriter = struct {
     n: u6 = 0,
 
     fn put(self: *BitWriter, nbits: u6, value: u32) void {
-        const mask: u64 = (@as(u64, 1) << nbits) - 1;
-        self.acc = (self.acc << nbits) | (@as(u64, value) & mask);
+        self.acc = self.acc << nbits | value;
         self.n += nbits;
-        while (self.n >= 8) {
-            self.n -= 8;
-            self.out.push(@truncate(self.acc >> self.n));
+        if (self.n >= 32) {
+            self.n -= 32;
+            var word: [4]u8 = undefined;
+            std.mem.writeInt(u32, &word, @truncate(self.acc >> self.n), .big);
+            self.out.pushSlice(&word);
         }
     }
 
     fn flush(self: *BitWriter) void {
-        if (self.n > 0) {
-            self.out.push(@truncate(self.acc << (8 - self.n)));
-            self.n = 0;
+        while (self.n >= 8) {
+            self.n -= 8;
+            self.out.push(@truncate(self.acc >> self.n));
         }
+        if (self.n > 0) self.out.push(@truncate(self.acc << (8 - self.n)));
+        self.n = 0;
     }
 };
 
-/// Sort cyclic rotations of s; returns the permutation (rotation start indices in sorted order).
-fn sortRotations(s: []const u8) Error![]u32 {
+/// Sorts the cyclic rotations of a block. The first `text_depth` bytes are compared directly,
+/// eight at a time, which decides nearly everything in ordinary data. What is still equal goes
+/// through Larsson-Sadakane prefix doubling, so that repetitive input cannot take forever.
+const Rotations = struct {
+    I: []u32, // rotations in order; a finished run of k entries starts with `done | k`
+    V: []u32, // V[i] = group of rotation i = index of the group's last entry
+    h: usize,
+    seed: u32 = 1,
+
+    const done: u32 = 1 << 31;
+    const text_depth = 2 + 3 * 8;
+    const small = 1024; // groups up to this size are sorted with their keys next to each other
+
+    /// eight bytes of rotation i from `depth` on
+    inline fn textKey(s: []const u8, i: u32, depth: usize) u64 {
+        const at = i + depth;
+        if (at + 8 <= s.len) return std.mem.readInt(u64, s[at..][0..8], .big);
+        var k: u64 = 0;
+        for (0..8) |b| k = k << 8 | s[(at + b) % s.len];
+        return k;
+    }
+    fn random(self: *Rotations, n: usize) usize {
+        self.seed = self.seed *% 1664525 +% 1013904223;
+        return (self.seed >> 8) % n;
+    }
+    /// Sort lo..hi, which agree in the first `depth` bytes, by the bytes up to text_depth.
+    fn sortText(self: *Rotations, s: []const u8, from: usize, to: usize, depth: usize, keys: *[small]u64) void {
+        var lo = from;
+        const hi = to;
+        const I = self.I;
+        while (hi - lo > small and depth < text_depth) {
+            const p = [3]u64{ textKey(s, I[lo + self.random(hi - lo)], depth), textKey(s, I[lo + self.random(hi - lo)], depth), textKey(s, I[lo + self.random(hi - lo)], depth) };
+            const pivot = @max(@min(p[0], p[1]), @min(@max(p[0], p[1]), p[2]));
+            var lt = lo;
+            var i = lo;
+            var gt = hi;
+            while (i < gt) {
+                const x = I[i];
+                const k = textKey(s, x, depth);
+                if (k > pivot) {
+                    gt -= 1;
+                    I[i] = I[gt];
+                    I[gt] = x;
+                    continue;
+                }
+                if (k < pivot) {
+                    I[i] = I[lt];
+                    I[lt] = x;
+                    lt += 1;
+                }
+                i += 1;
+            }
+            self.sortText(s, lo, lt, depth, keys);
+            self.sortText(s, lt, gt, depth + 8, keys);
+            lo = gt;
+        }
+        if (hi - lo <= 1 or depth == text_depth) {
+            if (hi > lo) self.group(lo, hi);
+            return;
+        }
+        self.sortSmall(s, lo, I[lo..hi], depth, keys[0 .. hi - lo]);
+    }
+    fn sortSmall(self: *Rotations, s: []const u8, base: usize, I: []u32, depth: usize, keys: []u64) void {
+        if (I.len == 1 or depth == text_depth) return self.group(base, base + I.len);
+        for (I, keys) |i, *k| k.* = textKey(s, i, depth);
+        self.sortKeys(keys, I);
+        var i: usize = 0;
+        while (i < I.len) {
+            var j = i + 1;
+            while (j < I.len and keys[j] == keys[i]) j += 1;
+            self.sortSmall(s, base + i, I[i..j], depth + 8, keys[i..j]);
+            i = j;
+        }
+    }
+    fn sortKeys(self: *Rotations, all_keys: []u64, all: []u32) void {
+        var keys = all_keys;
+        var I = all;
+        while (keys.len > 16) {
+            const p = [3]u64{ keys[self.random(keys.len)], keys[self.random(keys.len)], keys[self.random(keys.len)] };
+            const pivot = @max(@min(p[0], p[1]), @min(@max(p[0], p[1]), p[2]));
+            var lt: usize = 0;
+            var i: usize = 0;
+            var gt = keys.len;
+            while (i < gt) {
+                // swapped by hand: a small build calls std.mem.swap
+                const k = keys[i];
+                const x = I[i];
+                if (k > pivot) {
+                    gt -= 1;
+                    keys[i] = keys[gt];
+                    I[i] = I[gt];
+                    keys[gt] = k;
+                    I[gt] = x;
+                    continue;
+                }
+                if (k < pivot) {
+                    keys[i] = keys[lt];
+                    I[i] = I[lt];
+                    keys[lt] = k;
+                    I[lt] = x;
+                    lt += 1;
+                }
+                i += 1;
+            }
+            self.sortKeys(keys[0..lt], I[0..lt]);
+            keys = keys[gt..];
+            I = I[gt..];
+        }
+        for (0..keys.len) |n| {
+            const k = keys[n];
+            const x = I[n];
+            var j = n;
+            while (j > 0 and keys[j - 1] > k) : (j -= 1) {
+                keys[j] = keys[j - 1];
+                I[j] = I[j - 1];
+            }
+            keys[j] = k;
+            I[j] = x;
+        }
+    }
+
+    inline fn key(self: *const Rotations, i: u32) u32 {
+        const at = i + self.h;
+        return self.V[if (at >= self.V.len) at - self.V.len else at];
+    }
+    /// entries lo..hi (exclusive) share all keys: make them one group
+    fn group(self: *Rotations, lo: usize, hi: usize) void {
+        for (self.I[lo..hi]) |i| self.V[i] = @intCast(hi - 1);
+        if (hi - lo == 1) self.I[lo] = done | 1;
+    }
+    /// Split a group by key(), ascending; smaller keys must be regrouped first.
+    fn split(self: *Rotations, from: usize, to: usize) void {
+        var lo = from;
+        const hi = to;
+        const I = self.I;
+        while (hi - lo > 1) {
+            if (hi - lo == 2) {
+                // by far the most common size
+                const x = I[lo];
+                const y = I[lo + 1];
+                const kx = self.key(x);
+                const ky = self.key(y);
+                if (kx == ky) return self.group(lo, hi);
+                if (kx > ky) {
+                    I[lo] = y;
+                    I[lo + 1] = x;
+                }
+                self.group(lo, lo + 1);
+                return self.group(lo + 1, hi);
+            }
+            // median of three; big groups sample at random so that no input can force deep recursion
+            var at = [3]usize{ 0, (hi - lo) / 2, hi - lo - 1 };
+            if (hi - lo > 64) for (&at) |*x| {
+                x.* = self.random(hi - lo);
+            };
+            var a = self.key(I[lo + at[0]]);
+            const m = self.key(I[lo + at[1]]);
+            const z = self.key(I[lo + at[2]]);
+            a = @max(@min(a, m), @min(@max(a, m), z));
+            var lt = lo;
+            var i = lo;
+            var gt = hi;
+            while (i < gt) {
+                const x = I[i];
+                const k = self.key(x);
+                if (k > a) {
+                    gt -= 1;
+                    I[i] = I[gt];
+                    I[gt] = x;
+                    continue;
+                }
+                if (k < a) {
+                    I[i] = I[lt];
+                    I[lt] = x;
+                    lt += 1;
+                }
+                i += 1;
+            }
+            self.split(lo, lt);
+            self.group(lt, gt);
+            lo = gt;
+        }
+        if (hi - lo == 1) self.group(lo, hi);
+    }
+};
+
+/// Burrows-Wheeler transform: writes the last column to `out`, returns the row of `s` itself.
+fn transform(s: []const u8, out: []u8) Error!u32 {
     const n = s.len;
-    const p = u.alloc.alloc(u32, n) catch return error.NoMem;
-    var c = u.alloc.alloc(u32, n) catch return error.NoMem;
-    var pn = u.alloc.alloc(u32, n) catch return error.NoMem;
-    var cn = u.alloc.alloc(u32, n) catch return error.NoMem;
-    defer {
-        u.alloc.free(c);
-        u.alloc.free(pn);
-        u.alloc.free(cn);
-    }
-    var cnt = u.alloc.alloc(u32, @max(n, 256)) catch return error.NoMem;
-    defer u.alloc.free(cnt);
-    // initial counting sort by first byte
-    @memset(cnt[0..256], 0);
-    for (s) |b| cnt[b] += 1;
-    for (1..256) |i| cnt[i] += cnt[i - 1];
-    var i: usize = n;
-    while (i > 0) {
-        i -= 1;
-        cnt[s[i]] -= 1;
-        p[cnt[s[i]]] = @intCast(i);
-    }
-    c[p[0]] = 0;
-    var classes: u32 = 1;
-    for (1..n) |k| {
-        if (s[p[k]] != s[p[k - 1]]) classes += 1;
-        c[p[k]] = classes - 1;
-    }
-    var h: usize = 0;
-    while ((@as(usize, 1) << @intCast(h)) < n and classes < n) : (h += 1) {
-        const half = @as(usize, 1) << @intCast(h);
-        for (0..n) |k| {
-            const v: isize = @as(isize, @intCast(p[k])) - @as(isize, @intCast(half));
-            pn[k] = @intCast(if (v < 0) v + @as(isize, @intCast(n)) else v);
+    const I = u.alloc.alloc(u32, n) catch return error.NoMem;
+    defer u.alloc.free(I);
+    const V = u.alloc.alloc(u32, n) catch return error.NoMem;
+    defer u.alloc.free(V);
+    var r = Rotations{ .I = I, .V = V, .h = Rotations.text_depth };
+    {
+        // counting sort by two bytes, then each bucket on its own
+        const starts = u.alloc.alloc(u32, 65537) catch return error.NoMem;
+        defer u.alloc.free(starts);
+        const keys = u.alloc.create([Rotations.small]u64) catch return error.NoMem;
+        defer u.alloc.destroy(keys);
+        @memset(starts, 0);
+        const pair = struct {
+            fn at(t: []const u8, i: usize) usize {
+                return @as(usize, t[i]) << 8 | t[if (i + 1 == t.len) 0 else i + 1];
+            }
+        }.at;
+        for (0..n) |i| starts[pair(s, i)] += 1;
+        var sum: u32 = 0;
+        for (starts) |*e| {
+            sum += e.*;
+            e.* = sum;
         }
-        @memset(cnt[0..classes], 0);
-        for (0..n) |k| cnt[c[pn[k]]] += 1;
-        for (1..classes) |k| cnt[k] += cnt[k - 1];
-        var k2: usize = n;
-        while (k2 > 0) {
-            k2 -= 1;
-            cnt[c[pn[k2]]] -= 1;
-            p[cnt[c[pn[k2]]]] = pn[k2];
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            const e = &starts[pair(s, i)];
+            e.* -= 1;
+            I[e.*] = @intCast(i);
         }
-        cn[p[0]] = 0;
-        classes = 1;
-        for (1..n) |k| {
-            const a1 = c[p[k]];
-            const a2 = c[(p[k] + half) % n];
-            const b1 = c[p[k - 1]];
-            const b2 = c[(p[k - 1] + half) % n];
-            if (a1 != b1 or a2 != b2) classes += 1;
-            cn[p[k]] = classes - 1;
-        }
-        std.mem.swap([]u32, &c, &cn);
+        for (starts[0..65536], starts[1..]) |lo, hi| if (lo < hi) r.sortText(s, lo, hi, 2, keys);
     }
-    return p;
+    var open = true;
+    while (open and r.h < n) : (r.h *= 2) {
+        open = false;
+        var i: usize = 0;
+        while (i < n) {
+            var run: usize = 0; // join neighbouring finished runs
+            while (i + run < n and I[i + run] & Rotations.done != 0) run += I[i + run] & ~Rotations.done;
+            if (run > 0) {
+                I[i] = Rotations.done | @as(u32, @intCast(run));
+                i += run;
+                continue;
+            }
+            const end = V[I[i]] + 1;
+            r.split(i, end);
+            open = true;
+            i = end;
+        }
+    }
+    // V now ranks every rotation; the members of a remaining group are identical (periodic
+    // input) and take its rows from the last one down: I counts how many are used
+    @memset(I, 0);
+    var origin: u32 = 0;
+    for (V, 0..) |g, k| {
+        const row = g - I[g];
+        I[g] += 1;
+        if (k == 0) origin = row;
+        out[row] = s[if (k == 0) n - 1 else k - 1];
+    }
+    return origin;
 }
 
 /// Huffman code lengths limited to max_len (same scaling trick as the reference implementation).
@@ -456,8 +663,10 @@ fn makeCodeLengths(len: []u8, freq: []const u32, max_len: u8) void {
     var weight: [258]u64 = undefined;
     var parent: [516]i32 = undefined;
     var scale: u32 = 0;
+    var nodes = u.Vec(struct { w: u64, id: u32 }).init(u.alloc);
+    defer nodes.deinit();
     while (true) {
-        var nodes = u.Vec(struct { w: u64, id: u32 }).init(u.alloc);
+        nodes.items.len = 0;
         for (0..alpha) |i| {
             const f: u64 = if (freq[i] == 0) 1 else freq[i];
             weight[i] = (f << 8) >> @intCast(scale);
@@ -504,23 +713,12 @@ fn makeCodeLengths(len: []u8, freq: []const u32, max_len: u8) void {
     }
 }
 
-const Block = struct {
-    data: []u8,
-    n: usize = 0,
-    crc: u32 = 0xFFFFFFFF,
-};
 
 fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
     const n = blk.len;
-    const p = try sortRotations(blk);
-    defer u.alloc.free(p);
-    var orig_ptr: u32 = 0;
-    var last_col = u.alloc.alloc(u8, n) catch return error.NoMem;
+    const last_col = u.alloc.alloc(u8, n) catch return error.NoMem;
     defer u.alloc.free(last_col);
-    for (0..n) |i| {
-        if (p[i] == 0) orig_ptr = @intCast(i);
-        last_col[i] = blk[(p[i] + n - 1) % n];
-    }
+    const orig_ptr = try transform(blk, last_col);
     var in_use = [_]bool{false} ** 256;
     for (blk) |b| in_use[b] = true;
     var unseq_to_seq: [256]u8 = undefined;
@@ -532,6 +730,8 @@ fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
     const alpha = n_in_use + 2;
     // MTF + RLE2
     var mtfv = u.Vec(u16).init(u.alloc);
+    defer mtfv.deinit();
+    mtfv.reserveExact(n + 1);
     var yy: [256]u8 = undefined;
     for (0..n_in_use) |i| yy[i] = @intCast(i);
     var freq = [_]u32{0} ** 258;
@@ -556,15 +756,19 @@ fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
     }.f;
     for (last_col) |b| {
         const sq = unseq_to_seq[b];
-        var j: usize = 0;
-        while (yy[j] != sq) j += 1;
-        if (j == 0) {
+        if (yy[0] == sq) {
             zpend += 1;
         } else {
             flushRun(&zpend, &mtfv, &freq);
-            var k = j;
-            while (k > 0) : (k -= 1) yy[k] = yy[k - 1];
-            yy[0] = sq;
+            // find the symbol while moving everything before it back by one
+            var j: usize = 0;
+            var held = sq;
+            while (true) : (j += 1) {
+                const next = yy[j];
+                yy[j] = held;
+                held = next;
+                if (held == sq) break;
+            }
             mtfv.push(@intCast(j + 1));
             freq[j + 1] += 1;
         }
@@ -606,15 +810,22 @@ fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
     while (iter < 4) : (iter += 1) {
         var rfreq: [6][258]u32 = undefined;
         for (0..n_groups) |t| @memset(rfreq[t][0..alpha], 0);
+        // costs of one symbol in all six tables, ten bits each (50 symbols * 17 bits < 1024)
+        var packed_lens: [258]u64 = undefined;
+        for (packed_lens[0..alpha], 0..) |*cost, sym| {
+            cost.* = 0;
+            for (0..n_groups) |t| cost.* |= @as(u64, lens[t][sym]) << @intCast(10 * t);
+        }
         var gi: usize = 0;
         var sel_i: usize = 0;
         while (gi < nmtf) : (sel_i += 1) {
             const ge = @min(gi + 50, nmtf);
             var best: usize = 0;
             var best_cost: u32 = std.math.maxInt(u32);
+            var costs: u64 = 0;
+            for (mtfv.items[gi..ge]) |sym| costs += packed_lens[sym];
             for (0..n_groups) |t| {
-                var cost: u32 = 0;
-                for (mtfv.items[gi..ge]) |sym| cost += lens[t][sym];
+                const cost: u32 = @intCast((costs >> @intCast(10 * t)) & 1023);
                 if (cost < best_cost) {
                     best_cost = cost;
                     best = t;
@@ -704,76 +915,72 @@ fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
     }
 }
 
-fn compressStream(in_fd: i32, out: *u.Vec(u8), level: u32, in_total: *u64) Error!void {
+/// Returns how many bytes went to `out_fd`.
+fn compressStream(in_fd: i32, out_fd: i32, level: u32, in_total: *u64) Error!u64 {
     const block_max: usize = 100000 * level - 19;
-    var bw = BitWriter{ .out = out };
-    bw.put(8, 'B');
-    bw.put(8, 'Z');
-    bw.put(8, 'h');
+    var out = u.Vec(u8).init(u.alloc);
+    defer out.deinit();
+    var written: u64 = 0;
+    var bw = BitWriter{ .out = &out };
+    bw.put(24, 0x425A68); // "BZh"
     bw.put(8, '0' + level);
     const blk = u.alloc.alloc(u8, block_max + 16) catch return error.NoMem;
     defer u.alloc.free(blk);
     var n: usize = 0;
     var crc: u32 = 0xFFFFFFFF;
     var combined: u32 = 0;
-    var run_byte: i32 = -1;
+    var run_byte: u8 = 0;
     var run_len: u32 = 0;
     var input: [65536]u8 = undefined;
-    const Ctx = struct {
-        blk: []u8,
-        n: *usize,
-        crc: *u32,
-        fn flushRun(self: @This(), rb: i32, rl: u32) void {
-            if (rl == 0) return;
-            const c: u8 = @intCast(rb);
-            var i: u32 = 0;
-            while (i < rl) : (i += 1) self.crc.* = (self.crc.* << 8) ^ crc_table[(self.crc.* >> 24) ^ c];
-            const reps: u32 = if (rl < 4) rl else 4;
-            i = 0;
-            while (i < reps) : (i += 1) {
-                self.blk[self.n.*] = c;
-                self.n.* += 1;
-            }
-            if (rl >= 4) {
-                self.blk[self.n.*] = @intCast(rl - 4);
-                self.n.* += 1;
-            }
-        }
-    };
-    const cx = Ctx{ .blk = blk, .n = &n, .crc = &crc };
     while (true) {
         const r = linux.read(in_fd, &input, input.len);
         if (u.errno(r) == .INTR) continue;
         if (!u.ok(r)) return error.Io;
         if (r == 0) break;
         in_total.* += r;
-        for (input[0..r]) |b| {
-            if (@as(i32, b) == run_byte and run_len < 255) {
+        var summed: usize = 0; // input[0..summed] is in crc
+        for (input[0..r], 0..) |b, i| {
+            if (b == run_byte and run_len > 0 and run_len < 255) {
                 run_len += 1;
                 continue;
             }
-            cx.flushRun(run_byte, run_len);
+            n += putRun(blk[n..], run_byte, run_len);
             run_byte = b;
             run_len = 1;
             if (n >= block_max) {
-                const bc = ~crc;
-                try encodeBlock(&bw, blk[0..n], bc);
-                combined = ((combined << 1) | (combined >> 31)) ^ bc;
+                crc = ~crcUpdate(crc, input[summed..i]);
+                summed = i;
+                try encodeBlock(&bw, blk[0..n], crc);
+                combined = ((combined << 1) | (combined >> 31)) ^ crc;
                 n = 0;
                 crc = 0xFFFFFFFF;
+                try writeAll(out_fd, out.items);
+                written += out.items.len;
+                out.items.len = 0;
             }
         }
+        crc = crcUpdate(crc, input[summed..r]);
     }
-    cx.flushRun(run_byte, run_len);
+    n += putRun(blk[n..], run_byte, run_len);
     if (n > 0) {
-        const bc = ~crc;
-        try encodeBlock(&bw, blk[0..n], bc);
-        combined = ((combined << 1) | (combined >> 31)) ^ bc;
+        try encodeBlock(&bw, blk[0..n], ~crc);
+        combined = ((combined << 1) | (combined >> 31)) ^ ~crc;
     }
     bw.put(24, 0x177245);
     bw.put(24, 0x385090);
     bw.put(32, combined);
     bw.flush();
+    try writeAll(out_fd, out.items);
+    return written + out.items.len;
+}
+
+/// First run-length stage: four equal bytes are followed by a count of further ones.
+inline fn putRun(dst: []u8, byte: u8, len: u32) usize {
+    const n = @min(len, 4);
+    for (dst[0..n]) |*b| b.* = byte;
+    if (len < 4) return n;
+    dst[4] = @intCast(len - 4);
+    return 5;
 }
 
 const usage_text =
@@ -824,11 +1031,6 @@ var worst: u8 = 0;
 
 fn fail(code: u8) void {
     if (code > worst) worst = code;
-}
-
-fn isTty(fd: i32) bool {
-    var t: linux.termios = undefined;
-    return u.ok(linux.ioctl(fd, 0x5401, @intFromPtr(&t)));
 }
 
 fn padName(name: []const u8) []const u8 {
@@ -941,25 +1143,14 @@ fn processOne(cfg: *const Cfg, name: []const u8) void {
             fail(1);
             return;
         };
-        if (to_stdout and isTty(1)) {
+        if (to_stdout and u.isTty(1)) {
             u.errf("{s}: I won't write compressed data to a terminal.\n{s}: For help, type: `{s} --help'.\n", .{ cfg.prog, cfg.prog, cfg.prog });
             fail(1);
             return;
         }
-        var out = u.Vec(u8).init(u.alloc);
-        var in_total: u64 = 0;
-        compressStream(in_fd, &out, cfg.level, &in_total) catch |e| {
-            report(cfg, disp, "", e, is_stdin);
-            fail(2);
-            return;
-        };
-        if (to_stdout) {
-            writeAll(1, out.items) catch {
-                fail(1);
-                return;
-            };
-        } else {
-            const dest = std.fmt.allocPrint(u.alloc, "{s}.bz2", .{name}) catch return;
+        var out_fd: i32 = 1;
+        const dest = std.fmt.allocPrint(u.alloc, "{s}.bz2", .{name}) catch return;
+        if (!to_stdout) {
             if (u.stat(dest, false) != null) {
                 if (!cfg.force) {
                     u.errf("{s}: Output file {s} already exists.\n", .{ cfg.prog, dest });
@@ -974,15 +1165,21 @@ fn processOne(cfg: *const Cfg, name: []const u8) void {
                 fail(1);
                 return;
             }
-            const ofd: i32 = @intCast(rc);
-            writeAll(ofd, out.items) catch {
-                _ = linux.close(ofd);
+            out_fd = @intCast(rc);
+        }
+        var in_total: u64 = 0;
+        const out_total = compressStream(in_fd, out_fd, cfg.level, &in_total) catch |e| {
+            report(cfg, disp, "", e, is_stdin);
+            if (!to_stdout) {
+                _ = linux.close(out_fd);
                 _ = linux.unlink(u.zstr(dest));
-                fail(1);
-                return;
-            };
-            if (st) |s| copyMeta(s, ofd, dest);
-            _ = linux.close(ofd);
+            }
+            fail(2);
+            return;
+        };
+        if (!to_stdout) {
+            if (st) |s| copyMeta(s, out_fd, dest);
+            _ = linux.close(out_fd);
             if (!cfg.keep) _ = linux.unlink(u.zstr(name));
         }
         if (cfg.verbose >= 1) {
@@ -990,14 +1187,14 @@ fn processOne(cfg: *const Cfg, name: []const u8) void {
                 u.errf("  {s}  no data compressed.\n", .{padName(disp)});
             } else {
                 const fi: f64 = @floatFromInt(in_total);
-                const fo: f64 = @floatFromInt(out.items.len);
-                u.errf("  {s} {d: >6.3}:1, {d: >6.3} bits/byte, {d: >5.2}% saved, {d} in, {d} out.\n", .{ padName(disp), fi / fo, 8.0 * fo / fi, 100.0 * (1.0 - fo / fi), in_total, out.items.len });
+                const fo: f64 = @floatFromInt(out_total);
+                u.errf("  {s} {d: >6.3}:1, {d: >6.3} bits/byte, {d: >5.2}% saved, {d} in, {d} out.\n", .{ padName(disp), fi / fo, 8.0 * fo / fi, 100.0 * (1.0 - fo / fi), in_total, out_total });
             }
         }
         return;
     }
     // ----- decompress / test
-    if (is_stdin and isTty(0)) {
+    if (is_stdin and u.isTty(0)) {
         u.errf("{s}: I won't read compressed data from a terminal.\n{s}: For help, type: `{s} --help'.\n", .{ cfg.prog, cfg.prog, cfg.prog });
         fail(1);
         return;

@@ -5,33 +5,14 @@
 const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
+const inet = @import("inet.zig");
+const Addr = inet.Addr;
 
 fn readFile(path: []const u8) ?[]u8 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
-    if (!u.ok(rc)) return null;
-    defer _ = linux.close(@intCast(rc));
-    var data = u.Vec(u8).init(u.alloc);
-    var buf: [1 << 14]u8 = undefined;
-    while (true) {
-        const r = linux.read(@intCast(rc), &buf, buf.len);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r) or r == 0) break;
-        data.pushSlice(buf[0..r]);
-    }
-    return data.items;
+    return @import("input.zig").readFile(path, true);
 }
 
-pub fn parseIpv4(s: []const u8) ?[4]u8 {
-    var parts: [4]u8 = undefined;
-    var it = std.mem.splitScalar(u8, s, '.');
-    var n: usize = 0;
-    while (it.next()) |p| {
-        if (n >= 4 or p.len == 0) return null;
-        parts[n] = std.fmt.parseInt(u8, p, 10) catch return null;
-        n += 1;
-    }
-    return if (n == 4) parts else null;
-}
+pub const parseIpv4 = inet.parseV4;
 
 pub fn fmtIp(a: [4]u8) []const u8 {
     return std.fmt.allocPrint(u.alloc, "{d}.{d}.{d}.{d}", .{ a[0], a[1], a[2], a[3] }) catch "";
@@ -43,35 +24,19 @@ pub fn nowUs() i64 {
     return @as(i64, ts.sec) * 1_000_000 + @divTrunc(@as(i64, ts.nsec), 1000);
 }
 
-pub fn sleepUs(us: i64) void {
-    if (us <= 0) return;
-    var ts: linux.timespec = .{ .sec = @intCast(@divTrunc(us, 1_000_000)), .nsec = @intCast(@mod(us, 1_000_000) * 1000) };
-    while (true) {
-        var rem: linux.timespec = undefined;
-        const r = linux.nanosleep(&ts, &rem);
-        if (u.errno(r) == .INTR) {
-            ts = rem;
-            continue;
-        }
-        break;
-    }
-}
-
 // ---------------------------------------------------------------- DNS client
-const SockAddrIn = extern struct { family: u16 = 2, port: u16 = 0, addr: [4]u8 = [_]u8{0} ** 4, zero: [8]u8 = [_]u8{0} ** 8 };
-
-fn resolvers() [][4]u8 {
-    var out = u.Vec([4]u8).init(u.alloc);
+fn resolvers() []Addr {
+    var out = u.Vec(Addr).init(u.alloc);
     if (readFile("/etc/resolv.conf")) |d| {
         var lines = std.mem.splitScalar(u8, d, '\n');
         while (lines.next()) |l| {
             var it = std.mem.tokenizeAny(u8, l, " \t");
             const k = it.next() orelse continue;
             if (!std.mem.eql(u8, k, "nameserver")) continue;
-            if (it.next()) |v| if (parseIpv4(v)) |ip| out.push(ip);
+            if (it.next()) |v| if (inet.parse(v)) |ip| out.push(ip);
         }
     }
-    if (out.items.len == 0) out.push(.{ 127, 0, 0, 1 });
+    if (out.items.len == 0) out.push(inet.fromV4(.{ 127, 0, 0, 1 }));
     return out.items;
 }
 
@@ -150,7 +115,7 @@ fn parseReply(msg: []const u8, id: u16) ?Reply {
     return .{ .rcode = @intCast(flags & 0xF), .aa = flags & 0x400 != 0, .tc = flags & 0x200 != 0, .answers = ans.items, .authority = auth.items, .ok = true };
 }
 
-fn dnsQuery(server: [4]u8, port: u16, name: []const u8, qtype: u16, timeout_s: i64, tcp_ok: bool) ?Reply {
+fn dnsQuery(server: Addr, port: u16, name: []const u8, qtype: u16, timeout_s: i64, tcp_ok: bool) ?Reply {
     var q = u.Vec(u8).init(u.alloc);
     var idb: [2]u8 = undefined;
     _ = linux.getrandom(&idb, 2, 0);
@@ -162,15 +127,15 @@ fn dnsQuery(server: [4]u8, port: u16, name: []const u8, qtype: u16, timeout_s: i
     std.mem.writeInt(u16, tb[0..2], qtype, .big);
     std.mem.writeInt(u16, tb[2..4], 1, .big);
     q.pushSlice(&tb);
-    var sa = SockAddrIn{ .port = std.mem.nativeToBig(u16, port), .addr = server };
+    var sa = server.sock(port);
     var attempt: usize = 0;
     while (attempt < 2) : (attempt += 1) {
-        const fd = linux.socket(2, 2, 0);
+        const fd = linux.socket(server.family(), 2, 0);
         if (!u.ok(fd)) return null;
         defer _ = linux.close(@intCast(fd));
         const tv = linux.timeval{ .sec = @intCast(timeout_s), .usec = 0 };
         _ = linux.setsockopt(@intCast(fd), 1, 20, std.mem.asBytes(&tv), @sizeOf(linux.timeval));
-        if (!u.ok(linux.sendto(@intCast(fd), q.items.ptr, q.items.len, 0, @ptrCast(&sa), @sizeOf(SockAddrIn)))) return null;
+        if (!u.ok(linux.sendto(@intCast(fd), q.items.ptr, q.items.len, 0, sa.ptr(), server.sockLen()))) return null;
         var buf: [4096]u8 = undefined;
         const r = linux.recvfrom(@intCast(fd), &buf, buf.len, 0, null, null);
         if (!u.ok(r)) continue;
@@ -182,15 +147,15 @@ fn dnsQuery(server: [4]u8, port: u16, name: []const u8, qtype: u16, timeout_s: i
     return null;
 }
 
-fn dnsTcp(server: [4]u8, port: u16, query: []const u8, id: u16, timeout_s: i64) ?Reply {
-    const fd = linux.socket(2, 1, 0);
+fn dnsTcp(server: Addr, port: u16, query: []const u8, id: u16, timeout_s: i64) ?Reply {
+    const fd = linux.socket(server.family(), 1, 0);
     if (!u.ok(fd)) return null;
     defer _ = linux.close(@intCast(fd));
     const tv = linux.timeval{ .sec = @intCast(timeout_s), .usec = 0 };
     _ = linux.setsockopt(@intCast(fd), 1, 20, std.mem.asBytes(&tv), @sizeOf(linux.timeval));
     _ = linux.setsockopt(@intCast(fd), 1, 21, std.mem.asBytes(&tv), @sizeOf(linux.timeval));
-    var sa = SockAddrIn{ .port = std.mem.nativeToBig(u16, port), .addr = server };
-    if (!u.ok(linux.connect(@intCast(fd), @ptrCast(&sa), @sizeOf(SockAddrIn)))) return null;
+    var sa = server.sock(port);
+    if (!u.ok(linux.connect(@intCast(fd), sa.ptr(), server.sockLen()))) return null;
     var framed = u.Vec(u8).init(u.alloc);
     var lb: [2]u8 = undefined;
     std.mem.writeInt(u16, &lb, @intCast(query.len), .big);
@@ -215,50 +180,29 @@ fn readFull(fd: i32, buf: []u8) bool {
     return true;
 }
 
-fn hostsLookup(name: []const u8) ?[4]u8 {
+fn hostsReverse(ip: Addr) ?[]const u8 {
     const d = readFile("/etc/hosts") orelse return null;
     var lines = std.mem.splitScalar(u8, d, '\n');
     while (lines.next()) |l0| {
         const l = if (std.mem.indexOfScalar(u8, l0, '#')) |i| l0[0..i] else l0;
         var it = std.mem.tokenizeAny(u8, l, " \t");
         const a = it.next() orelse continue;
-        const ip = parseIpv4(a) orelse continue;
-        while (it.next()) |n| if (std.ascii.eqlIgnoreCase(n, name)) return ip;
-    }
-    return null;
-}
-
-fn hostsReverse(ip: [4]u8) ?[]const u8 {
-    const d = readFile("/etc/hosts") orelse return null;
-    var lines = std.mem.splitScalar(u8, d, '\n');
-    while (lines.next()) |l0| {
-        const l = if (std.mem.indexOfScalar(u8, l0, '#')) |i| l0[0..i] else l0;
-        var it = std.mem.tokenizeAny(u8, l, " \t");
-        const a = it.next() orelse continue;
-        const hip = parseIpv4(a) orelse continue;
-        if (!std.mem.eql(u8, &hip, &ip)) continue;
-        return it.next();
+        const hip = inet.parse(a) orelse continue;
+        if (hip.eql(ip)) return it.next();
     }
     return null;
 }
 
 pub fn resolveA(name: []const u8) ?[4]u8 {
-    if (parseIpv4(name)) |ip| return ip;
-    if (hostsLookup(name)) |ip| return ip;
-    for (resolvers()) |srv| {
-        const rep = dnsQuery(srv, 53, name, 1, 3, true) orelse continue;
-        if (rep.rcode != 0) return null;
-        for (rep.answers) |rr| if (rr.rtype == 1 and rr.data.len == 4) return rr.data[0..4].*;
-        return null;
-    }
-    return null;
+    const a = inet.resolve(name, .v4) orelse return null;
+    return a.bytes[0..4].*;
 }
 
-pub fn reverseName(ip: [4]u8) ?[]const u8 {
+pub fn reverseName(ip: Addr) ?[]const u8 {
     if (hostsReverse(ip)) |n| return n;
-    const q = std.fmt.allocPrint(u.alloc, "{d}.{d}.{d}.{d}.in-addr.arpa", .{ ip[3], ip[2], ip[1], ip[0] }) catch return null;
+    if (ip.linkLocal()) return null; // no name server knows these
     for (resolvers()) |srv| {
-        const rep = dnsQuery(srv, 53, q, 12, 1, false) orelse continue;
+        const rep = dnsQuery(srv, 53, ip.arpa(), 12, 1, false) orelse continue;
         for (rep.answers) |rr| if (rr.rtype == 12) {
             var nm = u.Vec(u8).init(u.alloc);
             _ = readName(rr.msg, rr.rdoff, &nm) orelse continue;
@@ -281,7 +225,63 @@ fn checksum(d: []const u8) u16 {
 
 const ping_usage = "\nUsage\n  ping [options] <destination>\n\nOptions:\n  <destination>      dns name or ip address\n  -a                 use audible ping\n  -A                 use adaptive ping\n  -B                 sticky source address\n  -c <count>         stop after <count> replies\n  -D                 print timestamps\n  -d                 use SO_DEBUG socket option\n  -f                 flood ping\n  -h                 print help and exit\n  -I <interface>     either interface name or address\n  -i <interval>      seconds between sending each packet\n  -L                 suppress loopback of multicast packets\n  -l <preload>       send <preload> number of packages while waiting replies\n  -m <mark>          tag the packets going out\n  -M <pmtud opt>     define path MTU discovery, can be one of <do|dont|want|probe>\n  -n                 no dns name resolution\n  -O                 report outstanding replies\n  -p <pattern>       contents of padding byte\n  -q                 quiet output\n  -Q <tclass>        use quality of service <tclass> bits\n  -s <size>          use <size> as number of data bytes to be sent\n  -S <size>          use <size> as SO_SNDBUF socket option value\n  -t <ttl>           define time to live\n  -U                 print user-to-user latency\n  -v                 verbose output\n  -V                 print version and exit\n  -w <deadline>      reply wait <deadline> in seconds\n  -W <timeout>       time to wait for response\n\nIPv4 options:\n  -4                 use IPv4\n  -b                 allow pinging broadcast\n  -R                 record route\n  -T <timestamp>     define timestamp, can be one of <tsonly|tsandaddr|tsprio|tsprio=<cnt>>\n\nIPv6 options:\n  -6                 use IPv6\n  -F <flowlabel>     define flow label, default is random\n  -N <nodeinfo opt>  use IPv6 node info query, try <help> as argument\n\nFor more details see ping(8).\n";
 
+const Cmsg = struct { level: i32, kind: i32, data: []const u8 };
+
+/// The control message at off.*, which moves on to the next one.
+fn cmsgAt(buf: []const u8, len: usize, off: *usize) ?Cmsg {
+    const w = @sizeOf(usize);
+    const total = @min(buf.len, len);
+    if (off.* + w + 8 > total) return null;
+    const b = buf[off.*..total];
+    const n = std.mem.readInt(usize, b[0..w], .little);
+    if (n < w + 8 or n > b.len) return null;
+    off.* += std.mem.alignForward(usize, n, w);
+    return .{ .level = std.mem.readInt(i32, b[w..][0..4], .little), .kind = std.mem.readInt(i32, b[w + 4 ..][0..4], .little), .data = b[w + 8 .. n] };
+}
+
+/// "Destination unreachable: No route" and friends (iputils wording)
+fn icmp6Error(typ: u8, code: u8, info: u32) []const u8 {
+    return switch (typ) {
+        1 => switch (code) {
+            0 => "Destination unreachable: No route",
+            1 => "Destination unreachable: Administratively prohibited",
+            2 => "Destination unreachable: Beyond scope of source address",
+            3 => "Destination unreachable: Address unreachable",
+            4 => "Destination unreachable: Port unreachable",
+            else => std.fmt.allocPrint(u.alloc, "Destination unreachable: Unknown code {d}", .{code}) catch "",
+        },
+        2 => std.fmt.allocPrint(u.alloc, "Packet too big: mtu={d}", .{info}) catch "",
+        3 => if (code == 0) "Time exceeded: Hop limit" else "Time exceeded: Defragmentation failure",
+        4 => "Parameter problem",
+        else => std.fmt.allocPrint(u.alloc, "Unknown error {d}/{d}", .{ typ, code }) catch "",
+    };
+}
+
+fn icmp4Error(typ: u8, code: u8) []const u8 {
+    return switch (typ) {
+        3 => switch (code) {
+            0 => "Destination Net Unreachable",
+            1 => "Destination Host Unreachable",
+            3 => "Destination Port Unreachable",
+            4 => "Frag needed and DF set",
+            else => "Destination Unreachable",
+        },
+        11 => "Time to live exceeded",
+        else => "Destination Host Unreachable",
+    };
+}
+
 pub fn ping(args: []const []const u8) u8 {
+    return pingRun(args, .any);
+}
+
+pub fn ping6(args: []const []const u8) u8 {
+    return pingRun(args, .v6);
+}
+
+fn pingRun(args: []const []const u8, family: inet.Family) u8 {
+    var fam = family;
+    var iface: ?[]const u8 = null;
     var count: i64 = -1;
     var interval_us: i64 = 1_000_000;
     var wait_s: f64 = 10;
@@ -330,6 +330,7 @@ pub fn ping(args: []const []const u8) u8 {
                                 return 2;
                             },
                             't' => ttl = std.fmt.parseInt(i32, val, 10) catch 0,
+                            'I' => iface = val,
                             else => {},
                         }
                         k = a.len;
@@ -337,11 +338,9 @@ pub fn ping(args: []const []const u8) u8 {
                     'q' => quiet = true,
                     'n' => numeric = true,
                     'D' => timestamps = true,
-                    'a', 'A', 'B', 'd', 'f', 'L', 'O', 'U', 'v', 'b', 'R', '4' => {},
-                    '6' => {
-                        u.err("ping: IPv6 is not supported\n");
-                        return 2;
-                    },
+                    'a', 'A', 'B', 'd', 'f', 'L', 'O', 'U', 'v', 'b', 'R' => {},
+                    '4' => fam = .v4,
+                    '6' => fam = .v6,
                     'V' => {
                         u.out("ping from iputils 20240905 (cmdbox)\n");
                         return 0;
@@ -369,15 +368,43 @@ pub fn ping(args: []const []const u8) u8 {
         u.err("ping: usage error: Destination address required\n");
         return 2;
     };
-    const ip = resolveA(h) orelse {
-        u.errf("ping: {s}: Name or service not known\n", .{h});
+    var ip = inet.resolve(h, fam) orelse {
+        const other = fam != .any and inet.parse(h) != null;
+        u.errf("ping: {s}: {s}\n", .{ h, if (other) "Address family for hostname not supported" else "Name or service not known" });
         return 2;
     };
+    const v6 = ip.v6;
+    // -I takes an interface or a source address
+    var source: ?Addr = null;
+    var device: []const u8 = "";
+    var dev_index: u32 = 0;
+    if (iface) |nm| {
+        if (inet.parse(nm)) |a| {
+            if (a.v6 != v6) {
+                u.errf("ping: {s}: Address family for hostname not supported\n", .{nm});
+                return 2;
+            }
+            source = a;
+        } else {
+            device = nm;
+            dev_index = inet.ifIndex(nm) orelse {
+                u.errf("ping: unknown iface: {s}\n", .{nm});
+                return 2;
+            };
+            if (ip.linkLocal() and ip.scope == 0) ip.scope = dev_index;
+        }
+    }
     // ICMP socket: unprivileged datagram sockets first, raw as a fallback
+    const proto: u32 = if (v6) linux.IPPROTO.ICMPV6 else linux.IPPROTO.ICMP;
+    const level: i32 = if (v6) linux.IPPROTO.IPV6 else linux.IPPROTO.IP;
     var is_raw = false;
-    var sfd = linux.socket(2, 2 | 0x80000, 1);
+    var sfd = linux.socket(ip.family(), 2 | 0x80000, proto);
     if (!u.ok(sfd)) {
-        sfd = linux.socket(2, 3 | 0x80000, 1);
+        if (u.errno(sfd) == .AFNOSUPPORT) {
+            u.err("ping: socket: Address family not supported by protocol\n");
+            return 2;
+        }
+        sfd = linux.socket(ip.family(), 3 | 0x80000, proto);
         is_raw = true;
         if (!u.ok(sfd)) {
             u.err("ping: socket: Operation not permitted\n");
@@ -386,30 +413,56 @@ pub fn ping(args: []const []const u8) u8 {
     }
     const fd: i32 = @intCast(sfd);
     defer _ = linux.close(fd);
-    if (ttl > 0) _ = linux.setsockopt(fd, 0, 2, std.mem.asBytes(&ttl), 4);
+    if (ttl > 0) {
+        _ = linux.setsockopt(fd, level, if (v6) 16 else 2, std.mem.asBytes(&ttl), 4); // IPV6_UNICAST_HOPS, IP_TTL
+        if (v6) _ = linux.setsockopt(fd, level, 18, std.mem.asBytes(&ttl), 4); // IPV6_MULTICAST_HOPS
+    }
     const one: i32 = 1;
-    _ = linux.setsockopt(fd, 0, 12, std.mem.asBytes(&one), 4); // IP_RECVTTL
-    _ = linux.setsockopt(fd, 0, 11, std.mem.asBytes(&one), 4); // IP_RECVERR
-    var dest = SockAddrIn{ .addr = ip };
+    _ = linux.setsockopt(fd, level, if (v6) 51 else 12, std.mem.asBytes(&one), 4); // IPV6_RECVHOPLIMIT, IP_RECVTTL
+    _ = linux.setsockopt(fd, level, if (v6) 25 else 11, std.mem.asBytes(&one), 4); // IPV6_RECVERR, IP_RECVERR
+    if (device.len > 0) inet.useInterface(fd, v6, device, dev_index);
+    // is there a way to it, and from which address of ours?
+    {
+        const ps = linux.socket(ip.family(), 2 | 0x80000, 0);
+        if (u.ok(ps)) {
+            const pfd: i32 = @intCast(ps);
+            defer _ = linux.close(pfd);
+            if (device.len > 0) inet.useInterface(pfd, v6, device, dev_index);
+            var to = ip.sock(1025);
+            const cr = linux.connect(pfd, to.ptr(), ip.sockLen());
+            if (!u.ok(cr) and u.errno(cr) != .ACCES) { // ACCES: a broadcast address
+                u.errf("ping: connect: {s}\n", .{u.strerr(u.errno(cr))});
+                return 2;
+            }
+            var sa: inet.SockAddr = undefined;
+            var sl: linux.socklen_t = @sizeOf(inet.SockAddr);
+            if (source == null and device.len > 0 and u.ok(cr) and u.ok(linux.getsockname(pfd, sa.ptr(), &sl))) source = sa.addr();
+        }
+    }
+    var dest = ip.sock(0);
     // identifier: the kernel assigns it for datagram sockets
     var ident: u16 = 0;
     {
-        var sa: SockAddrIn = .{};
-        var sl: u32 = @sizeOf(SockAddrIn);
-        if (!is_raw and u.ok(linux.connect(fd, @ptrCast(&dest), @sizeOf(SockAddrIn)))) {
-            if (u.ok(linux.getsockname(fd, @ptrCast(&sa), &sl))) ident = std.mem.bigToNative(u16, sa.port);
+        const from = source orelse Addr{ .v6 = v6 };
+        var sa = from.sock(0);
+        const br = linux.bind(fd, sa.ptr(), from.sockLen());
+        if (!u.ok(br)) {
+            u.errf("ping: bind: {s}\n", .{u.strerr(u.errno(br))});
+            return 2;
+        }
+        var sl: linux.socklen_t = @sizeOf(inet.SockAddr);
+        if (!is_raw and u.ok(linux.getsockname(fd, sa.ptr(), &sl))) {
+            ident = sa.port();
         } else {
             var rb: [2]u8 = undefined;
             _ = linux.getrandom(&rb, 2, 0);
             ident = std.mem.readInt(u16, &rb, .little);
         }
     }
-    const shown = fmtIp(ip);
-    var hdr_name: []const u8 = shown;
-    if (parseIpv4(h) == null) hdr_name = h;
-    if (parseIpv4(h) != null) {
-        u.outf("PING {s} ({s}) {d}({d}) bytes of data.\n", .{ h, shown, size, size + 28 });
-    } else u.outf("PING {s} ({s}) {d}({d}) bytes of data.\n", .{ hdr_name, shown, size, size + 28 });
+    const hdr_name: []const u8 = h;
+    u.outf("PING {s} ({s}) ", .{ h, ip.text() });
+    if (iface != null) u.outf("from {s} {s}: ", .{ if (source) |a| a.text() else "", device });
+    if (v6) u.outf("{d} data bytes\n", .{size}) else u.outf("{d}({d}) bytes of data.\n", .{ size, size + 28 });
     var sent: i64 = 0;
     var recvd: i64 = 0;
     var errors: i64 = 0;
@@ -422,6 +475,8 @@ pub fn ping(args: []const []const u8) u8 {
     var next_send: i64 = start;
     const pkt_len = 8 + size;
     var pkt = u.alloc.alloc(u8, pkt_len) catch return 2;
+    const rbuf = u.alloc.alloc(u8, pkt_len + 128) catch return 2;
+    const timed = size >= 8; // room for the time of sending
     const wait_us: i64 = @intFromFloat(wait_s * 1e6);
     var last_send: i64 = start;
     var stop = false;
@@ -430,15 +485,14 @@ pub fn ping(args: []const []const u8) u8 {
         if (now >= next_send and (count < 0 or sent < count)) {
             seq +%= 1;
             @memset(pkt, 0);
-            pkt[0] = 8;
+            pkt[0] = if (v6) 128 else 8;
             std.mem.writeInt(u16, pkt[4..6], ident, .big);
             std.mem.writeInt(u16, pkt[6..8], seq, .big);
-            const ts = nowUs();
-            std.mem.writeInt(i64, pkt[8..16][0..8], ts, .little);
-            for (pkt[16..], 0..) |*b, ix| b.* = @intCast((ix + 16) & 0xff);
+            for (pkt[8..], 8..) |*b, ix| b.* = @truncate(ix);
+            if (timed) std.mem.writeInt(i64, pkt[8..16], nowUs(), .little);
             std.mem.writeInt(u16, pkt[2..4], 0, .big);
-            std.mem.writeInt(u16, pkt[2..4], checksum(pkt), .big);
-            const sr = linux.sendto(fd, pkt.ptr, pkt.len, 0, @ptrCast(&dest), @sizeOf(SockAddrIn));
+            if (!v6) std.mem.writeInt(u16, pkt[2..4], checksum(pkt), .big); // ICMPv6: by the kernel
+            const sr = linux.sendto(fd, pkt.ptr, pkt.len, 0, dest.ptr(), ip.sockLen());
             last_send = now;
             sent += 1;
             if (!u.ok(sr)) {
@@ -464,69 +518,65 @@ pub fn ping(args: []const []const u8) u8 {
         if (pfd[0].revents & linux.POLL.ERR != 0) {
             // error queue: unreachable and friends
             var ebuf: [256]u8 = undefined;
-            var cbuf: [256]u8 = undefined;
+            var cbuf: [256]u8 align(8) = undefined;
             var iov = [_]std.posix.iovec{.{ .base = &ebuf, .len = ebuf.len }};
             var mh = linux.msghdr{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = cbuf.len, .flags = 0 };
             const er = linux.recvmsg(fd, &mh, 0x2000); // MSG_ERRQUEUE
             if (u.ok(er)) {
                 errors += 1;
-                // cmsg: sock_extended_err { errno u32, origin u8, type u8, code u8, ... } then the offender address
+                // cmsg: sock_extended_err { errno u32, origin u8, type u8, code u8, pad, info u32, data u32 }, then the offender's address
                 var off: usize = 0;
-                var from_ip: [4]u8 = ip;
-                var msg_txt: []const u8 = "Destination Host Unreachable";
-                while (off + 16 <= mh.controllen) {
-                    const clen = std.mem.readInt(usize, cbuf[off .. off + @sizeOf(usize)][0..@sizeOf(usize)], .little);
-                    if (clen < 16) break;
-                    const hs = @sizeOf(usize) + 8;
-                    if (clen >= hs + 16 + 8) {
-                        const ee_type = cbuf[off + hs + 5];
-                        const ee_code = cbuf[off + hs + 6];
-                        if (ee_type == 3) msg_txt = switch (ee_code) {
-                            0 => "Destination Net Unreachable",
-                            1 => "Destination Host Unreachable",
-                            3 => "Destination Port Unreachable",
-                            4 => "Frag needed and DF set",
-                            else => "Destination Unreachable",
-                        } else if (ee_type == 11) msg_txt = "Time to live exceeded";
-                        from_ip = cbuf[off + hs + 16 + 4 ..][0..4].*;
+                while (cmsgAt(&cbuf, mh.controllen, &off)) |cm| {
+                    if (cm.level != level or cm.data.len < 16) continue;
+                    const ee = cm.data;
+                    const info = std.mem.readInt(u32, ee[8..12], .little);
+                    if (ee[4] == 1) { // found by our own kernel
+                        const e: linux.E = @enumFromInt(std.mem.readInt(u32, ee[0..4], .little));
+                        if (e == .MSGSIZE) u.errf("ping: local error: message too long, mtu={d}\n", .{info}) else u.errf("ping: local error: {s}\n", .{u.strerr(e)});
+                        continue;
                     }
-                    off += (clen + 7) & ~@as(usize, 7);
+                    var from = ip;
+                    if (v6 and ee.len >= 16 + 28) {
+                        from.bytes = ee[24..40].*;
+                        from.scope = std.mem.readInt(u32, ee[40..44], .little);
+                    } else if (!v6 and ee.len >= 16 + 8) from = inet.fromV4(ee[20..24].*);
+                    // the packet it is about comes along
+                    const eseq = if (er >= 8) std.mem.readInt(u16, ebuf[6..8], .big) else seq;
+                    u.outf("From {s} icmp_seq={d} {s}\n", .{ from.text(), eseq, if (v6) icmp6Error(ee[5], ee[6], info) else icmp4Error(ee[5], ee[6]) });
                 }
-                u.outf("From {s} icmp_seq={d} {s}\n", .{ fmtIp(from_ip), seq, msg_txt });
+            } else {
+                // an error without a message: fetch it, or poll() reports it forever
+                var code: i32 = 0;
+                var cl: linux.socklen_t = 4;
+                _ = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&code), &cl);
             }
             continue;
         }
-        var rbuf: [2048]u8 = undefined;
-        var cbuf: [128]u8 = undefined;
-        var from = SockAddrIn{};
-        var iov = [_]std.posix.iovec{.{ .base = &rbuf, .len = rbuf.len }};
-        var mh = linux.msghdr{ .name = @ptrCast(&from), .namelen = @sizeOf(SockAddrIn), .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = cbuf.len, .flags = 0 };
+        var cbuf: [128]u8 align(8) = undefined;
+        var from_sa: inet.SockAddr = undefined;
+        var iov = [_]std.posix.iovec{.{ .base = rbuf.ptr, .len = rbuf.len }};
+        var mh = linux.msghdr{ .name = from_sa.ptr(), .namelen = @sizeOf(inet.SockAddr), .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = cbuf.len, .flags = 0 };
         const rr = linux.recvmsg(fd, &mh, 0);
         if (!u.ok(rr)) continue;
         var data: []const u8 = rbuf[0..rr];
-        if (is_raw) {
+        if (is_raw and !v6) {
             if (data.len < 20) continue;
             const ihl: usize = (data[0] & 0xf) * 4;
             if (data.len < ihl + 8) continue;
             data = data[ihl..];
         }
-        if (data.len < 8 or data[0] != 0) continue;
+        if (data.len < 8 or data[0] != @as(u8, if (v6) 129 else 0)) continue;
         const rid = std.mem.readInt(u16, data[4..6], .big);
         const rseq = std.mem.readInt(u16, data[6..8], .big);
         if (is_raw and rid != ident) continue;
-        if (data.len < 16) continue;
-        const sent_ts = std.mem.readInt(i64, data[8..16][0..8], .little);
-        const trip = nowUs() - sent_ts;
+        const trip = if (timed and data.len >= 16) nowUs() - std.mem.readInt(i64, data[8..16], .little) else 0;
         var rttl: i32 = 0;
         var coff: usize = 0;
-        while (coff + @sizeOf(usize) + 8 <= mh.controllen) {
-            const clen = std.mem.readInt(usize, cbuf[coff .. coff + @sizeOf(usize)][0..@sizeOf(usize)], .little);
-            if (clen < @sizeOf(usize) + 8) break;
-            const lvl = std.mem.readInt(i32, cbuf[coff + @sizeOf(usize) ..][0..4], .little);
-            const typ = std.mem.readInt(i32, cbuf[coff + @sizeOf(usize) + 4 ..][0..4], .little);
-            if (lvl == 0 and typ == 2) rttl = std.mem.readInt(i32, cbuf[coff + @sizeOf(usize) + 8 ..][0..4], .little);
-            coff += (clen + 7) & ~@as(usize, 7);
+        while (cmsgAt(&cbuf, mh.controllen, &coff)) |cm| {
+            // IPV6_HOPLIMIT, IP_TTL
+            if (cm.level == level and cm.kind == @as(i32, if (v6) 52 else 2) and cm.data.len >= 4) rttl = std.mem.readInt(i32, cm.data[0..4], .little);
         }
+        const from = from_sa.addr();
         recvd += 1;
         tmin = @min(tmin, trip);
         tmax = @max(tmax, trip);
@@ -534,9 +584,9 @@ pub fn ping(args: []const []const u8) u8 {
         tsum += tf;
         tsum2 += tf * tf;
         if (!quiet) {
-            var srcname: []const u8 = fmtIp(from.addr);
+            var srcname: []const u8 = from.text();
             if (!numeric) {
-                if (reverseName(from.addr)) |rn| srcname = std.fmt.allocPrint(u.alloc, "{s} ({s})", .{ rn, srcname }) catch srcname;
+                if (reverseName(from)) |rn| srcname = std.fmt.allocPrint(u.alloc, "{s} ({s})", .{ rn, srcname }) catch srcname;
             }
             var prefix: []const u8 = "";
             if (timestamps) {
@@ -544,8 +594,8 @@ pub fn ping(args: []const []const u8) u8 {
                 _ = linux.clock_gettime(.REALTIME, &rts);
                 prefix = std.fmt.allocPrint(u.alloc, "[{d}.{d:0>6}] ", .{ rts.sec, @divTrunc(rts.nsec, 1000) }) catch "";
             }
-            const ts_txt = rttText(trip);
-            u.outf("{s}{d} bytes from {s}: icmp_seq={d} ttl={d} time={s} ms\n", .{ prefix, data.len, srcname, rseq, rttl, ts_txt });
+            u.outf("{s}{d} bytes from {s}: icmp_seq={d} ttl={d}", .{ prefix, data.len, srcname, rseq, rttl });
+            if (timed) u.outf(" time={s} ms\n", .{rttText(trip)}) else u.out("\n");
         }
         if (count >= 0 and recvd >= count) stop = true;
     }
@@ -555,7 +605,7 @@ pub fn ping(args: []const []const u8) u8 {
     u.outf("{d} packets transmitted, {d} received, ", .{ sent, recvd });
     if (errors > 0) u.outf("+{d} errors, ", .{errors});
     u.outf("{d}% packet loss, time {d}ms\n", .{ loss, @as(u64, @intCast(@max(total_ms, 0))) });
-    if (recvd > 0) {
+    if (recvd > 0 and timed) {
         const n: f64 = @floatFromInt(recvd);
         const avg = tsum / n;
         const mdev = std.math.sqrt(@max(tsum2 / n - avg * avg, 0));
@@ -582,38 +632,6 @@ const type_names = [_]struct { n: []const u8, t: u16 }{
     .{ .n = "MX", .t = 15 }, .{ .n = "TXT", .t = 16 }, .{ .n = "AAAA", .t = 28 }, .{ .n = "SRV", .t = 33 }, .{ .n = "ANY", .t = 255 },
 };
 
-fn fmtV6(a: []const u8) []const u8 {
-    var groups: [8]u16 = undefined;
-    for (0..8) |i| groups[i] = (@as(u16, a[i * 2]) << 8) | a[i * 2 + 1];
-    var best_start: usize = 8;
-    var best_len: usize = 0;
-    var i: usize = 0;
-    while (i < 8) {
-        if (groups[i] == 0) {
-            var j = i;
-            while (j < 8 and groups[j] == 0) j += 1;
-            if (j - i > best_len) {
-                best_len = j - i;
-                best_start = i;
-            }
-            i = j;
-        } else i += 1;
-    }
-    var o = u.Vec(u8).init(u.alloc);
-    i = 0;
-    while (i < 8) {
-        if (best_len >= 2 and i == best_start) {
-            o.pushSlice("::");
-            i += best_len;
-            continue;
-        }
-        if (o.items.len > 0 and o.items[o.items.len - 1] != ':') o.push(':');
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "{x}", .{groups[i]}) catch "");
-        i += 1;
-    }
-    return o.items;
-}
-
 fn nameAt(rr: Rr, off: usize) []const u8 {
     var nm = u.Vec(u8).init(u.alloc);
     _ = readName(rr.msg, off, &nm) orelse return "";
@@ -625,7 +643,7 @@ fn printRr(o: *u.Vec(u8), rr: Rr, a_name_only: bool) void {
     const nm = rr.name;
     switch (rr.rtype) {
         1 => if (rr.data.len == 4) o.pushSlice(std.fmt.allocPrint(u.alloc, "Name:\t{s}\nAddress: {s}\n", .{ std.mem.trimEnd(u8, nm, "."), fmtIp(rr.data[0..4].*) }) catch ""),
-        28 => if (rr.data.len == 16) o.pushSlice(std.fmt.allocPrint(u.alloc, "Name:\t{s}\nAddress: {s}\n", .{ std.mem.trimEnd(u8, nm, "."), fmtV6(rr.data) }) catch ""),
+        28 => if (rr.data.len == 16) o.pushSlice(std.fmt.allocPrint(u.alloc, "Name:\t{s}\nAddress: {s}\n", .{ std.mem.trimEnd(u8, nm, "."), inet.fmtV6(rr.data[0..16].*) }) catch ""),
         2 => o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\tnameserver = {s}\n", .{ std.mem.trimEnd(u8, nm, "."), nameAt(rr, rr.rdoff) }) catch ""),
         5 => o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\tcanonical name = {s}\n", .{ std.mem.trimEnd(u8, nm, "."), nameAt(rr, rr.rdoff) }) catch ""),
         12 => o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\tname = {s}\n", .{ std.mem.trimEnd(u8, nm, "."), nameAt(rr, rr.rdoff) }) catch ""),
@@ -694,19 +712,19 @@ pub fn nslookup(args: []const []const u8) u8 {
         return 1;
     }
     const name = pos.items[0];
-    var servers = u.Vec([4]u8).init(u.alloc);
+    var servers = u.Vec(Addr).init(u.alloc);
     if (pos.items.len > 1) {
-        const sip = parseIpv4(pos.items[1]) orelse resolveA(pos.items[1]) orelse {
+        const sip = inet.resolve(pos.items[1], .any) orelse {
             u.errf(";; couldn't get address for '{s}': not found\n", .{pos.items[1]});
             return 1;
         };
         servers.push(sip);
-    } else for (resolvers()) |s| servers.push(s);
+    } else servers.pushSlice(resolvers());
     // reverse lookups for address arguments
     var qname: []const u8 = name;
     var types = u.Vec(u16).init(u.alloc);
-    if (parseIpv4(name)) |ip| {
-        qname = std.fmt.allocPrint(u.alloc, "{d}.{d}.{d}.{d}.in-addr.arpa", .{ ip[3], ip[2], ip[1], ip[0] }) catch name;
+    if (inet.parse(name)) |ip| {
+        qname = ip.arpa();
         if (qtype == 0) qtype = 12;
     }
     if (qtype == 0) {
@@ -716,7 +734,7 @@ pub fn nslookup(args: []const []const u8) u8 {
     var out = u.Vec(u8).init(u.alloc);
     var rc: u8 = 0;
     var header_done = false;
-    var used_server: [4]u8 = servers.items[0];
+    var used_server: Addr = servers.items[0];
     var answered = false;
     var results = u.Vec(Reply).init(u.alloc);
     var nx = false;
@@ -734,14 +752,14 @@ pub fn nslookup(args: []const []const u8) u8 {
             if (r.rcode == 3) nx = true;
         } else if (!answered) {
             if (!header_done) {
-                out.pushSlice(std.fmt.allocPrint(u.alloc, ";; communications error to {s}#{d}: timed out\n", .{ fmtIp(servers.items[0]), port }) catch "");
+                out.pushSlice(std.fmt.allocPrint(u.alloc, ";; communications error to {s}#{d}: timed out\n", .{ servers.items[0].text(), port }) catch "");
             }
             out.pushSlice(";; no servers could be reached\n\n");
             u.out(out.items);
             return 1;
         }
     }
-    out.pushSlice(std.fmt.allocPrint(u.alloc, "Server:\t\t{s}\nAddress:\t{s}#{d}\n\n", .{ fmtIp(used_server), fmtIp(used_server), port }) catch "");
+    out.pushSlice(std.fmt.allocPrint(u.alloc, "Server:\t\t{s}\nAddress:\t{s}#{d}\n\n", .{ used_server.text(), used_server.text(), port }) catch "");
     header_done = true;
     var all_aa = true;
     for (results.items) |r| {

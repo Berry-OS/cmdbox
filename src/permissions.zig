@@ -5,9 +5,7 @@ const std = @import("std");
 const u = @import("util.zig");
 const linux = std.os.linux;
 const mode = @import("mode.zig");
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 fn mask() u32 {
     const value = u.umask(0);
     _ = u.umask(@intCast(value));

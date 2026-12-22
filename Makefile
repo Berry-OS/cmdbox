@@ -32,6 +32,10 @@ build:
 	$(ZIG) build -Dtarget=$(TARGET) -Dcpu=$(CPU)
 
 check: build
+	$(ZIG) test src/memops.zig
+	$(ZIG) test src/crc32.zig
+	$(ZIG) test src/inflate.zig
+	$(ZIG) test src/deflate.zig
 	python3 tests/compat.py zig-out/bin/cmdbox
 	python3 tests/uniq_cut_compat.py zig-out/bin/cmdbox
 	python3 tests/gnu_compat.py zig-out/bin/cmdbox
@@ -45,6 +49,7 @@ check: build
 	python3 tests/archive_compat.py zig-out/bin/cmdbox
 	python3 tests/archive_crypt.py zig-out/bin/cmdbox
 	python3 tests/wget_compat.py zig-out/bin/cmdbox
+	python3 tests/ipv6_compat.py zig-out/bin/cmdbox
 
 rpm:
 	RPM_TOPDIR="$(RPM_TOPDIR)" ./package.sh --target "$(RPM_ARCH)" $(RPMBUILD_FLAGS)

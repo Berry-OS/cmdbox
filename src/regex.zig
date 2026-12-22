@@ -8,13 +8,22 @@ const c = @cImport({
     @cInclude("regex.h");
 });
 pub const Match = struct { start: usize, end: usize, groups: [10]?struct { start: usize, end: usize } };
+/// Patterns without any special character need no regex engine, just a substring search.
+pub fn isLiteral(pattern: []const u8) bool {
+    for (pattern) |ch| {
+        if (ch >= 0x80 or ch < ' ' or std.mem.indexOfScalar(u8, "\\.[]()*+?{}|^$", ch) != null) return false;
+    }
+    return pattern.len > 0;
+}
 var scratch: []u8 = &.{};
 pub const Regex = struct {
     compiled: c.regex_t,
     pub fn init(pattern: []const u8, extended: bool, insensitive: bool) ?Regex {
         var result: Regex = undefined;
         const flags: c_int = (if (extended) @as(c_int, c.REG_EXTENDED) else 0) | (if (insensitive) @as(c_int, c.REG_ICASE) else 0);
-        const rc = c.regcomp(&result.compiled, u.zstr(pattern), flags);
+        const text = u.zstr(pattern);
+        defer u.alloc.free(text);
+        const rc = c.regcomp(&result.compiled, text, flags);
         if (rc != 0) {
             var message: [256]u8 = undefined;
             _ = c.regerror(rc, &result.compiled, &message, message.len);

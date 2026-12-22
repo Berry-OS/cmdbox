@@ -410,11 +410,6 @@ pub fn mkfsVfat(args: []const []const u8) u8 {
 }
 
 // ===================== mke2fs (ext2) =====================
-fn nowSecs() u32 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &ts);
-    return @intCast(ts.sec);
-}
 
 fn isPow(n: u32, b: u32) bool {
     var v: u32 = b;
@@ -598,7 +593,7 @@ pub fn mke2fs(args: []const []const u8) u8 {
     g0.free_inodes -= 11;
     g0.dirs = 2;
     for (gi.items) |gr| total_free += gr.free_blocks;
-    const now = nowSecs();
+    const now: u32 = @intCast(u.nowSecs());
     // ---- superblock
     var sb: [1024]u8 = @splat(0);
     le32(&sb, 0, total_inodes);

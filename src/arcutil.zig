@@ -122,7 +122,6 @@ pub fn fmtDos(date: u16, time: u16, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ @as(u32, (date >> 9)) + 1980, (date >> 5) & 15, date & 31, time >> 11, (time >> 5) & 63 }) catch "";
 }
 
-pub const Answer = enum { yes, no, all, none };
 var overwrite_all: ?bool = null;
 
 /// Ask whether an existing file may be replaced (Info-ZIP style prompt on stdin).
@@ -172,6 +171,3 @@ pub fn safeLinkTarget(target: []const u8) bool {
     return std.mem.indexOfScalar(u8, target, 0) == null;
 }
 
-pub fn hasGlob(s: []const u8) bool {
-    return std.mem.indexOfAny(u8, s, "*?[") != null;
-}

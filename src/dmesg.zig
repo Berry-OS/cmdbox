@@ -86,14 +86,6 @@ fn parseLevel(s: []const u8) ?u32 {
     return if (v >= 1 and v <= 8) v else null;
 }
 
-fn isUtf8Locale() bool {
-    const l = u.getEnv("LC_ALL") orelse u.getEnv("LC_CTYPE") orelse u.getEnv("LANG") orelse "";
-    var buf: [64]u8 = undefined;
-    const n = @min(l.len, buf.len);
-    for (l[0..n], 0..) |ch, k| buf[k] = std.ascii.toLower(ch);
-    return std.mem.indexOf(u8, buf[0..n], "utf-8") != null or std.mem.indexOf(u8, buf[0..n], "utf8") != null;
-}
-
 /// kmsg escapes unprintable bytes as \xHH; decode them (and optionally escape them again like util-linux does)
 fn decodeMsg(raw: []const u8, hexenc: bool, escape: bool, utf8: bool, out: *u.Vec(u8)) void {
     var tmp = u.Vec(u8).init(u.alloc);
@@ -205,7 +197,7 @@ fn printRec(ctl: *const Ctl, st: *State, r: Rec, o: *u.Vec(u8)) void {
         o.push('\n');
         return;
     }
-    const utf8 = isUtf8Locale();
+    const utf8 = u.utf8Locale();
     var text = u.Vec(u8).init(u.alloc);
     decodeMsg(r.msg, r.hexenc, ctl.escape, utf8, &text);
     const fac: usize = (r.pri >> 3) % fac_names.len;

@@ -53,18 +53,19 @@ fn quoteBash(a: std.mem.Allocator, value: []const u8) []const u8 {
     }
     return o.items;
 }
+var scratch: std.mem.Allocator = u.alloc; // printf: freed when the command ends
+fn zstr(text: []const u8) [:0]u8 {
+    return scratch.dupeZ(u8, text) catch @panic("oom");
+}
 const Escaped = struct { bytes: []const u8, stop: bool = false };
-pub fn escapes(text: []const u8, is_argument: bool) ?Escaped {
-    return decode(text, is_argument, false, false);
+pub fn escapes(a: std.mem.Allocator, text: []const u8, is_argument: bool) ?Escaped {
+    return decode(a, text, is_argument, false);
 }
-pub fn echoEscapes(text: []const u8) ?Escaped {
-    return decode(text, false, true, false);
+pub fn echoEscapes(a: std.mem.Allocator, text: []const u8) ?Escaped {
+    return decode(a, text, false, true);
 }
-pub fn ansiEscapes(text: []const u8) ?Escaped {
-    return decode(text, false, false, true);
-}
-fn decode(text: []const u8, is_argument: bool, is_echo: bool, is_ansi: bool) ?Escaped {
-    var bytes = u.Vec(u8).init(u.alloc);
+fn decode(a: std.mem.Allocator, text: []const u8, is_argument: bool, is_echo: bool) ?Escaped {
+    var bytes = u.Vec(u8).init(a);
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         if (text[i] != '\\' or i + 1 == text.len) {
@@ -84,13 +85,10 @@ fn decode(text: []const u8, is_argument: bool, is_echo: bool, is_ansi: bool) ?Es
             'v' => bytes.push(11),
             '\\' => bytes.push(byte),
             'c' => {
-                if (is_ansi and i + 1 < text.len) {
-                    i += 1;
-                    bytes.push(if (text[i] == '?') 127 else std.ascii.toUpper(text[i]) & 31);
-                } else return .{ .bytes = bytes.items, .stop = true };
+                return .{ .bytes = bytes.items, .stop = true };
             },
             '\'', '"', '?' => {
-                if (!is_ansi) bytes.push('\\');
+                bytes.push('\\');
                 bytes.push(byte);
             },
             'x', 'u', 'U' => {
@@ -122,12 +120,12 @@ fn decode(text: []const u8, is_argument: bool, is_echo: bool, is_ansi: bool) ?Es
                     if (value > 127 and (std.mem.eql(u8, loc, "C") or std.mem.eql(u8, loc, "POSIX"))) {
                         var literal: [16]u8 = undefined;
                         const text_value = if (value <= 0xffff) std.fmt.bufPrint(&literal, "\\u{X:0>4}", .{value}) catch return null else std.fmt.bufPrint(&literal, "\\U{X:0>8}", .{value}) catch return null;
-                        for (text_value) |b| bytes.push(b);
+                        bytes.pushSlice(text_value);
                         continue;
                     }
                     var buffer: [4]u8 = undefined;
                     const size = std.unicode.utf8Encode(@intCast(value), &buffer) catch return null;
-                    for (buffer[0..size]) |b| bytes.push(b);
+                    bytes.pushSlice(buffer[0..size]);
                 }
             },
             '0'...'7' => {
@@ -162,8 +160,8 @@ fn argument(args: []const []const u8, index: *usize) []const u8 {
 fn output(comptime T: type, format: [:0]const u8, value: T) bool {
     const size = c.snprintf(null, 0, format.ptr, value);
     if (size < 0) return false;
-    const buffer = u.alloc.alloc(u8, @as(usize, @intCast(size)) + 1) catch return false;
-    defer u.alloc.free(buffer);
+    const buffer = scratch.alloc(u8, @as(usize, @intCast(size)) + 1) catch return false;
+    defer scratch.free(buffer);
     _ = c.snprintf(buffer.ptr, buffer.len, format.ptr, value);
     u.out(buffer[0..@intCast(size)]);
     return true;
@@ -176,6 +174,10 @@ fn quoted(value: []const u8) ?u32 {
     return std.unicode.utf8Decode(value[1 .. size + 1]) catch value[1];
 }
 pub fn run(all_args: []const []const u8) u8 {
+    var arena = std.heap.ArenaAllocator.init(u.alloc);
+    defer arena.deinit();
+    scratch = arena.allocator();
+    defer scratch = u.alloc;
     const args = if (all_args.len > 0 and std.mem.eql(u8, all_args[0], "--")) all_args[1..] else all_args;
     if (args.len == 0) {
         u.errf("printf: missing format\n", .{});
@@ -201,7 +203,7 @@ pub fn run(all_args: []const []const u8) u8 {
                         i += 1;
                     }
                 }
-                const value = escapes(format[start..i], false) orelse return bad();
+                const value = escapes(scratch, format[start..i], false) orelse return bad();
                 u.out(value.bytes);
                 if (value.stop) return @intFromBool(failed);
                 continue;
@@ -219,7 +221,7 @@ pub fn run(all_args: []const []const u8) u8 {
                 i += 1;
                 continue;
             }
-            var spec = u.Vec(u8).init(u.alloc);
+            var spec = u.Vec(u8).init(scratch);
             spec.push('%');
             while (i < format.len and std.mem.indexOfScalar(u8, "#0- +I'", format[i]) != null) : (i += 1) spec.push(format[i]);
             if (i < format.len and format[i] == '*') {
@@ -229,7 +231,7 @@ pub fn run(all_args: []const []const u8) u8 {
                 };
                 var buf: [32]u8 = undefined;
                 const value = std.fmt.bufPrint(&buf, "{d}", .{width}) catch return 1;
-                for (value) |byte| spec.push(byte);
+                spec.pushSlice(value);
                 i += 1;
             } else while (i < format.len and std.ascii.isDigit(format[i])) : (i += 1) spec.push(format[i]);
             if (i < format.len and format[i] == '.') {
@@ -243,7 +245,7 @@ pub fn run(all_args: []const []const u8) u8 {
                     if (precision >= 0) {
                         var buf: [32]u8 = undefined;
                         const value = std.fmt.bufPrint(&buf, "{d}", .{precision}) catch return 1;
-                        for (value) |byte| spec.push(byte);
+                        spec.pushSlice(value);
                     } else spec.pop();
                     i += 1;
                 } else while (i < format.len and std.ascii.isDigit(format[i])) : (i += 1) spec.push(format[i]);
@@ -264,7 +266,7 @@ pub fn run(all_args: []const []const u8) u8 {
                 var tmv: c.struct_tm = undefined;
                 _ = c.localtime_r(&tt, &tmv);
                 var tbuf: [512]u8 = undefined;
-                const tl = c.strftime(&tbuf, tbuf.len, u.zstr(tfmt), &tmv);
+                const tl = c.strftime(&tbuf, tbuf.len, zstr(tfmt), &tmv);
                 u.out(tbuf[0..tl]);
                 continue;
             }
@@ -274,30 +276,30 @@ pub fn run(all_args: []const []const u8) u8 {
             switch (conversion) {
                 's', 'b' => {
                     spec.push('s');
-                    const escaped = if (conversion == 'b') escapes(value, true) orelse return bad() else Escaped{ .bytes = value };
+                    const escaped = if (conversion == 'b') escapes(scratch, value, true) orelse return bad() else Escaped{ .bytes = value };
                     // %b can contain NUL, so use direct output when no width/precision.
                     if (conversion == 'b') {
                         if (spec.items.len != 2) return bad();
                         u.out(escaped.bytes);
-                    } else if (!output([*:0]const u8, u.zstr(spec.items), u.zstr(escaped.bytes).ptr)) failed = true;
+                    } else if (!output([*:0]const u8, zstr(spec.items), zstr(escaped.bytes).ptr)) failed = true;
                     if (escaped.stop) return @intFromBool(failed);
                 },
                 'q' => {
-                    const qv = if (bash_mode) quoteBash(u.alloc, value) else quoteGnu(value);
+                    const qv = if (bash_mode) quoteBash(scratch, value) else quoteGnu(value);
                     if (spec.items.len == 1) u.out(qv) else {
                         spec.push('s');
-                        if (!output([*:0]const u8, u.zstr(spec.items), u.zstr(qv).ptr)) failed = true;
+                        if (!output([*:0]const u8, zstr(spec.items), zstr(qv).ptr)) failed = true;
                     }
                 },
                 'c' => {
                     spec.push('c');
-                    if (!output(c_int, u.zstr(spec.items), if (value.len > 0) value[0] else 0)) failed = true;
+                    if (!output(c_int, zstr(spec.items), if (value.len > 0) value[0] else 0)) failed = true;
                 },
                 'd', 'i', 'o', 'u', 'x', 'X' => {
                     spec.push('l');
                     spec.push('l');
                     spec.push(conversion);
-                    const text = u.zstr(value);
+                    const text = zstr(value);
                     var end: [*c]u8 = undefined;
                     c.__errno_location().* = 0;
                     if (conversion == 'd' or conversion == 'i') {
@@ -306,19 +308,19 @@ pub fn run(all_args: []const []const u8) u8 {
                             failed = true;
                             numFail(value, end == text.ptr, end[0] != 0, c.__errno_location().*);
                         }
-                        if (!output(c_longlong, u.zstr(spec.items), number)) failed = true;
+                        if (!output(c_longlong, zstr(spec.items), number)) failed = true;
                     } else {
                         const number: c_ulonglong = if (quoted(value)) |v| v else if (value.len == 0) 0 else c.strtoull(text, &end, 0);
                         if (quoted(value) == null and value.len > 0 and (end == text.ptr or end[0] != 0 or c.__errno_location().* != 0)) {
                             failed = true;
                             numFail(value, end == text.ptr, end[0] != 0, c.__errno_location().*);
                         }
-                        if (!output(c_ulonglong, u.zstr(spec.items), number)) failed = true;
+                        if (!output(c_ulonglong, zstr(spec.items), number)) failed = true;
                     }
                 },
                 'f', 'F', 'e', 'E', 'g', 'G', 'a', 'A' => {
                     spec.push(conversion);
-                    const text = u.zstr(value);
+                    const text = zstr(value);
                     var end: [*c]u8 = undefined;
                     c.__errno_location().* = 0;
                     const number: f64 = if (quoted(value)) |v| @floatFromInt(v) else if (value.len == 0) 0 else c.strtod(text, &end);
@@ -326,7 +328,7 @@ pub fn run(all_args: []const []const u8) u8 {
                         failed = true;
                         numFail(value, end == text.ptr, end[0] != 0, c.__errno_location().*);
                     }
-                    if (!output(f64, u.zstr(spec.items), number)) failed = true;
+                    if (!output(f64, zstr(spec.items), number)) failed = true;
                 },
                 else => return bad(),
             }
@@ -347,7 +349,7 @@ fn numFail(value: []const u8, no_digits: bool, trailing: bool, errnum: c_int) vo
 }
 
 fn quoteGnuSingle(v: []const u8) []const u8 {
-    return std.fmt.allocPrint(u.alloc, "'{s}'", .{v}) catch v;
+    return std.fmt.allocPrint(scratch, "'{s}'", .{v}) catch v;
 }
 
 /// GNU printf %q (quotearg shell-escape style)
@@ -360,7 +362,7 @@ fn quoteGnu(v: []const u8) []const u8 {
     }
     if (v.len == 0) return "''";
     if (plain and v[0] != '~' and v[0] != '#') return v;
-    var out = u.Vec(u8).init(u.alloc);
+    var out = u.Vec(u8).init(scratch);
     if (control) {
         out.pushSlice("$'");
         for (v) |b| switch (b) {
@@ -374,7 +376,7 @@ fn quoteGnu(v: []const u8) []const u8 {
             27 => out.pushSlice("\\033"),
             '\'' => out.pushSlice("\\'"),
             '\\' => out.pushSlice("\\\\"),
-            else => if (b < 0x20 or b == 0x7f) out.pushSlice(std.fmt.allocPrint(u.alloc, "\\{o:0>3}", .{b}) catch "") else out.push(b),
+            else => if (b < 0x20 or b == 0x7f) out.pushSlice(std.fmt.allocPrint(scratch, "\\{o:0>3}", .{b}) catch "") else out.push(b),
         };
         out.push('\'');
         return out.items;

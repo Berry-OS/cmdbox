@@ -11,9 +11,22 @@ const locale = @cImport({
 });
 const util = @import("util.zig");
 const core = @import("core.zig");
-const text = @import("text.zig");
-const net = @import("net.zig");
 const shell = @import("sh.zig");
+comptime {
+    _ = @import("memops.zig"); // exports memcpy and memset
+}
+
+// A panic only has to say what went wrong: std's default handler would link the whole
+// DWARF/ELF unwinder (plus zstd and std.Progress) and reserve a 256 KiB signal stack.
+pub const panic = std.debug.FullPanic(panicMessage);
+fn panicMessage(msg: []const u8, _: ?usize) noreturn {
+    @branchHint(.cold);
+    util.err("cmdbox: panic: ");
+    util.err(msg);
+    util.err("\n");
+    std.os.linux.exit_group(134);
+}
+pub const std_options: std.Options = .{ .enable_segfault_handler = false, .signal_stack_size = null };
 
 const Applet = struct {
     name: []const u8,
@@ -26,12 +39,12 @@ fn a(name: []const u8, run: *const fn (args: []const []const u8) u8) Applet {
 
 pub const applets = [_]Applet{
     // core file / dir
-    a("cat", core.cat),
+    a("cat", @import("cat.zig").run),
     a("base64", @import("base64.zig").run),
     a("gzip", @import("gzip.zig").gzip),
     a("gunzip", @import("gzip.zig").gunzip),
     a("zcat", @import("gzip.zig").zcat),
-    a("ls", core.ls),
+    a("ls", @import("ls.zig").run),
     a("cp", @import("cpmv.zig").cp),
     a("mv", @import("cpmv.zig").mv),
     a("rm", @import("rmops.zig").rm),
@@ -39,7 +52,7 @@ pub const applets = [_]Applet{
     a("rmdir", @import("rmops.zig").rmdir),
     a("touch", @import("touch.zig").run),
     a("ln", @import("cpmv.zig").ln),
-    a("chmod", core.chmod),
+    a("chmod", @import("permissions.zig").chmod),
     a("chown", @import("ownership.zig").chown),
     a("chgrp", @import("ownership.zig").chgrp),
     a("mkfifo", @import("basic.zig").mkfifo),
@@ -53,16 +66,16 @@ pub const applets = [_]Applet{
     a("which", @import("basic.zig").which),
     a("clear", @import("basic.zig").clear),
     // text
-    a("wc", text.wc),
+    a("wc", @import("wc.zig").run),
     a("cut", @import("cut.zig").run),
-    a("head", text.head),
-    a("tail", text.tail),
-    a("grep", text.grep),
-    a("sed", text.sed),
+    a("head", @import("headtail.zig").head),
+    a("tail", @import("headtail.zig").tail),
+    a("grep", @import("grep.zig").run),
+    a("sed", @import("sed.zig").run),
     a("awk", @import("awk.zig").run),
-    a("tr", text.tr),
-    a("sort", text.sort),
-    a("uniq", text.uniq),
+    a("tr", @import("tr.zig").run),
+    a("sort", @import("sort.zig").run),
+    a("uniq", @import("uniq.zig").run),
     a("tac", @import("textmisc.zig").tac),
     a("rev", @import("textmisc.zig").rev),
     a("nl", @import("textmisc.zig").nl),
@@ -119,6 +132,7 @@ pub const applets = [_]Applet{
     a("whois", @import("nettools3.zig").whois),
     a("telnet", @import("nettools3.zig").telnet),
     a("traceroute", @import("nettools3.zig").traceroute),
+    a("traceroute6", @import("nettools3.zig").traceroute6),
     a("ftpput", @import("nettools3.zig").ftpput),
     a("ntpd", @import("nettools3.zig").ntpd),
     a("crond", @import("crond.zig").crond),
@@ -168,8 +182,8 @@ pub const applets = [_]Applet{
     a("switch_root", @import("switch_root.zig").run),
     a("hexdump", @import("hexdump.zig").run),
     a("tee", @import("basic.zig").tee),
-    a("cmp", text.cmp),
-    a("diff", text.diff),
+    a("cmp", @import("cmp.zig").run),
+    a("diff", @import("diff.zig").run),
     a("cksum", @import("cksum.zig").run),
     a("md5sum", @import("checksum.zig").md5),
     a("sha1sum", @import("checksum.zig").sha1),
@@ -180,8 +194,8 @@ pub const applets = [_]Applet{
     a("true", @import("basic.zig").trueApp),
     a("false", @import("basic.zig").falseApp),
     a("env", @import("basic.zig").env),
-    a("sleep", core.sleep),
-    a("seq", core.seq),
+    a("sleep", @import("numbers.zig").sleep),
+    a("seq", @import("numbers.zig").seq),
     a("yes", @import("basic.zig").yes),
     a("sync", @import("basic.zig").sync),
     a("hostname", @import("sysinfo.zig").hostname),
@@ -203,13 +217,14 @@ pub const applets = [_]Applet{
     a("reboot", @import("power.zig").reboot),
     a("poweroff", @import("power.zig").poweroff),
     a("halt", @import("power.zig").halt),
-    a("test", core.testApp),
+    a("test", @import("test.zig").run),
     a("[", @import("test.zig").bracket),
     a("[[", @import("test.zig").doubleBracket),
     // network
     a("ping", @import("nettools2.zig").ping),
-    a("wget", net.wget),
-    a("curl", net.curl),
+    a("ping6", @import("nettools2.zig").ping6),
+    a("wget", @import("wget.zig").run),
+    a("curl", @import("curl.zig").run),
     a("nslookup", @import("nettools2.zig").nslookup),
     a("ifconfig", @import("nettools.zig").ifconfig),
     a("netstat", @import("nettools.zig").netstat),
@@ -218,12 +233,12 @@ pub const applets = [_]Applet{
     a("sh", shell.runApplet),
     a("ash", shell.runApplet),
     a("vi", @import("vi.zig").run),
-    a("help", core.help),
+    a("help", help),
 };
 
 pub fn findApplet(name: []const u8) ?*const fn (args: []const []const u8) u8 {
     for (&applets) |*ap| {
-        if (std.mem.eql(u8, ap.name, name)) return ap.run;
+        if (ap.name.len == name.len and std.mem.eql(u8, ap.name, name)) return ap.run;
     }
     return null;
 }
@@ -308,6 +323,10 @@ fn listApplets() void {
     util.out("\n");
 }
 
+
+fn help(_: []const []const u8) u8 {
+    return usage();
+}
 
 pub fn usage() u8 {
     util.out(

@@ -279,3 +279,16 @@ fn prefixOfLong(spec: Spec, name: []const u8) bool {
     for (spec.long) |l| if (std.mem.startsWith(u8, l, name)) return true;
     return false;
 }
+
+// ---- the --help / --version pair shared by most applets ----
+pub const HELP: u8 = 200;
+pub const VERSION: u8 = 201;
+pub const help_version = [_]Opt{
+    .{ .name = "help", .key = HELP },
+    .{ .name = "version", .key = VERSION },
+};
+/// Handles that pair: the exit status, or null for any other key.
+pub fn common(prog: []const u8, key: u8, usage: []const u8) ?u8 {
+    if (key == HELP) u.out(usage) else if (key == VERSION) u.outf("{s} (cmdbox)\n", .{prog}) else return null;
+    return 0;
+}

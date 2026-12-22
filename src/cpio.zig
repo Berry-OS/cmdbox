@@ -1178,7 +1178,7 @@ pub fn run(args: []const []const u8) u8 {
     var ops = p.operands.items;
     if (cfg.mode == 'i') {
         var pats = u.Vec([]const u8).init(u.alloc);
-        for (ops) |o| pats.push(o);
+        pats.pushSlice(ops);
         if (cfg.pat_file) |pf| {
             const rc = linux.open(u.zstr(pf), .{ .ACCMODE = .RDONLY }, 0);
             if (u.ok(rc)) {
@@ -1208,8 +1208,7 @@ pub fn run(args: []const []const u8) u8 {
                 }
                 out_fd = @intCast(rc);
             } else {
-                var t: linux.termios = undefined;
-                if (u.ok(linux.ioctl(1, 0x5401, @intFromPtr(&t)))) {
+                if (u.isTty(1)) {
                     u.err("cpio: Refusing to write archive contents to terminal (missing -F -O or redirection)\n");
                     return 2;
                 }
@@ -1228,8 +1227,7 @@ pub fn run(args: []const []const u8) u8 {
                 }
                 in_fd = @intCast(rc);
             } else {
-                var t: linux.termios = undefined;
-                if (u.ok(linux.ioctl(0, 0x5401, @intFromPtr(&t)))) {
+                if (u.isTty(0)) {
                     u.err("cpio: Refusing to read archive contents from terminal (missing -I or redirection)\n");
                     return 2;
                 }

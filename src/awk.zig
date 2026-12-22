@@ -13,6 +13,9 @@
 const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
+const dfa = @import("dfa.zig");
+const mem = @import("memops.zig");
+const regex = @import("regex.zig");
 const c = @cImport({
     @cInclude("regex.h");
     @cInclude("stdio.h");
@@ -44,7 +47,7 @@ const Val = struct {
 const Array = struct { map: std.StringArrayHashMapUnmanaged(Val) = .empty };
 const Cell = union(enum) { unset, val: Val, arr: *Array };
 
-fn isBlank(ch: u8) bool {
+inline fn isBlank(ch: u8) bool {
     return ch == ' ' or ch == '\t' or ch == '\n';
 }
 
@@ -113,7 +116,7 @@ fn mkStrnum(s: []const u8) Val {
 }
 
 // ---------------------------------------------------------------- regex
-const Rx = struct { re: c.regex_t, empty: bool, nsub: usize };
+const Rx = struct { re: c.regex_t, empty: bool, nsub: usize, literal: ?[]const u8 = null, filter: dfa.Filter = .{} };
 
 fn isRegexMeta(ch: u8) bool {
     return std.mem.indexOfScalar(u8, ".[]()*+?{}|^$\\", ch) != null;
@@ -186,7 +189,7 @@ fn translateBracket(src: []const u8, start: usize, out: *u.Vec(u8)) !usize {
             var k = j + 2;
             while (k + 1 < src.len and !(src[k] == kind and src[k + 1] == ']')) k += 1;
             if (k + 1 >= src.len) return error.Syntax;
-            for (src[j .. k + 2]) |b| body.push(b);
+            body.pushSlice(src[j .. k + 2]);
             j = k + 2;
             continue;
         }
@@ -217,9 +220,9 @@ fn translateBracket(src: []const u8, start: usize, out: *u.Vec(u8)) !usize {
     if (rsb) out.push(']');
     // a literal '^' must not be first when not negated
     if (!negate and !rsb and body.items.len > 0 and body.items[0] == '^') {
-        for (body.items[1..]) |b| out.push(b);
+        out.pushSlice(body.items[1..]);
         out.push('^');
-    } else for (body.items) |b| out.push(b);
+    } else out.pushSlice(body.items);
     if (dash) out.push('-');
     out.push(']');
     return j + 1;
@@ -1600,12 +1603,13 @@ const Interp = struct {
     fn compileRx(self: *Interp, src: []const u8, icase: bool) !*Rx {
         var key = u.Vec(u8).init(self.tmp());
         key.push(if (icase) 'i' else 'c');
-        for (src) |b| key.push(b);
+        key.pushSlice(src);
         if (self.rxcache.get(key.items)) |rx| return rx;
         const rx = try A.create(Rx);
         const text = try translateRegex(src);
         rx.empty = text.len == 0;
         rx.nsub = 0;
+        rx.literal = if (!icase and regex.isLiteral(src)) try A.dupe(u8, src) else null;
         if (!rx.empty) {
             const z = u.zstr(text);
             defer A.free(z);
@@ -1618,6 +1622,7 @@ const Interp = struct {
                 return error.Syntax;
             }
             rx.nsub = rx.re.re_nsub;
+            rx.filter = .{ .pattern = A.dupe(u8, text) catch @panic("oom"), .ere = true, .icase = icase };
         }
         try self.rxcache.put(A, try A.dupe(u8, key.items), rx);
         return rx;
@@ -1644,6 +1649,29 @@ const Interp = struct {
             }
             return true;
         }
+        if (rx.literal) |text| {
+            const at = mem.find(z[0..len], from, text) orelse return false;
+            pm[0].rm_so = @intCast(at);
+            pm[0].rm_eo = @intCast(at + text.len);
+            for (pm[1..]) |*m| {
+                m.rm_so = -1;
+                m.rm_eo = -1;
+            }
+            return true;
+        }
+        if (rx.nsub == 0 or pm.len == 1) {
+            var start: usize = undefined;
+            var end: usize = undefined;
+            switch (rx.filter.find(z[0..len], from, &start, &end)) {
+                .no => return false,
+                .yes => {
+                    @memset(pm, .{ .rm_so = -1, .rm_eo = -1 });
+                    pm[0] = .{ .rm_so = @intCast(start), .rm_eo = @intCast(end) };
+                    return true;
+                },
+                .unknown => {},
+            }
+        } else if (from == 0 and rx.filter.run(z[0..len]) == .no) return false;
         const n = @min(pm.len, rx.nsub + 1);
         const flags: c_int = if (from > 0) c.REG_NOTBOL else 0;
         if (c.regexec(&rx.re, z + from, n, pm.ptr, flags) != 0) return false;
@@ -1661,6 +1689,12 @@ const Interp = struct {
     }
     fn rxMatches(self: *Interp, rx: *Rx, s: []const u8) bool {
         if (rx.empty) return true;
+        if (rx.literal) |text| return mem.find(s, 0, text) != null;
+        switch (rx.filter.run(s)) {
+            .yes => return true,
+            .no => return false,
+            .unknown => {},
+        }
         const z = self.zcopy(s);
         var pm: [1]c.regmatch_t = undefined;
         return self.rxFindZ(rx, z, s.len, 0, &pm);
@@ -1691,8 +1725,8 @@ const Interp = struct {
     fn rebuildRecord(self: *Interp) void {
         var out = u.Vec(u8).init(A);
         for (self.fields.items, 0..) |f, i| {
-            if (i > 0) for (self.ofs) |b| out.push(b);
-            for (f) |b| out.push(b);
+            if (i > 0) out.pushSlice(self.ofs);
+            out.pushSlice(f);
         }
         self.retire(self.rec);
         self.rec = out.items;
@@ -1722,15 +1756,16 @@ const Interp = struct {
         if (s.len == 0) return;
         if (std.mem.eql(u8, fs, " ")) {
             var i: usize = 0;
+            var n = out.items.len;
             while (true) {
                 while (i < s.len and isBlank(s[i])) i += 1;
-                if (seps) |sp| if (out.items.len > 0 or i > 0) {
-                    _ = sp;
-                };
                 if (i >= s.len) break;
                 const st = i;
                 while (i < s.len and !isBlank(s[i])) i += 1;
-                out.push(s[st..i]);
+                if (n == out.cap) out.reserve(1);
+                out.items.ptr[n] = s[st..i];
+                n += 1;
+                out.items.len = n;
             }
             return;
         }
@@ -1930,8 +1965,8 @@ const Interp = struct {
         if (subs.len == 1) return self.toStr(try self.eval(subs[0]));
         var out = u.Vec(u8).init(self.tmp());
         for (subs, 0..) |s, i| {
-            if (i > 0) for (self.subsep) |b| out.push(b);
-            for (self.toStr(try self.eval(s))) |b| out.push(b);
+            if (i > 0) out.pushSlice(self.subsep);
+            out.pushSlice(self.toStr(try self.eval(s)));
         }
         return out.items;
     }
@@ -1991,6 +2026,11 @@ const Interp = struct {
         }
     }
 
+    fn setNum(self: *Interp, p: *Val, v: Val) void {
+        self.retire(p.s);
+        p.* = v;
+    }
+
     // ---- evaluation
     fn evalBool(self: *Interp, n: *Node) Err!bool {
         if (n.tag == .regex) return self.rxMatches(self.rxLit(n), self.getRecord());
@@ -2029,6 +2069,12 @@ const Interp = struct {
                     if (v.kind == .uninit) v = .{};
                 } else {
                     const rhs = self.toNum(try self.eval(n.b.?));
+                    if (r == .elem) {
+                        const p = self.elemPtr(r.elem.arr, r.elem.key);
+                        v = Val.num(try self.arith(n.op, self.toNum(p.*), rhs));
+                        self.setNum(p, v);
+                        return v;
+                    }
                     const lhs = self.toNum(try self.lload(r));
                     v = Val.num(try self.arith(n.op, lhs, rhs));
                 }
@@ -2081,9 +2127,16 @@ const Interp = struct {
             .not => return Val.num(if (try self.evalBool(n.a.?)) 0 else 1),
             .preinc, .predec, .postinc, .postdec => {
                 const r = try self.lref(n.a.?);
-                const old = self.toNum(try self.lload(r));
                 const delta: f64 = if (n.tag == .preinc or n.tag == .postinc) 1 else -1;
-                try self.lstore(r, Val.num(old + delta));
+                var old: f64 = undefined;
+                if (r == .elem) {
+                    const p = self.elemPtr(r.elem.arr, r.elem.key);
+                    old = self.toNum(p.*);
+                    self.setNum(p, Val.num(old + delta));
+                } else {
+                    old = self.toNum(try self.lload(r));
+                    try self.lstore(r, Val.num(old + delta));
+                }
                 return Val.num(if (n.tag == .preinc or n.tag == .predec) old + delta else old);
             },
             .builtin => return self.builtin(n),
@@ -2312,12 +2365,12 @@ const Interp = struct {
     fn doPrint(self: *Interp, n: *Node) Err!void {
         var out = u.Vec(u8).init(self.tmp());
         if (n.list.len == 0) {
-            for (self.getRecord()) |b| out.push(b);
+            out.pushSlice(self.getRecord());
         } else for (n.list, 0..) |arg, i| {
-            if (i > 0) for (self.ofs) |b| out.push(b);
-            for (self.toOut(try self.eval(arg))) |b| out.push(b);
+            if (i > 0) out.pushSlice(self.ofs);
+            out.pushSlice(self.toOut(try self.eval(arg)));
         }
-        for (self.ors) |b| out.push(b);
+        out.pushSlice(self.ors);
         const fp = if (n.op == 0) self.stdout_fp else try self.outFor(n.op, self.toStr(try self.eval(n.a.?)));
         self.write(fp, out.items);
     }
@@ -2407,7 +2460,7 @@ const Interp = struct {
                 'd', 'i', 'o', 'x', 'X', 'u', 'e', 'E', 'f', 'F', 'g', 'G', 'a', 'A', 'c', 's' => {},
                 else => {
                     out.push('%');
-                    for (flags.items) |f| out.push(f);
+                    out.pushSlice(flags.items);
                     i -= 0;
                     out.push(conv);
                     continue;
@@ -2430,7 +2483,7 @@ const Interp = struct {
                         if (code >= 0x80 and self.utf8) {
                             var enc: [4]u8 = undefined;
                             const l = std.unicode.utf8Encode(@intCast(@min(code, 0x10ffff)), &enc) catch 0;
-                            for (enc[0..l]) |x| b.push(x);
+                            b.pushSlice(enc[0..l]);
                         } else b.push(@truncate(@as(u64, @bitCast(code))));
                         text = b.items;
                     } else {
@@ -2441,18 +2494,18 @@ const Interp = struct {
                 const len = self.charCount(text);
                 const pad: usize = if (width) |w| (if (@as(usize, @intCast(w)) > len) @as(usize, @intCast(w)) - len else 0) else 0;
                 if (!left) for (0..pad) |_| out.push(' ');
-                for (text) |b| out.push(b);
+                out.pushSlice(text);
                 if (left) for (0..pad) |_| out.push(' ');
                 continue;
             }
             // numeric conversions through snprintf
             var spec = u.Vec(u8).init(self.tmp());
             spec.push('%');
-            for (flags.items) |f| spec.push(f);
-            if (width) |w| for (std.fmt.allocPrint(self.tmp(), "{d}", .{w}) catch "") |b| spec.push(b);
+            spec.pushSlice(flags.items);
+            if (width) |w| spec.pushSlice(std.fmt.allocPrint(self.tmp(), "{d}", .{w}) catch "");
             if (prec) |p| if (p >= 0) {
                 spec.push('.');
-                for (std.fmt.allocPrint(self.tmp(), "{d}", .{p}) catch "") |b| spec.push(b);
+                spec.pushSlice(std.fmt.allocPrint(self.tmp(), "{d}", .{p}) catch "");
             };
             const nv = self.toNum(arg);
             var buf: [512]u8 = undefined;
@@ -2462,21 +2515,21 @@ const Interp = struct {
                     if (std.math.isNan(nv) or std.math.isInf(nv) or @abs(nv) >= 9.2e18) {
                         spec.items.len = 0;
                         spec.push('%');
-                        for (flags.items) |f| spec.push(f);
-                        if (width) |w| for (std.fmt.allocPrint(self.tmp(), "{d}", .{w}) catch "") |b| spec.push(b);
+                        spec.pushSlice(flags.items);
+                        if (width) |w| spec.pushSlice(std.fmt.allocPrint(self.tmp(), "{d}", .{w}) catch "");
                         spec.push('.');
                         spec.push('0');
                         spec.push('f');
                         text = self.snp(&buf, spec.items, nv);
                     } else {
-                        for ("lld") |b| spec.push(b);
+                        spec.pushSlice("lld");
                         text = self.snpInt(&buf, spec.items, @intFromFloat(nv));
                     }
                 },
                 'o', 'x', 'X', 'u' => {
                     var uv: u64 = undefined;
                     if (nv < 0) uv = @bitCast(@as(i64, @intFromFloat(@max(nv, -9.2e18)))) else uv = if (nv >= 1.8e19) std.math.maxInt(u64) else @intFromFloat(nv);
-                    for ("ll") |b| spec.push(b);
+                    spec.pushSlice("ll");
                     spec.push(conv);
                     text = self.snpUint(&buf, spec.items, uv);
                 },
@@ -2485,7 +2538,7 @@ const Interp = struct {
                     text = self.snp(&buf, spec.items, nv);
                 },
             }
-            for (text) |b| out.push(b);
+            out.pushSlice(text);
         }
         return out.items;
     }
@@ -2987,7 +3040,7 @@ const Interp = struct {
             }
             var enc: [4]u8 = undefined;
             const el = std.unicode.utf8Encode(m, &enc) catch 0;
-            for (enc[0..el]) |b| out.push(b);
+            out.pushSlice(enc[0..el]);
             i += l;
         }
         return out.items;
@@ -3112,7 +3165,7 @@ const Interp = struct {
                 if (gensub_mode) {
                     if (e >= '0' and e <= '9') {
                         const g = e - '0';
-                        if (g < pm.len and pm[g].rm_so >= 0) for (s[@intCast(pm[g].rm_so)..@intCast(pm[g].rm_eo)]) |b| out.push(b);
+                        if (g < pm.len and pm[g].rm_so >= 0) out.pushSlice(s[@intCast(pm[g].rm_so)..@intCast(pm[g].rm_eo)]);
                         i += 1;
                         continue;
                     }
@@ -3142,7 +3195,7 @@ const Interp = struct {
                 continue;
             }
             if (ch == '&') {
-                for (s[@intCast(pm[0].rm_so)..@intCast(pm[0].rm_eo)]) |b| out.push(b);
+                out.pushSlice(s[@intCast(pm[0].rm_so)..@intCast(pm[0].rm_eo)]);
                 continue;
             }
             out.push(ch);
@@ -3183,7 +3236,7 @@ const Interp = struct {
                 prev_end = null;
                 continue;
             }
-            for (s[copied..ms]) |b| out.push(b);
+            out.pushSlice(s[copied..ms]);
             self.expandRepl(&out, repl, s, &pm, false);
             copied = me;
             count += 1;
@@ -3197,7 +3250,7 @@ const Interp = struct {
             }
         }
         if (count > 0) {
-            for (s[copied..]) |b| out.push(b);
+            out.pushSlice(s[copied..]);
             if (target_ref) |r| try self.lstore(r, Val.str(out.items));
         }
         return Val.num(@floatFromInt(count));
@@ -3232,7 +3285,7 @@ const Interp = struct {
             }
             seen += 1;
             if (global or seen == which) {
-                for (s[copied..ms]) |b| out.push(b);
+                out.pushSlice(s[copied..ms]);
                 self.expandRepl(&out, repl, s, &pm, true);
                 copied = me;
                 if (!global) break;
@@ -3245,7 +3298,7 @@ const Interp = struct {
                 prev_end = me;
             }
         }
-        for (s[copied..]) |b| out.push(b);
+        out.pushSlice(s[copied..]);
         return Val.str(out.items);
     }
     fn biMatch(self: *Interp, n: *Node) Err!Val {
@@ -3301,9 +3354,16 @@ const Interp = struct {
         const src = try self.arrayOf(n.list[0]);
         const dst = if (n.list.len >= 2) try self.arrayOf(n.list[1]) else src;
         const count = src.map.count();
-        const items = self.tmp().alloc(Val, count) catch @panic("oom");
-        for (src.map.keys(), src.map.values(), 0..) |k, v, i| {
-            items[i] = if (by_index) Val.str(self.tmp().dupe(u8, k) catch @panic("oom")) else .{ .kind = v.kind, .n = v.n, .s = self.tmp().dupe(u8, v.s) catch @panic("oom") };
+        const items = A.alloc(Val, count) catch @panic("oom");
+        defer A.free(items);
+        for (src.map.keys(), src.map.values(), items) |k, v, *item| {
+            item.* = if (by_index) Val.str(k) else v;
+            if (dst != src) item.* = self.persist(item.*);
+        }
+        if (dst != src) self.clearArray(dst) else {
+            // the strings now belong to `items`
+            for (src.map.keys(), src.map.values()) |k, v| self.retire(if (by_index) v.s else k);
+            src.map.clearRetainingCapacity();
         }
         const Ctx = struct {
             it: *Interp,
@@ -3316,12 +3376,11 @@ const Interp = struct {
                 return ctx.it.compare(a, b) < 0;
             }
         };
-        std.mem.sort(Val, items, Ctx{ .it = self }, Ctx.less);
-        self.clearArray(dst);
+        u.sort(Val, items, Ctx{ .it = self }, Ctx.less);
         var kb: [24]u8 = undefined;
         for (items, 0..) |v, i| {
             const key = std.fmt.bufPrint(&kb, "{d}", .{i + 1}) catch "";
-            self.elemPtr(dst, key).* = self.persist(v);
+            self.elemPtr(dst, key).* = v;
         }
         return Val.num(@floatFromInt(count));
     }
@@ -3411,8 +3470,8 @@ const Interp = struct {
                 } else {
                     const rec = self.getRecord();
                     var out = u.Vec(u8).init(self.tmp());
-                    for (rec) |b| out.push(b);
-                    for (self.ors) |b| out.push(b);
+                    out.pushSlice(rec);
+                    out.pushSlice(self.ors);
                     self.write(self.stdout_fp, out.items);
                 }
             }
@@ -3531,7 +3590,7 @@ pub fn run(args: []const []const u8) u8 {
                 };
                 const data = readFile(f) orelse return 2;
                 if (have_prog) program.push('\n');
-                for (data) |b| program.push(b);
+                program.pushSlice(data);
                 have_prog = true;
             } else if (std.mem.eql(u8, name, "--source")) {
                 const v = if (val) |v| v else blk: {
@@ -3540,7 +3599,7 @@ pub fn run(args: []const []const u8) u8 {
                     break :blk args[i];
                 };
                 if (have_prog) program.push('\n');
-                for (v) |b| program.push(b);
+                program.pushSlice(v);
                 have_prog = true;
             } else if (std.mem.eql(u8, name, "--posix") or std.mem.eql(u8, name, "--traditional") or std.mem.eql(u8, name, "--lint") or std.mem.eql(u8, name, "--re-interval") or std.mem.eql(u8, name, "--characters-as-bytes") or std.mem.eql(u8, name, "--no-optimize") or std.mem.eql(u8, name, "--optimize") or std.mem.eql(u8, name, "--sandbox") or std.mem.eql(u8, name, "--use-lc-numeric")) {
                 if (std.mem.eql(u8, name, "--characters-as-bytes")) it.utf8 = false;
@@ -3568,12 +3627,12 @@ pub fn run(args: []const []const u8) u8 {
                         'f', 'E' => {
                             const data = readFile(v) orelse return 2;
                             if (have_prog) program.push('\n');
-                            for (data) |b| program.push(b);
+                            program.pushSlice(data);
                             have_prog = true;
                         },
                         'e' => {
                             if (have_prog) program.push('\n');
-                            for (v) |b| program.push(b);
+                            program.pushSlice(v);
                             have_prog = true;
                         },
                         else => {},
@@ -3594,7 +3653,7 @@ pub fn run(args: []const []const u8) u8 {
     }
     if (!have_prog) {
         if (i >= args.len) return usage();
-        for (args[i]) |b| program.push(b);
+        program.pushSlice(args[i]);
         i += 1;
     }
     const files = args[i..];

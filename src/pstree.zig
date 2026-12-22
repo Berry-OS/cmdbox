@@ -161,10 +161,7 @@ fn escapeInto(o: *u.Vec(u8), arg: []const u8) void {
     }
 }
 
-fn userName(uid: u32) []const u8 {
-    if (c.getpwuid(uid)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
-    return std.fmt.allocPrint(u.alloc, "{d}", .{uid}) catch "?";
-}
+const userName = @import("ps.zig").userName;
 
 fn cmpTree(a: *Node, b: *Node) std.math.Order {
     const c1 = std.math.order(a.kids.items.len, b.kids.items.len);
@@ -195,7 +192,7 @@ fn labelName(n: *Node) []const u8 {
 
 fn sortAll(n: *Node, numeric: bool) void {
     for (n.kids.items) |k| sortAll(k, numeric);
-    if (numeric) std.mem.sort(*Node, n.kids.items, {}, lessByPid) else std.mem.sort(*Node, n.kids.items, {}, lessByName);
+    if (numeric) u.sort(*Node, n.kids.items, {}, lessByPid) else u.sort(*Node, n.kids.items, {}, lessByName);
 }
 
 fn label(n: *Node, parent_uid: ?u32, o: *const Opts, prefix_len: usize) []const u8 {

@@ -4,6 +4,7 @@
 const std = @import("std");
 const u = @import("util.zig");
 const input = @import("input.zig");
+const mem = @import("memops.zig");
 const c = @cImport({
     @cInclude("wchar.h");
     @cInclude("wctype.h");
@@ -11,12 +12,11 @@ const c = @cImport({
     @cInclude("locale.h");
     @cInclude("langinfo.h");
 });
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
+const Block = @Vector(16, u8);
+const block_scan = std.simd.suggestVectorLength(u8) != null;
 const Counts = struct { lines: u64 = 0, words: u64 = 0, chars: u64 = 0, bytes: u64 = 0, longest: u64 = 0 };
 const Flags = struct { lines: bool = false, words: bool = false, chars: bool = false, bytes: bool = false, longest: bool = false };
-const Result = struct { name: []const u8, counts: Counts };
 /// Incremental counter: feed() may be called with successive chunks; a multibyte sequence
 /// cut by a chunk boundary is left unconsumed so the caller can prepend it to the next chunk.
 const Meter = struct {
@@ -27,11 +27,13 @@ const Meter = struct {
     multibyte: bool,
     ascii_fast: bool,
     posix: bool,
+    columns: bool, // the longest line is wanted
 
-    fn init() Meter {
+    fn init(columns: bool) Meter {
         const locale = std.mem.sliceTo(c.setlocale(c.LC_CTYPE, null), 0);
         const multibyte = !same(locale, "C") and !same(locale, "POSIX");
         return .{
+            .columns = columns,
             .multibyte = multibyte,
             // ASCII bytes are single-column, single-char in C and UTF-8 locales: skip libc per byte
             .ascii_fast = !multibyte or same(std.mem.sliceTo(c.nl_langinfo(c.CODESET), 0), "UTF-8"),
@@ -42,7 +44,34 @@ const Meter = struct {
     fn feed(self: *Meter, data: []const u8, final: bool) usize {
         var pos: usize = 0;
         while (pos < data.len) {
+            if (block_scan and self.ascii_fast and !self.columns) {
+                while (pos + 16 <= data.len) : (pos += 16) {
+                    const v: Block = data[pos..][0..16].*;
+                    if (@reduce(.Or, v) >= 0x80) break;
+                    const nl: u16 = @bitCast(v == @as(Block, @splat('\n')));
+                    const blank: u16 = @bitCast(v == @as(Block, @splat(' ')));
+                    const control: u16 = @bitCast(v -% @as(Block, @splat(9)) < @as(Block, @splat(5)));
+                    const text = ~(blank | control);
+                    // a word starts at every text byte that does not follow one
+                    self.result.words += @popCount(text & ~(text << 1 | @intFromBool(self.word)));
+                    self.word = text >> 15 != 0;
+                    self.result.lines += @popCount(nl);
+                    self.result.chars += 16;
+                }
+                if (pos == data.len) break;
+            }
             const b = data[pos];
+            if (self.ascii_fast and b > ' ' and b < 0x7f) {
+                // a run of printable ASCII: part of one word, one column each
+                const from = pos;
+                const stop = if (self.columns) data.len else @min(data.len, pos + 16);
+                while (pos < stop and data[pos] > ' ' and data[pos] < 0x7f) pos += 1;
+                self.result.chars += pos - from;
+                self.column += pos - from;
+                self.result.words += @intFromBool(!self.word);
+                self.word = true;
+                continue;
+            }
             if (self.ascii_fast and b < 0x80) {
                 pos += 1;
                 self.result.chars += 1;
@@ -171,6 +200,7 @@ fn runInner(args: []const []const u8) u8 {
     }
     var total = Counts{};
     var failed = false;
+    const lines_only = !flags.words and !flags.chars and !flags.longest; // -l, -lc
     const bytes_only = flags.bytes and !flags.lines and !flags.words and !flags.chars and !flags.longest;
     for (names.items) |name| {
         // wc -c on a regular file: the size is in the inode, no need to read it
@@ -185,11 +215,13 @@ fn runInner(args: []const []const u8) u8 {
             continue;
         };
         defer rd.close();
-        var meter = Meter.init();
+        var meter = Meter.init(flags.longest);
         var consumed: u64 = 0;
         while (true) {
             const more = rd.fill();
-            const used = meter.feed(rd.buf[rd.start..rd.end], !more);
+            const chunk = rd.buf[rd.start..rd.end];
+            const used = if (lines_only) chunk.len else meter.feed(chunk, !more);
+            if (lines_only) meter.result.lines += mem.count(chunk, '\n');
             rd.start += used;
             consumed += used;
             if (!more) break;

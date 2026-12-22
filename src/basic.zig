@@ -9,25 +9,10 @@ const u = @import("util.zig");
 const g = @import("getopt.zig");
 const mode_mod = @import("mode.zig");
 
-const HELP: u8 = 200;
-const VERSION: u8 = 201;
 
-fn common(prog: []const u8, key: u8, usage: []const u8) ?u8 {
-    if (key == HELP) {
-        u.out(usage);
-        return 0;
-    }
-    if (key == VERSION) {
-        u.outf("{s} (cmdbox)\n", .{prog});
-        return 0;
-    }
-    return null;
-}
+const common = g.common;
 
-const help_ver = [_]g.Opt{
-    .{ .name = "help", .key = HELP },
-    .{ .name = "version", .key = VERSION },
-};
+const help_ver = g.help_version;
 
 // ===================== true / false =====================
 fn trivial(args: []const []const u8, prog: []const u8, code: u8) u8 {
@@ -61,12 +46,12 @@ pub fn yes(args: []const []const u8) u8 {
         line.push('y');
     } else for (p.operands.items, 0..) |o, i| {
         if (i > 0) line.push(' ');
-        for (o) |ch| line.push(ch);
+        line.pushSlice(o);
     }
     line.push('\n');
     var buf = u.Vec(u8).init(u.alloc);
     while (buf.items.len + line.items.len <= 16384) {
-        for (line.items) |ch| buf.push(ch);
+        buf.pushSlice(line.items);
     }
     if (buf.items.len == 0) buf = line;
     while (true) {
@@ -90,9 +75,7 @@ pub fn sync(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
         .{ .name = "data", .key = 'd' },
         .{ .name = "file-system", .key = 'f' },
-        .{ .name = "help", .key = HELP },
-        .{ .name = "version", .key = VERSION },
-    };
+    } ++ help_ver;
     var p = g.Parser.init("sync", args, &opts);
     var data = false;
     var fs = false;
@@ -143,9 +126,7 @@ pub fn tee(args: []const []const u8) u8 {
         .{ .name = "ignore-interrupts", .key = 'i' },
         .{ .key = 'p' },
         .{ .name = "output-error", .key = 'P', .arg = .opt },
-        .{ .name = "help", .key = HELP },
-        .{ .name = "version", .key = VERSION },
-    };
+    } ++ help_ver;
     var p = g.Parser.init("tee", args, &opts);
     var append = false;
     while (p.next() catch return 1) |it| {
@@ -214,9 +195,7 @@ pub fn mkfifo(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
         .{ .name = "mode", .key = 'm', .arg = .req },
         .{ .name = "context", .key = 'Z', .arg = .opt },
-        .{ .name = "help", .key = HELP },
-        .{ .name = "version", .key = VERSION },
-    };
+    } ++ help_ver;
     var p = g.Parser.init("mkfifo", args, &opts);
     var mode: ?u32 = null;
     while (p.next() catch return 1) |it| {
@@ -252,9 +231,7 @@ pub fn mknod(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
         .{ .name = "mode", .key = 'm', .arg = .req },
         .{ .name = "context", .key = 'Z', .arg = .opt },
-        .{ .name = "help", .key = HELP },
-        .{ .name = "version", .key = VERSION },
-    };
+    } ++ help_ver;
     var p = g.Parser.init("mknod", args, &opts);
     var mode: ?u32 = null;
     while (p.next() catch return 1) |it| {
@@ -423,10 +400,9 @@ fn dirLen(p: []const u8) usize {
 pub fn dirname(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
         .{ .name = "zero", .key = 'z' },
-        .{ .name = "help", .key = HELP },
-        .{ .name = "version", .key = VERSION },
-    };
+    } ++ help_ver;
     var p = g.Parser.init("dirname", args, &opts);
+    defer p.operands.deinit(); // runs inside the shell
     var zero = false;
     while (p.next() catch return 1) |it| {
         if (common("dirname", it.key, "Usage: dirname [OPTION] NAME...\nOutput each NAME with its last non-slash component and trailing slashes removed.\n")) |r| return r;
@@ -446,9 +422,7 @@ pub fn pwd(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
         .{ .key = 'L' },
         .{ .key = 'P' },
-        .{ .name = "help", .key = HELP },
-        .{ .name = "version", .key = VERSION },
-    };
+    } ++ help_ver;
     var p = g.Parser.init("pwd", args, &opts);
     var logical = u.getEnv("POSIXLY_CORRECT") != null;
     while (p.next() catch return 1) |it| {
@@ -599,9 +573,7 @@ pub fn env(args_in: []const []const u8) u8 {
         .{ .name = "ignore-signal", .key = 131, .arg = .opt },
         .{ .name = "block-signal", .key = 132, .arg = .opt },
         .{ .name = "list-signal-handling", .key = 133 },
-        .{ .name = "help", .key = HELP },
-        .{ .name = "version", .key = VERSION },
-    };
+    } ++ help_ver;
     // a lone "-" means -i
     var norm = u.Vec([]const u8).init(u.alloc);
     var dashdash = false;
@@ -695,7 +667,7 @@ pub fn env(args_in: []const []const u8) u8 {
         }
         var o = u.Vec(u8).init(u.alloc);
         for (entries.items) |kv| {
-            for (kv) |ch| o.push(ch);
+            o.pushSlice(kv);
             o.push(if (null_term) 0 else '\n');
         }
         u.out(o.items);
@@ -778,9 +750,7 @@ pub fn nice(args_in: []const []const u8) u8 {
     }
     const opts = [_]g.Opt{
         .{ .name = "adjustment", .key = 'n', .arg = .req },
-        .{ .name = "help", .key = HELP },
-        .{ .name = "version", .key = VERSION },
-    };
+    } ++ help_ver;
     var p = g.Parser.init("nice", args, &opts);
     p.stop_at_operand = true;
     while (p.next() catch return 125) |it| {

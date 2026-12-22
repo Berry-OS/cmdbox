@@ -37,9 +37,7 @@ pub fn lsEnabled(mode: Mode) bool {
     for ([_][]const u8{ "Eterm", "ansi", "*color*", "con[0-9]*x[0-9]*", "cons25", "console", "cygwin", "*direct*", "dtterm", "gnome", "hurd", "jfbterm", "konsole", "kterm", "linux", "linux-c", "mlterm", "putty", "rxvt*", "screen*", "st", "terminator", "tmux*", "vt100", "vt220", "xterm*" }) |pattern| if (u.matchPat(pattern, term)) return true;
     return false;
 }
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 pub fn setting(environment: []const u8, name: []const u8, fallback: []const u8) []const u8 {
     var result = fallback;
     var entries = std.mem.splitScalar(u8, u.getEnv(environment) orelse return result, ':');
@@ -71,7 +69,7 @@ fn lsControl(name: []const u8, fallback: []const u8) void {
         u.out(raw);
         return;
     }
-    const decoded = @import("printf.zig").escapes(raw, false);
+    const decoded = @import("printf.zig").escapes(u.alloc, raw, false);
     u.out(if (decoded) |value| value.bytes else raw);
 }
 pub fn lsStart(code: []const u8) bool {

@@ -46,6 +46,21 @@ pub fn flush() void {
     }
 }
 
+/// Buffer stdout for the rest of an applet that writes many small pieces, unless a person is
+/// watching. Pass the result to endBuffer(). flush() before starting a child process.
+pub fn beginBuffer() bool {
+    const was = buffered;
+    if (!was) {
+        var tio: linux.termios = undefined;
+        buffered = !ok(linux.tcgetattr(1, &tio));
+    }
+    return was;
+}
+pub fn endBuffer(was: bool) void {
+    if (!was) flush();
+    buffered = was;
+}
+
 pub fn out(s: []const u8) void {
     if (s.len == 0) return;
     if (!buffered) return rawWrite(s);
@@ -92,14 +107,20 @@ pub fn ok(rc: usize) bool {
     return linux.errno(rc) == .SUCCESS;
 }
 
-pub fn lastErrStr(name: []const u8, rc: usize) void {
-    errf("{s}: {s}\n", .{ name, strerr(errno(rc)) });
-}
-
 pub fn strerr(e: linux.E) []const u8 {
     return switch (e) {
         .NXIO => "No such device or address",
         .OPNOTSUPP => "Operation not supported",
+        .CONNREFUSED => "Connection refused",
+        .CONNRESET => "Connection reset by peer",
+        .TIMEDOUT => "Connection timed out",
+        .NETUNREACH => "Network is unreachable",
+        .HOSTUNREACH => "No route to host",
+        .ADDRNOTAVAIL => "Cannot assign requested address",
+        .ADDRINUSE => "Address already in use",
+        .AFNOSUPPORT => "Address family not supported by protocol",
+        .NETDOWN => "Network is down",
+        .MSGSIZE => "Message too long",
         .NOTTY => "Inappropriate ioctl for device",
         .PERM => "Operation not permitted",
         .NOENT => "No such file or directory",
@@ -128,93 +149,6 @@ pub fn strerr(e: linux.E) []const u8 {
     };
 }
 
-pub fn unescape(s: []const u8) []const u8 {
-    if (std.mem.indexOfScalar(u8, s, '\\') == null) return s;
-    var buf = alloc.alloc(u8, s.len + 4) catch return s;
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        if (s[i] != '\\' or i + 1 >= s.len) {
-            buf[n] = s[i];
-            n += 1;
-            i += 1;
-            continue;
-        }
-        i += 1;
-        switch (s[i]) {
-            'a' => {
-                buf[n] = 0x07;
-                n += 1;
-                i += 1;
-            },
-            'b' => {
-                buf[n] = 0x08;
-                n += 1;
-                i += 1;
-            },
-            'f' => {
-                buf[n] = 0x0c;
-                n += 1;
-                i += 1;
-            },
-            'n' => {
-                buf[n] = '\n';
-                n += 1;
-                i += 1;
-            },
-            'r' => {
-                buf[n] = '\r';
-                n += 1;
-                i += 1;
-            },
-            't' => {
-                buf[n] = '\t';
-                n += 1;
-                i += 1;
-            },
-            'v' => {
-                buf[n] = 0x0b;
-                n += 1;
-                i += 1;
-            },
-            '\\' => {
-                buf[n] = '\\';
-                n += 1;
-                i += 1;
-            },
-            '0' => {
-                var v: u8 = 0;
-                var kk: usize = 0;
-                i += 1;
-                while (kk < 3 and i < s.len and s[i] >= '0' and s[i] <= '7') : (kk += 1) {
-                    v = v * 8 + (s[i] - '0');
-                    i += 1;
-                }
-                buf[n] = v;
-                n += 1;
-            },
-            'x' => {
-                var v: u8 = 0;
-                var kk: usize = 0;
-                i += 1;
-                while (kk < 2 and i < s.len and ((s[i] >= '0' and s[i] <= '9') or (s[i] >= 'a' and s[i] <= 'f') or (s[i] >= 'A' and s[i] <= 'F'))) : (kk += 1) {
-                    const c = s[i];
-                    const d: u8 = if (c <= '9') c - '0' else (c | 32) - 'a' + 10;
-                    v = v * 16 + d;
-                    i += 1;
-                }
-                buf[n] = v;
-                n += 1;
-            },
-            else => {
-                buf[n] = '\\';
-                n += 1;
-            },
-        }
-    }
-    return buf[0..n];
-}
-
 // ---------- memory / strings ----------
 pub fn zstr(s: []const u8) [:0]u8 {
     const m = alloc.allocSentinel(u8, s.len, 0) catch @panic("oom");
@@ -223,13 +157,72 @@ pub fn zstr(s: []const u8) [:0]u8 {
     return m;
 }
 
-pub fn zbuf(buf: []u8) [:0]const u8 {
-    if (buf.len >= PATH_MAX) return buf[0 .. buf.len - 1 :0];
-    buf[buf.len] = 0;
-    return buf[0..buf.len :0];
+/// NUL-terminated copy of a path for the duration of one system call: on the stack unless it
+/// is longer than PATH_MAX (which the kernel then reports as ENAMETOOLONG).
+pub const PathZ = struct {
+    buf: [PATH_MAX]u8 = undefined,
+    heap: ?[:0]u8 = null,
+
+    pub fn set(self: *PathZ, path: []const u8) [*:0]const u8 {
+        if (path.len >= self.buf.len) {
+            self.heap = zstr(path);
+            return self.heap.?.ptr;
+        }
+        @memcpy(self.buf[0..path.len], path);
+        self.buf[path.len] = 0;
+        return self.buf[0..path.len :0].ptr;
+    }
+    pub fn deinit(self: *PathZ) void {
+        if (self.heap) |h| alloc.free(h);
+    }
+};
+
+/// Stable merge sort. std.mem.sort's block sort costs ~7 KiB of code per element type; this is
+/// a few hundred bytes, needs scratch space for half the items and is linear on sorted input.
+pub fn sort(comptime T: type, items: []T, ctx: anytype, comptime less: fn (@TypeOf(ctx), T, T) bool) void {
+    const S = struct {
+        fn go(a: []T, tmp: []T, cx: @TypeOf(ctx)) void {
+            if (a.len <= 8) {
+                for (1..a.len) |i| {
+                    const x = a[i];
+                    var j = i;
+                    while (j > 0 and less(cx, x, a[j - 1])) : (j -= 1) a[j] = a[j - 1];
+                    a[j] = x;
+                }
+                return;
+            }
+            const mid = a.len / 2;
+            go(a[0..mid], tmp, cx);
+            go(a[mid..], tmp, cx);
+            if (!less(cx, a[mid], a[mid - 1])) return;
+            @memcpy(tmp[0..mid], a[0..mid]);
+            var i: usize = 0;
+            var j = mid;
+            var k: usize = 0;
+            while (i < mid) : (k += 1) {
+                if (j < a.len and less(cx, a[j], tmp[i])) {
+                    a[k] = a[j];
+                    j += 1;
+                } else {
+                    a[k] = tmp[i];
+                    i += 1;
+                }
+            }
+        }
+    };
+    if (items.len < 2) return;
+    const tmp = alloc.alloc(T, items.len / 2) catch @panic("oom");
+    defer alloc.free(tmp);
+    S.go(items, tmp, ctx);
 }
 
-// tiny growable vector (leaks; fine for applets)
+/// byte-wise order, for sort()
+pub fn lessText(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+// tiny growable vector. Growing leaves the old block alone (callers may still hold slices of
+// it); long-lived or large users should reserve, reuse the vector, or call deinit().
 pub fn Vec(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -241,26 +234,30 @@ pub fn Vec(comptime T: type) type {
             return .{ .a = a };
         }
         pub fn push(self: *Self, x: T) void {
-            if (self.items.len >= self.cap) {
-                const nc = if (self.cap == 0) 16 else self.cap * 2;
-                const nb = self.a.alloc(T, nc) catch @panic("oom");
-                @memcpy(nb[0..self.items.len], self.items);
-                self.items = nb[0..self.items.len];
-                self.cap = nc;
-            }
+            if (self.items.len >= self.cap) self.grow(1);
             const n = self.items.len + 1;
             self.items = self.items.ptr[0..n];
             self.items[n - 1] = x;
         }
         pub fn reserve(self: *Self, extra: usize) void {
+            if (self.items.len + extra > self.cap) self.grow(extra);
+        }
+        fn grow(self: *Self, extra: usize) void {
+            const old = self.move(extra);
+            if (old.len > 0) self.a.free(old);
+        }
+        /// Switch to a bigger buffer; returns the old one, which the caller frees.
+        noinline fn move(self: *Self, extra: usize) []T {
+            @branchHint(.cold);
             const need = self.items.len + extra;
-            if (need <= self.cap) return;
             var nc = if (self.cap == 0) 16 else self.cap * 2;
             while (nc < need) nc *= 2;
             const nb = self.a.alloc(T, nc) catch @panic("oom");
             @memcpy(nb[0..self.items.len], self.items);
+            const old = self.items.ptr[0..self.cap];
             self.items = nb[0..self.items.len];
             self.cap = nc;
+            return old;
         }
         /// grow to exactly `extra` more elements (no power-of-two rounding)
         pub fn reserveExact(self: *Self, extra: usize) void {
@@ -273,10 +270,12 @@ pub fn Vec(comptime T: type) type {
             self.cap = need;
         }
         pub fn pushSlice(self: *Self, src: []const T) void {
-            self.reserve(src.len);
             const n = self.items.len;
+            // `src` may be a part of this Vec
+            const old: []T = if (n + src.len > self.cap) self.move(src.len) else &.{};
             self.items = self.items.ptr[0 .. n + src.len];
             @memcpy(self.items[n..], src);
+            if (old.len > 0) self.a.free(old);
         }
         pub fn pushN(self: *Self, x: T, k: usize) void {
             self.reserve(k);
@@ -287,10 +286,48 @@ pub fn Vec(comptime T: type) type {
         pub fn pop(self: *Self) void {
             if (self.items.len > 0) self.items = self.items.ptr[0 .. self.items.len - 1];
         }
+        pub fn deinit(self: *Self) void {
+            if (self.cap > 0) self.a.free(self.items.ptr[0..self.cap]);
+            self.items = &.{};
+            self.cap = 0;
+        }
         pub fn slice(self: *const Self) []T {
             return self.items;
         }
     };
+}
+
+// ---------- number formatting ----------
+/// Append `v` in `base` (2, 8, 10 or 16, lower case), left-padded with `fill` to `width` columns.
+pub fn putUint(o: *Vec(u8), v: u64, base: u8, width: usize, fill: u8) void {
+    var tmp: [64]u8 = undefined;
+    var i = tmp.len;
+    var rest = v;
+    if (base == 10) {
+        while (rest > std.math.maxInt(u32)) : (rest /= 10) {
+            i -= 1;
+            tmp[i] = '0' + @as(u8, @intCast(rest % 10));
+        }
+        while (true) {
+            // a small build does not turn a division by a constant into this by itself
+            const q = rest * 0xCCCCCCCD >> 35;
+            i -= 1;
+            tmp[i] = '0' + @as(u8, @intCast(rest - q * 10));
+            rest = q;
+            if (rest == 0) break;
+        }
+    } else {
+        const shift: u6 = @intCast(@ctz(base)); // 2, 8 or 16
+        while (true) {
+            i -= 1;
+            tmp[i] = "0123456789abcdef"[@intCast(rest & (base - 1))];
+            rest >>= shift;
+            if (rest == 0) break;
+        }
+    }
+    const digits = tmp[i..];
+    if (digits.len < width) o.pushN(fill, width - digits.len);
+    o.pushSlice(digits);
 }
 
 // ---------- parsing ----------
@@ -311,14 +348,14 @@ pub fn toInt(s: []const u8) ?i64 {
     return if (neg) -v else v;
 }
 
-pub fn parseMode(s: []const u8) ?u32 {
-    if (s.len == 0 or s.len > 4) return null;
-    var m: u32 = 0;
-    for (s) |c| {
-        if (c < '0' or c > '7') return null;
-        m = m * 8 + (c - '0');
-    }
-    return m;
+pub fn same(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+/// dir/name, without doubling a slash at the end of `dir`.
+pub fn joinPath(dir: []const u8, name: []const u8) []const u8 {
+    const slash = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
+    return std.mem.concat(alloc, u8, &.{ dir, slash, name }) catch name;
 }
 
 pub fn basename(path: []const u8) []const u8 {
@@ -341,38 +378,14 @@ pub fn dirname(path: []const u8) []const u8 {
     return ".";
 }
 
-// lexical cleanup of ./ and ../ (no symlink resolution)
-pub fn cleanPath(path: []const u8, buf: []u8) []const u8 {
-    var pos: usize = 1;
-    buf[0] = '/';
-    var it = std.mem.tokenizeScalar(u8, path, '/');
-    while (it.next()) |p| {
-        if (std.mem.eql(u8, p, ".")) continue;
-        if (std.mem.eql(u8, p, "..")) {
-            if (pos > 1) {
-                pos -= 1;
-                while (pos > 1 and buf[pos - 1] != '/') pos -= 1;
-            }
-            continue;
-        }
-        if (pos > 1 and buf[pos - 1] != '/') {
-            buf[pos] = '/';
-            pos += 1;
-        }
-        const n = @min(p.len, buf.len - pos);
-        @memcpy(buf[pos .. pos + n], p[0..n]);
-        pos += n;
-    }
-    if (pos > 1 and buf[pos - 1] == '/') pos -= 1;
-    return buf[0..pos];
-}
-
 // ---------- file io ----------
 pub const File = struct {
     fd: std.posix.fd_t,
 
     pub fn open(path: []const u8, flags: std.posix.O, mode: u32) ?File {
-        const fd = std.posix.openatZ(std.posix.AT.FDCWD, zstr(path), flags, @intCast(mode)) catch return null;
+        var z = PathZ{};
+        defer z.deinit();
+        const fd = std.posix.openatZ(std.posix.AT.FDCWD, z.set(path), flags, @intCast(mode)) catch return null;
         return .{ .fd = fd };
     }
     pub fn close(self: File) void {
@@ -417,32 +430,6 @@ pub fn seek(fd: i32, off: i64, whence: usize) ?u64 {
     const rc = linux.lseek(fd, off, whence);
     if (!ok(rc)) return null;
     return rc;
-}
-
-pub fn copyFd(src: File, dst: File, buf: []u8) bool {
-    while (true) {
-        const n = linux.read(src.fd, buf.ptr, buf.len);
-        if (errno(n) == .INTR) continue;
-        if (!ok(n)) return false;
-        if (n == 0) return true;
-        if (!dst.write(buf[0..n])) return false;
-    }
-}
-
-pub fn copyFile(src: []const u8, dst: []const u8, mode: u32) bool {
-    var in = File.open(src, .{ .ACCMODE = .RDONLY }, 0) orelse {
-        errf("cp: {s}: {s}\n", .{ src, "cannot open" });
-        return false;
-    };
-    defer in.close();
-    var out_f = File.open(dst, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, mode) orelse {
-        errf("cp: {s}: {s}\n", .{ dst, "cannot create" });
-        return false;
-    };
-    var buf: [65536]u8 = undefined;
-    const r = copyFd(in, out_f, &buf);
-    out_f.close();
-    return r;
 }
 
 // ---------- stat ----------
@@ -490,7 +477,9 @@ fn statAt(fd: i32, path: []const u8, flags: u32) ?Stat {
         .SIZE = true,
         .BLOCKS = true,
     };
-    if (!ok(linux.statx(fd, zstr(path), flags, mask, &sx))) return null;
+    var z = PathZ{};
+    defer z.deinit();
+    if (!ok(linux.statx(fd, z.set(path), flags, mask, &sx))) return null;
     return .{
         .mode = @as(u32, sx.mode),
         .uid = sx.uid,
@@ -529,16 +518,23 @@ pub fn listDirRaw(path: []const u8, ents: *Vec(DirEnt)) bool {
     return listDirImpl(path, ents, false);
 }
 
+pub fn freeDir(ents: *Vec(DirEnt)) void {
+    for (ents.items) |e| alloc.free(e.name);
+    ents.deinit();
+}
+
 pub fn listDir(path: []const u8, ents: *Vec(DirEnt)) bool {
     return listDirImpl(path, ents, true);
 }
 
 fn listDirImpl(path: []const u8, ents: *Vec(DirEnt), sorted: bool) bool {
-    const fd = std.posix.openatZ(std.posix.AT.FDCWD, zstr(path), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0) catch {
+    var z = PathZ{};
+    defer z.deinit();
+    const fd = std.posix.openatZ(std.posix.AT.FDCWD, z.set(path), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0) catch {
         return false;
     };
     defer _ = linux.close(fd);
-    var buf: [4096]u8 align(8) = undefined;
+    var buf: [32768]u8 align(8) = undefined;
     while (true) {
         const rc = linux.getdents64(fd, &buf, buf.len);
         if (errno(rc) != .SUCCESS) return rc == 0;
@@ -557,8 +553,7 @@ fn listDirImpl(path: []const u8, ents: *Vec(DirEnt), sorted: bool) bool {
         }
     }
     if (!sorted) return true;
-    // sort by name
-    std.mem.sort(DirEnt, ents.items, {}, struct {
+    sort(DirEnt, ents.items, {}, struct {
         fn lt(_: void, a: DirEnt, b: DirEnt) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
@@ -579,88 +574,34 @@ pub fn matchPat(pattern: []const u8, name: []const u8) bool {
     return fnmatch.fnmatch(p, n, 0) == 0;
 }
 
-fn single(w: []const u8) []const []const u8 {
-    const m = alloc.alloc([]const u8, 1) catch @panic("oom");
-    m[0] = w;
-    return m;
-}
-
-pub fn globWord(w: []const u8) []const []const u8 {
-    var has_meta = false;
-    for (w) |c| {
-        if (c == '*' or c == '?') has_meta = true;
-    }
-    if (!has_meta) return single(w);
-    // split dir / pattern at the last '/'
-    var dir: []const u8 = ".";
-    var pat: []const u8 = w;
-    if (std.mem.lastIndexOfScalar(u8, w, '/')) |slash| {
-        dir = if (slash == 0) "/" else w[0..slash];
-        pat = w[slash + 1 ..];
-    }
-    var ents = Vec(DirEnt).init(alloc);
-    if (!listDir(dir, &ents)) return single(w);
-    var res = Vec([]const u8).init(alloc);
-    for (ents.items) |e| {
-        if (pat.len > 0 and pat[0] != '.' and e.name[0] == '.') continue; // hidden
-        if (!matchPat(pat, e.name)) continue;
-        const m = alloc.alloc(u8, dir.len + 1 + e.name.len) catch break;
-        if (std.mem.eql(u8, dir, "/")) {
-            @memcpy(m[0..1], "/");
-            @memcpy(m[1 .. 1 + e.name.len], e.name);
-            res.push(m[0 .. 1 + e.name.len]);
-        } else {
-            @memcpy(m[0..dir.len], dir);
-            m[dir.len] = '/';
-            @memcpy(m[dir.len + 1 ..], e.name);
-            res.push(m[0 .. dir.len + 1 + e.name.len]);
-        }
-    }
-    if (res.items.len == 0) return single(w);
-    return res.items;
-}
-
 // ---------- passwd/group ----------
-pub fn lookupUser(id: u32, buf: []u8) ?[]const u8 {
-    return lookupIdFile("/etc/passwd", id, buf);
+/// user name -> uid
+pub fn findUser(name: []const u8) ?u32 {
+    return findId("/etc/passwd", name);
 }
-pub fn lookupGroup(id: u32, buf: []u8) ?[]const u8 {
-    return lookupIdFile("/etc/group", id, buf);
+/// group name -> gid
+pub fn findGroup(name: []const u8) ?u32 {
+    return findId("/etc/group", name);
 }
 
-fn lookupIdFile(file: []const u8, id: u32, buf: []u8) ?[]const u8 {
+fn findId(file: []const u8, name: []const u8) ?u32 {
     var f = File.open(file, .{ .ACCMODE = .RDONLY }, 0) orelse return null;
     defer f.close();
-    var line: [512]u8 = undefined;
-    while (readLine(&f, &line)) |l| {
+    var lr = LineReader.init(f);
+    defer lr.deinit();
+    while (lr.next()) |l| {
         // name:passwd:id:...
-        const colon1 = std.mem.indexOfScalar(u8, l, ':') orelse continue;
-        const colon2 = std.mem.indexOfScalarPos(u8, l, colon1 + 1, ':') orelse continue;
-        const colon3 = std.mem.indexOfScalarPos(u8, l, colon2 + 1, ':') orelse continue;
-        const v = toInt(l[colon2 + 1 .. colon3]) orelse continue;
-        if (v >= 0 and @as(u32, @intCast(v)) == id) {
-            const n = @min(colon1, buf.len);
-            @memcpy(buf[0..n], l[0..colon1]);
-            return buf[0..n];
-        }
+        var it = std.mem.splitScalar(u8, l, ':');
+        if (!std.mem.eql(u8, it.first(), name)) continue;
+        _ = it.next() orelse continue;
+        const id = it.next() orelse continue;
+        if (it.peek() == null) continue;
+        const v = toInt(id) orelse return null;
+        return if (v >= 0) @intCast(v) else null;
     }
     return null;
 }
 
-// simple unbuffered line reader (small config files)
-pub fn readLine(f: *File, buf: []u8) ?[]const u8 {
-    var n: usize = 0;
-    while (n < buf.len) {
-        var c: [1]u8 = undefined;
-        const r = f.read(&c);
-        if (r == 0) break;
-        if (c[0] == '\n') break;
-        buf[n] = c[0];
-        n += 1;
-    }
-    if (n == 0) return null;
-    return buf[0..n];
-}
 
 // buffered line reader for bulk text processing.
 // Lines of any length are supported: a line wholly inside the chunk is returned
@@ -727,37 +668,9 @@ pub fn readAllLines(f: *File, lines: *Vec([]const u8)) void {
     }
 }
 
-// user name -> uid lookup for chown
-pub fn findUser(name: []const u8) ?u32 {
-    var f = File.open("/etc/passwd", .{ .ACCMODE = .RDONLY }, 0) orelse return null;
-    defer f.close();
-    var line: [512]u8 = undefined;
-    while (readLine(&f, &line)) |l| {
-        const colon1 = std.mem.indexOfScalar(u8, l, ':') orelse continue;
-        if (std.mem.eql(u8, l[0..colon1], name)) {
-            const colon2 = std.mem.indexOfScalarPos(u8, l, colon1 + 1, ':') orelse continue;
-            const colon3 = std.mem.indexOfScalarPos(u8, l, colon2 + 1, ':') orelse continue;
-            const v = toInt(l[colon2 + 1 .. colon3]) orelse return null;
-            return if (v >= 0) @intCast(v) else null;
-        }
-    }
-    return null;
-}
-
-pub fn findGroup(name: []const u8) ?u32 {
-    var f = File.open("/etc/group", .{ .ACCMODE = .RDONLY }, 0) orelse return null;
-    defer f.close();
-    var line: [512]u8 = undefined;
-    while (readLine(&f, &line)) |l| {
-        const colon1 = std.mem.indexOfScalar(u8, l, ':') orelse continue;
-        if (std.mem.eql(u8, l[0..colon1], name)) {
-            const colon2 = std.mem.indexOfScalarPos(u8, l, colon1 + 1, ':') orelse continue;
-            const colon3 = std.mem.indexOfScalarPos(u8, l, colon2 + 1, ':') orelse continue;
-            const v = toInt(l[colon2 + 1 .. colon3]) orelse return null;
-            return if (v >= 0) @intCast(v) else null;
-        }
-    }
-    return null;
+pub fn isTty(fd: i32) bool {
+    var t: linux.termios = undefined;
+    return ok(linux.ioctl(fd, linux.T.CGETS, @intFromPtr(&t)));
 }
 
 // ---------- time ----------
@@ -773,56 +686,10 @@ pub fn nowMonoNanos() i64 {
     return ts.sec * 1_000_000_000 + ts.nsec;
 }
 
-pub const DateTime = struct {
-    year: i64,
-    mon: u8, // 1-12
-    day: u8, // 1-31
-    hour: u8,
-    min: u8,
-    sec: u8,
-    wday: u8, // 0=Sunday
-};
-
-pub fn civilFromEpoch(secs: i64) DateTime {
-    const days = @divFloor(secs, 86400);
-    var rem = secs - days * 86400;
-    if (rem < 0) rem += 86400;
-    const wday: u8 = @intCast(@mod(days + 4, 7));
-    var z = days;
-    z += 719468;
-    const era = @divFloor(z, 146097);
-    const doe = z - era * 146097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const y = yoe + era * 400;
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m = if (mp < 10) mp + 3 else mp - 9;
-    return .{
-        .year = if (m <= 2) y + 1 else y,
-        .mon = @intCast(m),
-        .day = @intCast(d),
-        .hour = @intCast(@divFloor(rem, 3600)),
-        .min = @intCast(@divFloor(@mod(rem, 3600), 60)),
-        .sec = @intCast(@mod(rem, 60)),
-        .wday = wday,
-    };
-}
-
-const wdays = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-const mons = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-
-pub fn fmtDate(secs: i64, buf: []u8) []const u8 {
-    const dt = civilFromEpoch(secs);
-    return std.fmt.bufPrint(buf, "{s} {s} {d: >2} {d:0>2}:{d:0>2}:{d:0>2} {d}", .{
-        wdays[dt.wday], mons[dt.mon - 1], dt.day, dt.hour, dt.min, dt.sec, dt.year,
-    }) catch "?";
-}
-
 // ---------- env ----------
 pub var raw_argv: []const [*:0]const u8 = &.{};
 pub var raw_env: []const ?[*:0]const u8 = &.{};
-pub var extra_env: [256][]const u8 = undefined;
+pub var extra_env: [256][:0]const u8 = undefined;
 pub var extra_exported: [256]bool = @splat(false);
 pub var extra_env_n: usize = 0;
 fn envName(entry: []const u8) []const u8 {
@@ -837,11 +704,12 @@ pub fn setVar(name: []const u8, value: []const u8) void {
 fn putVar(name: []const u8, value: []const u8, exported: bool) void {
     const text = std.fmt.allocPrintSentinel(alloc, "{s}={s}", .{ name, value }, 0) catch return;
     for (extra_env[0..extra_env_n], 0..) |entry, i| if (std.mem.eql(u8, envName(entry), name)) {
+        alloc.free(entry);
         extra_env[i] = text;
         extra_exported[i] = extra_exported[i] or exported;
         return;
     };
-    if (extra_env_n == extra_env.len) return;
+    if (extra_env_n == extra_env.len) return alloc.free(text);
     var inherited = false;
     for (raw_env) |entry| if (entry) |kv| {
         if (std.mem.eql(u8, envName(std.mem.sliceTo(kv, 0)), name)) inherited = true;
@@ -852,12 +720,14 @@ fn putVar(name: []const u8, value: []const u8, exported: bool) void {
 }
 pub fn unsetVar(name: []const u8) void {
     for (extra_env[0..extra_env_n], 0..) |entry, i| if (std.mem.eql(u8, envName(entry), name)) {
-        extra_env[i] = alloc.dupe(u8, name) catch return;
+        const removed = alloc.dupeZ(u8, name) catch return;
+        alloc.free(entry);
+        extra_env[i] = removed;
         extra_exported[i] = false;
         return;
     };
     if (extra_env_n == extra_env.len) return;
-    extra_env[extra_env_n] = alloc.dupe(u8, name) catch return;
+    extra_env[extra_env_n] = alloc.dupeZ(u8, name) catch return;
     extra_exported[extra_env_n] = false;
     extra_env_n += 1;
 }
@@ -956,31 +826,13 @@ pub fn selfExe() [:0]u8 {
 // ---------- signals ----------
 pub const signals = [_][]const u8{ "EXIT", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS" };
 
-pub fn sigFromName(s: []const u8) ?u8 {
-    var name = s;
-    if (name.len > 3 and std.mem.eql(u8, name[0..3], "SIG")) name = name[3..];
-    for (signals, 0..) |n, i| {
-        if (std.mem.eql(u8, n, name)) return @intCast(i);
-    }
-    return null;
-}
-
-pub fn waitAll() u8 {
-    var code: u8 = 0;
-    while (true) {
-        var st: u32 = 0;
-        const rc = linux.waitpid(-1, &st, 0);
-        if (errno(rc) != .SUCCESS) break;
-        code = @intCast((st >> 8) & 0xff);
-        if (st & 0x7f > 0 and st & 0x7f < 0x7f) code = @intCast(128 + (st & 0x7f));
-    }
-    return code;
-}
 // Kernel time64 layout is independent of libc's time_t padding on 32-bit.
 pub fn setTimes(path: []const u8, value: Stat, follow: bool) bool {
     const Time64 = extern struct { sec: i64, nsec: i64 };
     const times = [_]Time64{ .{ .sec = value.atime, .nsec = value.atime_nsec }, .{ .sec = value.mtime, .nsec = value.mtime_nsec } };
-    const rc = linux.syscall4(if (@sizeOf(usize) == 4) .utimensat_time64 else .utimensat, @bitCast(@as(isize, std.posix.AT.FDCWD)), @intFromPtr(zstr(path).ptr), @intFromPtr(&times), if (follow) 0 else 0x100);
+    var z = PathZ{};
+    defer z.deinit();
+    const rc = linux.syscall4(if (@sizeOf(usize) == 4) .utimensat_time64 else .utimensat, @bitCast(@as(isize, std.posix.AT.FDCWD)), @intFromPtr(z.set(path)), @intFromPtr(&times), if (follow) 0 else 0x100);
     return ok(rc);
 }
 pub fn umask(value: u32) u32 {
@@ -1060,4 +912,10 @@ fn fileverCmpInt(a: []const u8, b: []const u8) i32 {
     const one_pass = ap == a.len and bp == b.len;
     const result = verrevcmp(a[0..ap], b[0..bp]);
     return if (result != 0 or one_pass) result else verrevcmp(a, b);
+}
+
+/// Does the environment ask for UTF-8? (for applets that do not go through setlocale)
+pub fn utf8Locale() bool {
+    const name = getEnv("LC_ALL") orelse getEnv("LC_CTYPE") orelse getEnv("LANG") orelse "";
+    return std.ascii.indexOfIgnoreCase(name, "utf-8") != null or std.ascii.indexOfIgnoreCase(name, "utf8") != null;
 }

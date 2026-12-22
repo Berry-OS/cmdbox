@@ -32,13 +32,16 @@ pub const Connection = struct {
     plain_read: [65536]u8 = undefined,
     plain_write: [65536]u8 = undefined,
 
+    /// AF_UNSPEC, or the one asked for with -4 / -6
+    pub var family: c_int = c.AF_UNSPEC;
+
     pub fn open(host: []const u8, port: u16, connect_timeout: c_int, read_timeout: c_int) !*Connection {
         const result = try u.alloc.create(Connection);
         errdefer u.alloc.destroy(result);
         var port_buffer: [8]u8 = undefined;
         const service = try std.fmt.bufPrintZ(&port_buffer, "{d}", .{port});
         var addresses: [*c]c.struct_addrinfo = null;
-        const hints = std.mem.zeroInit(c.struct_addrinfo, .{ .ai_family = c.AF_UNSPEC, .ai_socktype = c.SOCK_STREAM });
+        const hints = std.mem.zeroInit(c.struct_addrinfo, .{ .ai_family = family, .ai_socktype = c.SOCK_STREAM });
         if (c.getaddrinfo(u.zstr(host), service, &hints, &addresses) != 0) return error.DnsFailure;
         defer c.freeaddrinfo(addresses);
         var address = addresses;

@@ -3,7 +3,51 @@
 
 const std = @import("std");
 const u = @import("util.zig");
+const mem = @import("memops.zig");
 const linux = std.os.linux;
+/// Everything that can still be read from `fd`; null after a read error.
+pub fn readFd(fd: i32) ?[]u8 {
+    return slurpFd(fd) catch null;
+}
+
+pub fn slurpFd(fd: i32) error{ReadFailed}![]u8 {
+    // size hint from fstat (regular files) so we read straight into one exact-size buffer
+    var cap: usize = 64 * 1024;
+    if (u.statFd(fd)) |st| {
+        if (st.mode & linux.S.IFMT == linux.S.IFREG and st.size > 0) cap = @intCast(st.size +| 1);
+    }
+    var buf = u.alloc.alloc(u8, cap) catch @panic("oom");
+    var len: usize = 0;
+    while (true) {
+        if (len == buf.len) buf = u.alloc.realloc(buf, buf.len + buf.len / 2 + 4096) catch @panic("oom");
+        const rc = linux.read(fd, buf.ptr + len, buf.len - len);
+        if (u.errno(rc) == .INTR) continue;
+        if (!u.ok(rc)) {
+            read_errno = u.errno(rc);
+            u.alloc.free(buf);
+            return error.ReadFailed;
+        }
+        if (rc == 0) return buf[0..len];
+        len += rc;
+    }
+}
+/// The contents of a small file. `/proc` files have no size and may fail half way (a process
+/// that ends): with `partial` what was read so far counts, otherwise that is null.
+pub fn readFile(path: []const u8, partial: bool) ?[]u8 {
+    const file = u.File.open(path, .{ .ACCMODE = .RDONLY }, 0) orelse return null;
+    defer file.close();
+    var data = u.Vec(u8).init(u.alloc);
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const rc = linux.read(file.fd, &buf, buf.len);
+        if (u.errno(rc) == .INTR) continue;
+        if (!u.ok(rc) and !partial) return null;
+        if (!u.ok(rc) or rc == 0) return data.items;
+        data.pushSlice(buf[0..rc]);
+    }
+}
+pub var read_errno: linux.E = .SUCCESS; // why slurpFd() failed
+
 pub fn read(name: []const u8, silent: bool) ?[]u8 {
     const file = if (std.mem.eql(u8, name, "-")) u.File{ .fd = 0 } else u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse {
         if (!silent) {
@@ -13,36 +57,15 @@ pub fn read(name: []const u8, silent: bool) ?[]u8 {
         return null;
     };
     defer if (file.fd != 0) file.close();
-    // size hint from fstat (regular files) so we read straight into one exact-size buffer
-    var cap: usize = 64 * 1024;
-    if (u.statFd(file.fd)) |st| {
-        if (st.mode & linux.S.IFMT == linux.S.IFREG and st.size > 0) cap = @intCast(st.size +| 1);
-    }
-    var buf = u.alloc.alloc(u8, cap) catch return null;
-    var len: usize = 0;
-    while (true) {
-        if (len == buf.len) {
-            buf = u.alloc.realloc(buf, buf.len + buf.len / 2 + 4096) catch return null;
-        }
-        const rc = linux.read(file.fd, buf.ptr + len, buf.len - len);
-        if (u.errno(rc) == .INTR) continue;
-        if (!u.ok(rc)) {
-            if (!silent) u.errf("{s}: {s}: {s}\n", .{ u.applet_name, name, u.strerr(u.errno(rc)) });
-            u.alloc.free(buf);
-            return null;
-        }
-        if (rc == 0) break;
-        len += rc;
-    }
-    return buf[0..len];
+    return slurpFd(file.fd) catch {
+        if (!silent) u.errf("{s}: {s}: {s}\n", .{ u.applet_name, name, u.strerr(read_errno) });
+        return null;
+    };
 }
 pub const Record = struct { text: []const u8, offset: usize, terminated: bool };
 pub fn records(data: []const u8, delimiter: u8) u.Vec(Record) {
     var result = u.Vec(Record).init(u.alloc);
-    // exact-size allocation: count delimiters first (vectorised memchr-style scan)
-    var count: usize = 0;
-    for (data) |byte| count += @intFromBool(byte == delimiter);
-    result.reserveExact(count + 1);
+    result.reserveExact(mem.count(data, delimiter) + 1); // exact-size allocation
     var start: usize = 0;
     while (std.mem.indexOfScalarPos(u8, data, start, delimiter)) |index| {
         result.push(.{ .text = data[start..index], .offset = start, .terminated = true });
@@ -153,22 +176,81 @@ pub const Reader = struct {
     /// Discard whole records that cannot contain `lit` (which must not contain the
     /// delimiter). Returns how many records were dropped. Stops at the record holding the
     /// next occurrence, or at the last complete record boundary in the window.
-    pub fn skipWithout(self: *Reader, lit: []const u8) usize {
+    pub fn skipWithout(self: *Reader, lit: []const u8, ignore_case: bool) usize {
         if (self.split_nul and self.saw_nul) return 0;
         if (self.start == self.end and !self.fill()) return 0;
         const win = self.buf[0..self.end];
         var upto: usize = undefined;
-        if (std.mem.indexOfPos(u8, win, self.start, lit)) |p| {
+        if (if (ignore_case) mem.findNoCase(win, self.start, lit) else mem.find(win, self.start, lit)) |p| {
             upto = if (std.mem.lastIndexOfScalar(u8, win[self.start..p], self.delim)) |d| self.start + d + 1 else self.start;
         } else {
             upto = if (std.mem.lastIndexOfScalar(u8, win[self.start..], self.delim)) |d| self.start + d + 1 else self.start;
         }
         if (upto == self.start) return 0;
-        var n: usize = 0;
-        for (win[self.start..upto]) |byte| n += @intFromBool(byte == self.delim);
+        const n = mem.count(win[self.start..upto], self.delim);
         self.base += upto - self.start;
         self.start = upto;
         if (self.scanned < upto) self.scanned = upto;
         return n;
+    }
+};
+
+/// The concatenation of several files, read in fixed-size blocks (od, hexdump).
+pub const Concat = struct {
+    names: []const []const u8,
+    failed: usize = 0, // operands that could not be opened
+    fd: ?i32 = null,
+    pos: usize = 0,
+    end: usize = 0,
+    buf: [32768]u8 = undefined,
+
+    fn more(self: *Concat) bool {
+        while (true) {
+            if (self.fd == null) {
+                if (self.names.len == 0) return false;
+                const name = self.names[0];
+                self.names = self.names[1..];
+                if (std.mem.eql(u8, name, "-")) self.fd = 0 else {
+                    const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
+                    if (!u.ok(rc)) {
+                        u.errf("{s}: {s}: {s}\n", .{ u.applet_name, name, u.strerr(u.errno(rc)) });
+                        self.failed += 1;
+                        continue;
+                    }
+                    self.fd = @intCast(rc);
+                }
+            }
+            const rc = linux.read(self.fd.?, &self.buf, self.buf.len);
+            if (u.errno(rc) == .INTR) continue;
+            if (u.ok(rc) and rc > 0) {
+                self.pos = 0;
+                self.end = rc;
+                return true;
+            }
+            if (self.fd.? != 0) _ = linux.close(self.fd.?);
+            self.fd = null;
+        }
+    }
+    /// Discard up to `n` bytes; returns how many there were.
+    pub fn skip(self: *Concat, n: u64) u64 {
+        var left = n;
+        while (self.pos < self.end or self.more()) {
+            const k: usize = @intCast(@min(left, self.end - self.pos));
+            self.pos += k;
+            left -= k;
+            if (left == 0) break;
+        }
+        return n - left;
+    }
+    /// Fill `dst` as far as the input allows.
+    pub fn read(self: *Concat, dst: []u8) []u8 {
+        var len: usize = 0;
+        while (len < dst.len and (self.pos < self.end or self.more())) {
+            const k = @min(dst.len - len, self.end - self.pos);
+            @memcpy(dst[len..][0..k], self.buf[self.pos..][0..k]);
+            self.pos += k;
+            len += k;
+        }
+        return dst[0..len];
     }
 };

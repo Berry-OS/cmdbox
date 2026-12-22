@@ -95,9 +95,7 @@ pub const Url = struct {
         return std.fmt.allocPrint(u.alloc, "{s}://{s}{s}{s}", .{ scheme, self.authority, target, if (std.mem.endsWith(u8, location, "/") and !std.mem.endsWith(u8, target, "/")) "/" else "" });
     }
 };
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 pub fn percent(text: []const u8) ![]const u8 {
     var output = std.ArrayList(u8).empty;
     var i: usize = 0;
@@ -396,6 +394,10 @@ pub fn run(args: []const []const u8) u8 {
                 opts.no_proxy = true;
                 continue;
             }
+            if (same(arg, "--inet4-only") or same(arg, "--inet6-only")) {
+                Connection.family = if (arg[6] == '4') std.os.linux.AF.INET else std.os.linux.AF.INET6;
+                continue;
+            }
             if (same(arg, "--no-check-certificate")) {
                 opts.verify = false;
                 continue;
@@ -458,6 +460,8 @@ pub fn run(args: []const []const u8) u8 {
                 'v' => opts.verbose = true,
                 'c' => opts.offset = true,
                 'S' => opts.server_response = true,
+                '4' => Connection.family = std.os.linux.AF.INET,
+                '6' => Connection.family = std.os.linux.AF.INET6,
                 'n' => {
                     if (k + 1 == arg.len) return bad(arg);
                     k += 1;

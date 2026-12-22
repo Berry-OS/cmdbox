@@ -14,25 +14,11 @@ const c = @cImport({
     @cInclude("sched.h");
 });
 
-const HELP: u8 = 200;
-const VERSION: u8 = 201;
+const HELP = g.HELP;
 
-fn common(prog: []const u8, key: u8, usage: []const u8) ?u8 {
-    if (key == HELP) {
-        u.out(usage);
-        return 0;
-    }
-    if (key == VERSION) {
-        u.outf("{s} (cmdbox)\n", .{prog});
-        return 0;
-    }
-    return null;
-}
+const common = g.common;
 
-const hv = [_]g.Opt{
-    .{ .name = "help", .key = HELP },
-    .{ .name = "version", .key = VERSION },
-};
+const hv = g.help_version;
 
 // ===================== expr =====================
 const Val = union(enum) {
@@ -791,7 +777,7 @@ pub fn pidof(args: []const []const u8) u8 {
     const me: i64 = c.getpid();
     var procs = listProcs();
     // highest pid first (newest), like procps pidof
-    std.mem.sort(ProcInfo, procs[0..], {}, struct {
+    u.sort(ProcInfo, procs[0..], {}, struct {
         fn lt(_: void, a: ProcInfo, b: ProcInfo) bool {
             return a.pid > b.pid;
         }
@@ -984,7 +970,7 @@ fn pgrepCommon(args: []const []const u8, is_pkill: bool) u8 {
         u.outf("{d}\n", .{sel.len});
         return 0;
     }
-    std.mem.sort(ProcInfo, sel, {}, struct {
+    u.sort(ProcInfo, sel, {}, struct {
         fn lt(_: void, a: ProcInfo, b: ProcInfo) bool {
             return a.pid < b.pid;
         }

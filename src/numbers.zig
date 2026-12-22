@@ -8,9 +8,7 @@ const c = @cImport({
     @cInclude("stdlib.h");
     @cInclude("stdio.h");
 });
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 pub fn sleep(args: []const []const u8) u8 {
     if (args.len == 0) return bad("sleep");
     var total: f64 = 0;
@@ -64,6 +62,33 @@ fn decimal(text: []const u8) ?f64 {
     if (end == value.ptr or end[0] != 0 or !std.math.isFinite(number)) return null;
     return number;
 }
+/// "12" or "-3": plain decimal integers small enough to be exact in a double
+fn plainInt(text: []const u8) ?i64 {
+    const digits = if (std.mem.startsWith(u8, text, "-")) text[1..] else text;
+    if (digits.len == 0 or digits.len > 15) return null;
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return null;
+    const v = std.fmt.parseInt(i64, text, 10) catch return null;
+    return if (v == 0 and digits.len != text.len) null else v; // "-0" keeps its sign in a double
+}
+/// the common case, without a trip through printf for every number
+fn seqInt(first: i64, step: i64, last: f64, width: usize, separator: []const u8) void {
+    var o = u.Vec(u8).init(u.alloc);
+    const slack = @abs(@as(f64, @floatFromInt(step))) * 1e-12;
+    var v = first;
+    while (true) : (v += step) {
+        const f: f64 = @floatFromInt(v);
+        if (step > 0 and f > last + slack or step < 0 and f < last - slack) break;
+        if (v != first) o.pushSlice(separator);
+        if (v < 0) o.push('-');
+        u.putUint(&o, @abs(v), 10, width -| @intFromBool(v < 0), '0');
+        if (o.items.len >= 32 * 1024) {
+            u.out(o.items);
+            o.items.len = 0;
+        }
+    }
+    if (v != first) o.push('\n');
+    u.out(o.items);
+}
 pub fn seq(args: []const []const u8) u8 {
     var separator: []const u8 = "\n";
     var format: ?[]const u8 = null;
@@ -108,6 +133,12 @@ pub fn seq(args: []const []const u8) u8 {
         u.errf("seq: invalid Zero increment value: '{s}'\nTry 'seq --help' for more information.\n", .{step_text});
         return 1;
     }
+    if (format == null) if (plainInt(first_text)) |f| if (plainInt(step_text)) |by| if (@abs(last) < 1e15) {
+        seqInt(f, by, last, if (equal) @max(first_text.len, last_text.len) else 0, separator);
+        return 0;
+    };
+    const was = u.beginBuffer();
+    defer u.endBuffer(was);
     const digits = @max(precision(first_text), precision(step_text));
     var spec_buffer: [64]u8 = undefined;
     var spec: []const u8 = format orelse "%g";

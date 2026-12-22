@@ -7,6 +7,8 @@ const linux = std.os.linux;
 const u = @import("util.zig");
 const P = @import("sh_parse.zig");
 const regex = @import("regex.zig");
+const lc = @cImport(@cInclude("locale.h"));
+const wc = @cImport(@cInclude("wctype.h"));
 const c = @cImport({
     @cInclude("fnmatch.h");
     @cInclude("pwd.h");
@@ -24,6 +26,7 @@ const Arr = struct {
     assoc: bool = false,
     keys: u.Vec([]const u8),
     vals: u.Vec([]const u8),
+    table: []u32 = &.{}, // see arrSlot(); only for bigger associative arrays
 };
 const Var = struct {
     val: []const u8,
@@ -66,6 +69,8 @@ var optind_pos: usize = 0;
 
 // options
 var opt_e = false;
+var opt_E = false;
+var trap_err_depth: u32 = 0; // func_depth where the ERR trap was set
 var opt_u = false;
 var opt_f = false;
 var opt_x = false;
@@ -79,7 +84,7 @@ var pipestatus: [64]u8 = @splat(0);
 var pipestatus_n: usize = 1;
 var start_time: i64 = 0;
 
-const Flow = enum { none, break_, continue_, return_, exit_ };
+const Flow = enum { none, break_, continue_, return_, exit_, discard }; // discard: see fatal()
 var flow: Flow = .none;
 var flow_n: u32 = 0;
 
@@ -120,8 +125,68 @@ fn validName(s: []const u8) bool {
 
 fn copyVar(v: ?Var) ?Var {
     var c0 = v orelse return null;
-    if (c0.val.len > 0) c0.val = A.dupe(u8, c0.val) catch c0.val;
+    if (c0.arr) |from| {
+        const ar = newArr(from.assoc);
+        for (from.keys.items, from.vals.items) |k, x| {
+            ar.keys.push(own(k));
+            ar.vals.push(own(x));
+        }
+        if (from.table.len > 0) arrRehash(ar, from.table.len);
+        c0.arr = ar;
+        arrSync(&c0);
+    } else c0.val = own(c0.val);
     return c0;
+}
+
+// Ownership: a variable owns its value, or its array (then `val` aliases element 0); the
+// variable table owns its keys, pos_args its strings. All of it comes from A.
+fn own(text: []const u8) []const u8 {
+    return A.dupe(u8, text) catch @panic("oom");
+}
+fn freeArr(ar: *Arr) void {
+    for (ar.keys.items) |k| A.free(k);
+    for (ar.vals.items) |x| A.free(x);
+    ar.keys.deinit();
+    ar.vals.deinit();
+    A.free(ar.table);
+    A.destroy(ar);
+}
+fn freeVar(v: Var) void {
+    if (v.arr) |ar| freeArr(ar) else A.free(v.val);
+}
+/// Replace whatever `v` holds by the array `ar`.
+fn setArr(v: *Var, ar: *Arr) void {
+    freeVar(v.*);
+    v.arr = ar;
+    arrSync(v);
+}
+fn dropVar(name: []const u8) void {
+    const e = vars.fetchRemove(name);
+    u.unsetVar(name);
+    if (e) |kv| {
+        freeVar(kv.value);
+        A.free(kv.key);
+    }
+}
+/// Put back what copyVar() saved.
+fn restoreVar(name: []const u8, old: ?Var) void {
+    const v = old orelse return dropVar(name);
+    if (vars.getPtr(name)) |p| {
+        freeVar(p.*);
+        p.* = v;
+    } else vars.put(A, own(name), v) catch @panic("oom");
+}
+
+fn ownArgs(args: []const []const u8) u.Vec([]const u8) {
+    var list = u.Vec([]const u8).init(A);
+    for (args) |x| list.push(own(x));
+    return list;
+}
+/// Takes over `list`; the previous parameters are freed.
+fn setArgs(list: u.Vec([]const u8)) void {
+    for (pos_args.items) |x| A.free(x);
+    pos_args.deinit();
+    pos_args = list;
 }
 
 fn newArr(assoc: bool) *Arr {
@@ -130,49 +195,93 @@ fn newArr(assoc: bool) *Arr {
     return p;
 }
 
+/// Position of the first entry of an indexed array whose subscript is not below `n`.
+/// These are kept in numeric order, and mostly without gaps.
+fn arrLower(ar: *const Arr, n: i64) usize {
+    const keys = ar.keys.items;
+    var lo: usize = 0;
+    var hi = keys.len;
+    if (hi == 0 or arrIndex(keys[hi - 1]) < n) return hi;
+    if (n >= 0 and n < hi) {
+        const at: usize = @intCast(n);
+        if (arrIndex(keys[at]) == n) return at;
+    }
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (arrIndex(keys[mid]) < n) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+fn arrIndex(key: []const u8) i64 {
+    return std.fmt.parseInt(i64, key, 10) catch 0;
+}
+
+/// Open-addressing table of an associative array: position + 1 of each key, 0 = empty.
+fn arrSlot(ar: *const Arr, key: []const u8) *u32 {
+    const mask = ar.table.len - 1;
+    var h: usize = @truncate(std.hash.Wyhash.hash(0, key));
+    while (true) : (h += 1) {
+        const slot = &ar.table[h & mask];
+        if (slot.* == 0 or std.mem.eql(u8, ar.keys.items[slot.* - 1], key)) return slot;
+    }
+}
+fn arrRehash(ar: *Arr, size: usize) void {
+    if (ar.table.len != size) {
+        A.free(ar.table);
+        ar.table = A.alloc(u32, size) catch @panic("oom");
+    }
+    @memset(ar.table, 0);
+    for (ar.keys.items, 1..) |k, at| arrSlot(ar, k).* = @intCast(at);
+}
+
 fn arrFind(ar: *const Arr, key: []const u8) ?usize {
+    if (ar.table.len > 0) {
+        const at = arrSlot(ar, key).*;
+        return if (at == 0) null else at - 1;
+    }
+    if (!ar.assoc) {
+        const at = arrLower(ar, arrIndex(key));
+        return if (at < ar.keys.items.len and std.mem.eql(u8, ar.keys.items[at], key)) at else null;
+    }
     for (ar.keys.items, 0..) |k, i| if (std.mem.eql(u8, k, key)) return i;
     return null;
 }
 
 fn arrPut(ar: *Arr, key: []const u8, val: []const u8) void {
-    const v = A.dupe(u8, val) catch return;
+    const v = own(val);
     if (arrFind(ar, key)) |i| {
+        A.free(ar.vals.items[i]);
         ar.vals.items[i] = v;
         return;
     }
-    const k = A.dupe(u8, key) catch return;
-    ar.keys.push(k);
+    const n = ar.keys.items.len;
+    const at = if (ar.assoc) n else arrLower(ar, arrIndex(key));
+    ar.keys.push(own(key));
     ar.vals.push(v);
-    if (ar.assoc) return;
-    // keep indexed arrays in numeric order
-    const kn = std.fmt.parseInt(i64, key, 10) catch 0;
-    var j = ar.keys.items.len - 1;
-    while (j > 0) : (j -= 1) {
-        const prev = std.fmt.parseInt(i64, ar.keys.items[j - 1], 10) catch 0;
-        if (prev <= kn) break;
-        std.mem.swap([]const u8, &ar.keys.items[j], &ar.keys.items[j - 1]);
-        std.mem.swap([]const u8, &ar.vals.items[j], &ar.vals.items[j - 1]);
-    }
+    for ([_][][]const u8{ ar.keys.items, ar.vals.items }) |list| if (at < n) {
+        const last = list[n];
+        std.mem.copyBackwards([]const u8, list[at + 1 ..], list[at..n]);
+        list[at] = last;
+    };
+    if (!ar.assoc or n < 15) return;
+    if (2 * (n + 1) > ar.table.len) arrRehash(ar, @max(64, 2 * ar.table.len)) else arrSlot(ar, key).* = @intCast(n + 1);
 }
 
 fn arrDel(ar: *Arr, key: []const u8) void {
     const i = arrFind(ar, key) orelse return;
-    var j = i;
-    while (j + 1 < ar.keys.items.len) : (j += 1) {
-        ar.keys.items[j] = ar.keys.items[j + 1];
-        ar.vals.items[j] = ar.vals.items[j + 1];
+    A.free(ar.keys.items[i]);
+    A.free(ar.vals.items[i]);
+    for ([_]*u.Vec([]const u8){ &ar.keys, &ar.vals }) |list| {
+        std.mem.copyForwards([]const u8, list.items[i..], list.items[i + 1 ..]);
+        list.pop();
     }
-    ar.keys.pop();
-    ar.vals.pop();
+    if (ar.table.len > 0) arrRehash(ar, ar.table.len);
 }
 
 fn arrNext(ar: *const Arr) i64 {
+    if (!ar.assoc) return if (ar.keys.items.len == 0) 0 else arrIndex(ar.keys.items[ar.keys.items.len - 1]) + 1;
     var m: i64 = -1;
-    for (ar.keys.items) |k| {
-        const n = std.fmt.parseInt(i64, k, 10) catch 0;
-        if (n > m) m = n;
-    }
+    for (ar.keys.items) |k| m = @max(m, arrIndex(k));
     return m + 1;
 }
 
@@ -200,7 +309,10 @@ fn getOrCreateVar(name: []const u8) ?*Var {
 
 fn subKey(a: std.mem.Allocator, ar: ?*const Arr, sub: []const u8) ?[]const u8 {
     if (ar != null and ar.?.assoc) return wordText(a, sub, false) catch null;
-    var n = arithText(a, sub) orelse return null;
+    var n = arithText(a, sub) orelse {
+        discard("{s}: bad array subscript", .{sub}) catch {};
+        return null;
+    };
     if (n < 0) {
         n += if (ar) |x| arrNext(x) else 1;
         if (n < 0) {
@@ -231,23 +343,34 @@ fn lookupElem(a: std.mem.Allocator, name0: []const u8, sub: []const u8) ?[]const
     return if (n == 0) v.val else null;
 }
 
-fn setElem(a: std.mem.Allocator, name0: []const u8, sub: []const u8, val: []const u8, append: bool) bool {
-    const name = resolveRef(name0);
+/// The variable `name` (already resolved) as an array that can be written to.
+fn elemTarget(name: []const u8) ?*Var {
     if (!validName(name)) {
         u.errf("sh: `{s}': not a valid identifier\n", .{name});
-        return false;
+        return null;
     }
     const existed = vars.contains(name);
-    const v = getOrCreateVar(name) orelse return false;
+    const v = getOrCreateVar(name) orelse return null;
     if (v.readonly) {
         u.errf("sh: {s}: is read only\n", .{name});
-        return false;
+        return null;
     }
     if (v.arr == null) {
         const ar0 = newArr(false);
         if (existed) arrPut(ar0, "0", v.val);
-        v.arr = ar0;
+        setArr(v, ar0);
     }
+    return v;
+}
+
+/// lookupElem() for expansions: a subscript that cannot be evaluated is an error.
+fn elemText(a: std.mem.Allocator, name: []const u8, sub: []const u8) ShErr!?[]const u8 {
+    return lookupElem(a, name, sub) orelse if (flow != .none) error.Abort else null;
+}
+
+fn setElem(a: std.mem.Allocator, name0: []const u8, sub: []const u8, val: []const u8, append: bool) bool {
+    const name = resolveRef(name0);
+    const v = (elemTarget(name) orelse return false).*;
     const ar = v.arr.?;
     const k = subKey(a, ar, sub) orelse return false;
     var nv = val;
@@ -257,8 +380,9 @@ fn setElem(a: std.mem.Allocator, name0: []const u8, sub: []const u8, val: []cons
             nv = fmtU(a, (arithText(a, cur) orelse 0) +% (arithText(a, val) orelse 0));
         } else nv = std.fmt.allocPrint(a, "{s}{s}", .{ cur, val }) catch return false;
     }
-    arrPut(ar, k, caseAttr(a, v.*, nv));
-    arrSync(v);
+    arrPut(ar, k, caseAttr(a, v, nv));
+    // looked up again: evaluating the subscript or the value may have created variables
+    arrSync(vars.getPtr(name).?);
     return true;
 }
 
@@ -302,7 +426,7 @@ fn assignArray(a: std.mem.Allocator, name0: []const u8, body: []const u8, append
     if (append and v.arr != null) ar = v.arr.? else {
         ar = newArr(assoc);
         if (append and v.val.len > 0) arrPut(ar, "0", v.val);
-        v.arr = ar;
+        setArr(v, ar);
     }
     var cursor: i64 = arrNext(ar);
     for (splitArrayWords(a, body)) |w| {
@@ -376,16 +500,20 @@ fn getVar(name0: []const u8) ?[]const u8 {
 fn setVar(name0: []const u8, value0: []const u8) bool {
     const name = resolveRef(name0);
     var value = value0;
+    var arena = takeArena();
+    defer giveArena(&arena);
     if (vars.get(name)) |ev| if (ev.integer or ev.upper or ev.lower) {
-        value = caseAttr(A, ev, value0);
+        value = caseAttr(arena.allocator(), ev, value0);
     };
     const val = A.dupe(u8, value) catch return false;
     if (vars.getPtr(name)) |p| {
         if (p.readonly) {
+            A.free(val);
             u.errf("sh: {s}: is read only\n", .{name});
             return false;
         }
         if (p.arr) |ar| {
+            defer A.free(val);
             arrPut(ar, "0", val);
             arrSync(p);
             return true;
@@ -412,8 +540,7 @@ fn unsetVar(name: []const u8) bool {
             u.errf("sh: {s}: is read only\n", .{name});
             return false;
         }
-        _ = vars.remove(name);
-        u.unsetVar(name);
+        dropVar(name);
     }
     return true;
 }
@@ -483,17 +610,11 @@ fn lookup(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, name, "BASHPID")) return fmtU(a, c.getpid());
         if (std.mem.eql(u8, name, "PIPESTATUS")) return fmtU(a, pipestatus[0]);
         if (std.mem.eql(u8, name, "FUNCNAME")) return if (func_names.items.len > 0) func_names.items[func_names.items.len - 1] else null;
-        if (std.mem.eql(u8, name, "SECONDS")) return fmtU(a, nowSecs() - start_time);
-        if (std.mem.eql(u8, name, "EPOCHSECONDS")) return fmtU(a, nowSecs());
+        if (std.mem.eql(u8, name, "SECONDS")) return fmtU(a, u.nowSecs() - start_time);
+        if (std.mem.eql(u8, name, "EPOCHSECONDS")) return fmtU(a, u.nowSecs());
         if (std.mem.eql(u8, name, "OSTYPE")) return "linux-gnu";
     }
     return null;
-}
-
-fn nowSecs() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &ts);
-    return @intCast(ts.sec);
 }
 
 fn ifsValue() []const u8 {
@@ -576,24 +697,33 @@ fn homeOf(user: []const u8) ?[]const u8 {
     return null;
 }
 
-var cmd_mode = false;
+var cmd_mode = false; // sh -c: errors that end it give 127 (in a subshell 1, as in bash)
 fn fatalCode() u8 {
     return if (cmd_mode and !opt_e) 127 else 1;
 }
 
+/// An error in an expansion ends a script (as POSIX asks and `bash --posix` does) or a subshell;
+/// an interactive shell only gives up the rest of the line, see runText().
 fn fatal(status0: u8, comptime fmt: []const u8, args: anytype) ShErr {
-    u.errf("sh: " ++ fmt ++ "\n", args);
-    const status: u8 = if (status0 == 127) fatalCode() else status0;
-    last_status = status;
-    if (!interactive) {
-        flow = .exit_;
-        flow_n = status;
+    if (flow == .none) u.errf("sh: " ++ fmt ++ "\n", args); // else already reported
+    giveUp(if (status0 == 127) fatalCode() else status0);
+    return error.Abort;
+}
+/// The same for what POSIX does not know (array subscripts, ${v:offset:length}): bash gives up
+/// only the line in a script too.
+fn discard(comptime fmt: []const u8, args: anytype) ShErr {
+    if (flow == .none) {
+        u.errf("sh: " ++ fmt ++ "\n", args);
+        giveUp(1);
+        if (!in_subshell) flow = .discard;
     }
     return error.Abort;
 }
-
-fn quotedName(s: []const u8) bool {
-    return s.len > 0;
+fn giveUp(status: u8) void {
+    if (flow != .none) return;
+    last_status = status;
+    flow = if (interactive and !in_subshell) .discard else .exit_;
+    flow_n = status;
 }
 
 fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!void {
@@ -800,7 +930,7 @@ fn expandDollar(e: *Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
                     }
                     var ub: [4]u8 = undefined;
                     const l = std.unicode.utf8Encode(@intCast(v), &ub) catch 0;
-                    for (ub[0..l]) |b| o.push(b);
+                    o.pushSlice(ub[0..l]);
                 },
                 '0'...'7' => {
                     var v: u32 = ec - '0';
@@ -936,7 +1066,7 @@ fn addParam(e: *Exp, name: []const u8, dq: bool, dq_added: *bool, saw_at_zero: *
             var o = u.Vec(u8).init(e.a);
             for (params, 0..) |p, idx| {
                 if (idx > 0 and ifs.len > 0) o.push(ifs[0]);
-                for (p) |ch| o.push(ch);
+                o.pushSlice(p);
             }
             e.addQ(o.items, true);
             dq_added.* = true;
@@ -997,14 +1127,25 @@ fn hasExt(pat: []const u8) bool {
     return false;
 }
 
+fn posixMatch(pat: []const u8, text: []const u8) bool {
+    _ = isWide(pat) or isWide(text); // follow the locale
+    var stack = std.heap.stackFallback(1024, A);
+    const a = stack.get();
+    const p = a.dupeZ(u8, pat) catch return false;
+    defer a.free(p);
+    const t = a.dupeZ(u8, text) catch return false;
+    defer a.free(t);
+    return c.fnmatch(p.ptr, t.ptr, 0) == 0;
+}
+
 fn fnmAlwaysExt(pat: []const u8, text: []const u8) bool {
     if (hasExt(pat)) return extMatch(pat, text);
-    return c.fnmatch(u.zstr(pat).ptr, u.zstr(text).ptr, 0) == 0;
+    return posixMatch(pat, text);
 }
 
 fn fnm(pat: []const u8, text: []const u8) bool {
     if (sh_extglob and hasExt(pat)) return extMatch(pat, text);
-    return c.fnmatch(u.zstr(pat).ptr, u.zstr(text).ptr, 0) == 0;
+    return posixMatch(pat, text);
 }
 
 fn extClose(pat: []const u8, open: usize) ?usize {
@@ -1183,42 +1324,87 @@ fn extMatch(pat: []const u8, text: []const u8) bool {
     return emRec(pat, 0, text, 0);
 }
 
+/// Is `val` to be taken as UTF-8? (not worth asking for plain ASCII)
+fn isWide(val: []const u8) bool {
+    for (val) |b| if (b >= 0x80) return utf8Vars();
+    return false;
+}
+/// Bytes in the character at `at`; an invalid byte is one of its own.
+fn charLen(val: []const u8, at: usize, wide: bool) usize {
+    if (!wide or val[at] < 0x80) return 1;
+    const n = std.unicode.utf8ByteSequenceLength(val[at]) catch return 1;
+    if (at + n > val.len) return 1;
+    return if (std.unicode.utf8ValidateSlice(val[at..][0..n])) n else 1;
+}
+/// Does a character start (or the text end) at `at`?
+fn charEdge(val: []const u8, at: usize, wide: bool) bool {
+    if (!wide or at == val.len or val[at] & 0xC0 != 0x80) return true;
+    for (1..@min(at, 3) + 1) |back| {
+        if (val[at - back] & 0xC0 != 0x80) return charLen(val, at - back, wide) <= back;
+    }
+    return true;
+}
+fn charCount(val: []const u8) usize {
+    if (!isWide(val)) return val.len;
+    var n: usize = 0;
+    var at: usize = 0;
+    while (at < val.len) : (n += 1) at += charLen(val, at, true);
+    return n;
+}
+
 fn removePrefix(val: []const u8, pat: []const u8, longest: bool) []const u8 {
+    const wide = isWide(val);
     if (longest) {
         var k: usize = val.len + 1;
         while (k > 0) {
             k -= 1;
-            if (fnm(pat, val[0..k])) return val[k..];
+            if (charEdge(val, k, wide) and fnm(pat, val[0..k])) return val[k..];
         }
     } else {
         var k: usize = 0;
-        while (k <= val.len) : (k += 1) if (fnm(pat, val[0..k])) return val[k..];
+        while (k <= val.len) : (k += 1) if (charEdge(val, k, wide) and fnm(pat, val[0..k])) return val[k..];
     }
     return val;
 }
 
 fn removeSuffix(val: []const u8, pat: []const u8, longest: bool) []const u8 {
+    const wide = isWide(val);
     if (longest) {
         var k: usize = 0;
-        while (k <= val.len) : (k += 1) if (fnm(pat, val[k..])) return val[0..k];
+        while (k <= val.len) : (k += 1) if (charEdge(val, k, wide) and fnm(pat, val[k..])) return val[0..k];
     } else {
         var k: usize = val.len + 1;
         while (k > 0) {
             k -= 1;
-            if (fnm(pat, val[k..])) return val[0..k];
+            if (charEdge(val, k, wide) and fnm(pat, val[k..])) return val[0..k];
         }
     }
     return val;
 }
 
 fn caseChange(a: std.mem.Allocator, val: []const u8, upper: bool, all: bool, pat: []const u8) []const u8 {
-    const b = a.dupe(u8, val) catch return val;
-    for (b, 0..) |*ch, i| {
-        if (!all and i > 0) break;
-        if (pat.len > 0 and !fnm(pat, b[i .. i + 1])) continue;
-        ch.* = if (upper) std.ascii.toUpper(ch.*) else std.ascii.toLower(ch.*);
+    const wide = isWide(val);
+    var o = u.Vec(u8).init(a);
+    o.reserveExact(val.len);
+    var at: usize = 0;
+    while (at < val.len) {
+        const ch = val[at..][0..charLen(val, at, wide)];
+        at += ch.len;
+        if (pat.len > 0 and !fnm(pat, ch)) {
+            o.pushSlice(ch);
+        } else if (ch.len == 1) {
+            o.push(if (upper) std.ascii.toUpper(ch[0]) else std.ascii.toLower(ch[0]));
+        } else {
+            const code = std.unicode.utf8Decode(ch) catch unreachable;
+            const new: u32 = if (upper) wc.towupper(code) else wc.towlower(code);
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(@intCast(new), &buf) catch 0;
+            o.pushSlice(if (n > 0) buf[0..n] else ch);
+        }
+        if (!all) break;
     }
-    return b;
+    o.pushSlice(val[at..]);
+    return o.items;
 }
 
 /// value transformations that work on one string: # % / ^ , @
@@ -1249,12 +1435,14 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
             const pat = try patternFrom(a, if (slash) |sl| w[0..sl] else w, false);
             const rep_s = try wordText(a, if (slash) |sl| w[sl + 1 ..] else "", dq);
             if (pat.len == 0) return val;
+            if (val.len == 0) return if (fnm(pat, "")) rep_s else val;
             var o = u.Vec(u8).init(a);
+            const wide = isWide(val);
             if (anchor == '#') {
                 var l: usize = val.len + 1;
                 while (l > 0) {
                     l -= 1;
-                    if (l > 0 and fnm(pat, val[0..l])) {
+                    if (l > 0 and charEdge(val, l, wide) and fnm(pat, val[0..l])) {
                         o.pushSlice(rep_s);
                         o.pushSlice(val[l..]);
                         return o.items;
@@ -1265,7 +1453,7 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
             if (anchor == '%') {
                 var st: usize = 0;
                 while (st < val.len) : (st += 1) {
-                    if (fnm(pat, val[st..])) {
+                    if (charEdge(val, st, wide) and fnm(pat, val[st..])) {
                         o.pushSlice(val[0..st]);
                         o.pushSlice(rep_s);
                         return o.items;
@@ -1279,7 +1467,7 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
                 var l: usize = val.len - idx + 1;
                 while (l > 0) {
                     l -= 1;
-                    if (l > 0 and fnm(pat, val[idx .. idx + l])) {
+                    if (l > 0 and charEdge(val, idx + l, wide) and fnm(pat, val[idx .. idx + l])) {
                         matched = l;
                         break;
                     }
@@ -1292,8 +1480,9 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
                         break;
                     }
                 } else {
-                    if (idx < val.len) o.push(val[idx]);
-                    idx += 1;
+                    const n = if (idx < val.len) charLen(val, idx, wide) else 1;
+                    if (idx < val.len) o.pushSlice(val[idx..][0..n]);
+                    idx += n;
                 }
             }
             return o.items;
@@ -1372,15 +1561,44 @@ fn arrayValues(a: std.mem.Allocator, name0: []const u8) []const []const u8 {
         return vals.items;
     }
     if (name.len == 1 and (name[0] == '@' or name[0] == '*')) {
-        for (pos_args.items) |x| vals.push(x);
+        vals.pushSlice(pos_args.items);
         return vals.items;
     }
     if (vars.get(name)) |v| {
         if (v.arr) |ar| {
-            for (ar.vals.items) |x| vals.push(x);
+            vals.pushSlice(ar.vals.items);
         } else vals.push(v.val);
     }
     return vals.items;
+}
+
+/// The offset or length in ${v:offset:length}.
+fn sliceNumber(a: std.mem.Allocator, text: []const u8, dq: bool) ShErr!i64 {
+    return evalArith(a, std.mem.trim(u8, try wordText(a, text, dq), " ")) catch return discard("arithmetic expression error", .{});
+}
+/// ${v:offset[:length]} of a string; `rest` is what follows the first colon.
+fn substring(a: std.mem.Allocator, val: []const u8, rest: []const u8, dq: bool) ShErr![]const u8 {
+    const n: i64 = @intCast(charCount(val));
+    const sc = std.mem.indexOfScalar(u8, rest, ':');
+    var off = try sliceNumber(a, if (sc) |s| rest[0..s] else rest, dq);
+    if (off < 0) off +|= n;
+    if (off < 0 or off > n) return "";
+    var end = n;
+    if (sc) |s| {
+        const l = try sliceNumber(a, rest[s + 1 ..], dq);
+        end = if (l < 0) n +| l else @min(n, off +| l);
+        if (end < off) return discard("{s}: substring expression < 0", .{std.mem.trim(u8, rest[s + 1 ..], " ")});
+    }
+    if (n == val.len) return val[@intCast(off)..@intCast(end)];
+    var edge = [2]usize{ 0, 0 }; // characters to bytes
+    var at: usize = 0;
+    var k: i64 = 0;
+    while (k < end) : (k += 1) {
+        at += charLen(val, at, true);
+        if (k + 1 == off) edge[0] = at;
+    }
+    edge[1] = at;
+    return val[edge[0]..edge[1]];
 }
 
 fn expandArrayAll(e: *Exp, name: []const u8, star: bool, b: []const u8, dq: bool, dq_added: *bool, saw_at_zero: *bool) ShErr!void {
@@ -1391,30 +1609,29 @@ fn expandArrayAll(e: *Exp, name: []const u8, star: bool, b: []const u8, dq: bool
     }
     if (b[0] == ':' and !(b.len > 1 and std.mem.indexOfScalar(u8, "-+=?", b[1]) != null)) {
         const positional = name.len == 1 and (name[0] == '@' or name[0] == '*');
+        const special = std.mem.eql(u8, name, "FUNCNAME") or std.mem.eql(u8, name, "PIPESTATUS");
+        const v = if (positional or special) null else vars.get(name);
+        const arr = if (v) |x| x.arr else null;
+        // a plain variable: ${x[@]:1:2} is ${x:1:2}
+        if (v != null and arr == null) return addParamVal(e, try substring(e.a, v.?.val, b[1..], dq), dq, dq_added);
         const rest = b[1..];
         const sc = std.mem.indexOfScalar(u8, rest, ':');
-        const off_s = std.mem.trim(u8, try wordText(e.a, if (sc) |x| rest[0..x] else rest, dq), " ");
-        var off: i64 = evalArith(e.a, off_s) catch return fatal(127, "arithmetic expression error", .{});
+        var off = try sliceNumber(e.a, if (sc) |x| rest[0..x] else rest, dq);
         var list = u.Vec([]const u8).init(e.a);
-        if (positional and off == 0) list.push(arg0);
-        for (vals) |x| list.push(x);
+        if (positional) list.push(arg0);
+        list.pushSlice(vals);
         const n: i64 = @intCast(list.items.len);
-        if (positional and off > 0) off -= 1 else if (positional and off == 0) off = 0;
-        if (off < 0) off += n;
-        if (off < 0 or off > n) {
-            emitList(e, &.{}, star, dq, dq_added, saw_at_zero);
-            return;
-        }
+        const indexed = if (arr) |ar| !ar.assoc else false;
+        // the offset is a subscript, not a position; associative arrays count from 1
+        if (off < 0) off +|= if (indexed) arrNext(arr.?) else if (arr != null) n + 1 else n;
+        const start: i64 = if (off < 0) n else if (indexed) @intCast(arrLower(arr.?, off)) else @min(n, if (arr != null) @max(off - 1, 0) else off);
         var end = n;
         if (sc) |x| {
-            const len_s = std.mem.trim(u8, try wordText(e.a, rest[x + 1 ..], dq), " ");
-            const l = evalArith(e.a, len_s) catch return fatal(127, "arithmetic expression error", .{});
-            if (l < 0) {
-                end = n + l;
-                if (end < off) return fatal(127, "{s}: substring expression < 0", .{len_s});
-            } else end = @min(n, off + l);
+            const l = try sliceNumber(e.a, rest[x + 1 ..], dq);
+            if (l < 0) return discard("{s}: substring expression < 0", .{std.mem.trim(u8, rest[x + 1 ..], " ")});
+            end = @min(n, start +| l);
         }
-        emitList(e, list.items[@intCast(off)..@intCast(end)], star, dq, dq_added, saw_at_zero);
+        emitList(e, list.items[@intCast(start)..@intCast(end)], star, dq, dq_added, saw_at_zero);
         return;
     }
     {
@@ -1492,8 +1709,8 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
                 dq_added.* = true;
                 return;
             }
-            const ev = lookupElem(e.a, ss.name, ss.sub) orelse "";
-            const s2 = fmtU(e.a, std.unicode.utf8CountCodepoints(ev) catch ev.len);
+            const ev = try elemText(e.a, ss.name, ss.sub) orelse "";
+            const s2 = fmtU(e.a, charCount(ev));
             if (dq) e.addQ(s2, true) else e.addSplit(s2);
             dq_added.* = true;
             return;
@@ -1502,7 +1719,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
         if (v == null and opt_u) return fatal(127, "{s}: parameter not set", .{nm});
         // length in characters (UTF-8 aware)
         const val = v orelse "";
-        const len = std.unicode.utf8CountCodepoints(val) catch val.len;
+        const len = charCount(val);
         const s = fmtU(e.a, len);
         if (dq) e.addQ(s, true) else e.addSplit(s);
         dq_added.* = true;
@@ -1516,7 +1733,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
                 var keys = u.Vec([]const u8).init(e.a);
                 if (vars.get(ss.name)) |v| {
                     if (v.arr) |ar| {
-                        for (ar.keys.items) |x| keys.push(x);
+                        keys.pushSlice(ar.keys.items);
                     } else keys.push("0");
                 }
                 emitList(e, keys.items, ss.sub[0] == '*', dq, dq_added, saw_at_zero);
@@ -1527,11 +1744,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
             var names = u.Vec([]const u8).init(e.a);
             var it = vars.iterator();
             while (it.next()) |en| if (std.mem.startsWith(u8, en.key_ptr.*, nm[0 .. nm.len - 1])) names.push(en.key_ptr.*);
-            std.mem.sort([]const u8, names.items, {}, struct {
-                fn lt(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.lt);
+            u.sort([]const u8, names.items, {}, u.lessText);
             emitList(e, names.items, nm[nm.len - 1] == '*', dq, dq_added, saw_at_zero);
             return;
         }
@@ -1542,7 +1755,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
             const target = lookup(e.a, nm);
             if (target == null and opt_u) return fatal(127, "{s}: parameter not set", .{nm});
             const tn = target orelse "";
-            const tv = if (splitSubscript(tn)) |ts| lookupElem(e.a, ts.name, ts.sub) else lookup(e.a, tn);
+            const tv = if (splitSubscript(tn)) |ts| try elemText(e.a, ts.name, ts.sub) else lookup(e.a, tn);
             return addParamVal(e, tv orelse "", dq, dq_added);
         }
     }
@@ -1568,7 +1781,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
     }
     if (b.len == 0) {
         if (sub) |sv| {
-            const ev = lookupElem(e.a, name, sv);
+            const ev = try elemText(e.a, name, sv);
             if (ev == null and opt_u) return fatal(127, "{s}[{s}]: unbound variable", .{ name, sv });
             return addParamVal(e, ev orelse "", dq, dq_added);
         }
@@ -1585,7 +1798,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
         word = b[2..];
     } else word = b[1..];
 
-    const v = if (sub) |sv| lookupElem(e.a, name, sv) else lookup(e.a, name);
+    const v = if (sub) |sv| try elemText(e.a, name, sv) else lookup(e.a, name);
     const is_null = v == null or (colon and v.?.len == 0);
 
     switch (op) {
@@ -1602,7 +1815,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
                 '=' => {
                     if (is_null) {
                         const w = try wordText(e.a, word, dq);
-                        if (!validName(name) or !setVar(name, w)) return fatal(127, "{s}: cannot assign", .{name});
+                        if (!validName(name) or !setVar(name, w)) return if (opt_e) fatal(127, "{s}: cannot assign", .{name}) else discard("{s}: cannot assign", .{name});
                         return addParamVal(e, w, dq, dq_added);
                     }
                     return addParamVal(e, v.?, dq, dq_added);
@@ -1624,24 +1837,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
         },
         else => {
             if (colon) {
-                // ${v:offset[:length]}
-                const val = v orelse "";
-                const rest = b[1..];
-                const sc = std.mem.indexOfScalar(u8, rest, ':');
-                const off_s = std.mem.trim(u8, try wordText(e.a, if (sc) |s| rest[0..s] else rest, dq), " ");
-                var off: i64 = evalArith(e.a, off_s) catch return fatal(127, "arithmetic expression error", .{});
-                if (off < 0) off += @intCast(val.len);
-                if (off < 0) off = 0;
-                if (off > val.len) off = @intCast(val.len);
-                var end: i64 = @intCast(val.len);
-                if (sc) |s| {
-                    const len_s = std.mem.trim(u8, try wordText(e.a, rest[s + 1 ..], dq), " ");
-                    const l = evalArith(e.a, len_s) catch return fatal(127, "arithmetic expression error", .{});
-                    end = if (l < 0) @as(i64, @intCast(val.len)) + l else off + l;
-                    if (end > val.len) end = @intCast(val.len);
-                    if (end < off) end = off;
-                }
-                return addParamVal(e, val[@intCast(off)..@intCast(end)], dq, dq_added);
+                return addParamVal(e, try substring(e.a, v orelse "", b[1..], dq), dq, dq_added);
             }
             return fatal(127, "bad substitution", .{});
         },
@@ -1753,12 +1949,8 @@ fn globExpand(a: std.mem.Allocator, f: Field, out: *u.Vec([]const u8)) void {
         out.push(unquoteField(a, f));
         return;
     }
-    std.mem.sort([]const u8, res.items, {}, struct {
-        fn lt(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lt);
-    for (res.items) |r| out.push(r);
+    u.sort([]const u8, res.items, {}, u.lessText);
+    out.pushSlice(res.items);
 }
 
 fn unquoteField(a: std.mem.Allocator, f: Field) []const u8 {
@@ -1997,6 +2189,69 @@ const AP = struct {
     s: []const u8,
     i: usize = 0,
     a: std.mem.Allocator,
+    dead: u32 = 0, // > 0: inside an operand that && || ?: do not evaluate, only parse
+
+    /// A variable or an array element.
+    const Ref = struct { name: []const u8, sub: ?[]const u8 = null };
+
+    /// Parse NAME or NAME[SUBSCRIPT]; null if there is none here.
+    fn ref(self: *AP) ArithErr!?Ref {
+        self.skip();
+        const start = self.i;
+        if (start >= self.s.len or !(std.ascii.isAlphabetic(self.s[start]) or self.s[start] == '_')) return null;
+        while (self.i < self.s.len and isNameChar(self.s[self.i])) self.i += 1;
+        var r = Ref{ .name = self.s[start..self.i] };
+        if (self.i < self.s.len and self.s[self.i] == '[') {
+            const from = self.i + 1;
+            var depth: usize = 0;
+            while (self.i < self.s.len) : (self.i += 1) {
+                if (self.s[self.i] == '[') depth += 1 else if (self.s[self.i] == ']') {
+                    depth -= 1;
+                    if (depth == 0) break;
+                }
+            }
+            if (self.i >= self.s.len) return error.ArithError;
+            r.sub = self.s[from..self.i];
+            self.i += 1;
+        }
+        return r;
+    }
+    /// The key a subscript stands for. Evaluates it, so call this once per access.
+    fn elemKey(self: *AP, r: Ref) ArithErr!?[]const u8 {
+        const v = vars.get(resolveRef(r.name));
+        return subKey(self.a, if (v) |x| x.arr else null, r.sub.?) orelse if (flow != .none) error.ArithError else null;
+    }
+    fn load(self: *AP, r: Ref, key: []const u8) ArithErr!i64 {
+        if (r.sub == null) return self.varValue(r.name);
+        const v = vars.get(resolveRef(r.name)) orelse return 0;
+        const ar = v.arr orelse return if (std.mem.eql(u8, key, "0")) self.number(v.val) else 0;
+        return self.number(if (arrFind(ar, key)) |at| ar.vals.items[at] else "");
+    }
+    fn store(self: *AP, r: Ref, key: []const u8, value: i64) ArithErr!void {
+        const text = fmtU(self.a, value);
+        if (r.sub == null) return if (setVar(r.name, text)) {} else error.ArithError;
+        const v = elemTarget(resolveRef(r.name)) orelse return error.ArithError;
+        arrPut(v.arr.?, key, caseAttr(self.a, v.*, text));
+        arrSync(v);
+    }
+    /// ++ and --; returns the old value.
+    fn step(self: *AP, r: Ref, op: u8) ArithErr!i64 {
+        if (self.dead > 0) return 0;
+        const key = if (r.sub == null) "" else try self.elemKey(r) orelse return 0;
+        const old = try self.load(r, key);
+        try self.store(r, key, if (op == '+') old +% 1 else old -% 1);
+        return old;
+    }
+    /// The number a variable's text stands for; it may itself be an expression.
+    fn number(self: *AP, text: []const u8) ArithErr!i64 {
+        const t = std.mem.trim(u8, text, " \t");
+        if (t.len == 0) return 0;
+        // a copy: evaluating it could assign to the very variable that holds it
+        return parseNum(t) orelse evalArith(self.a, self.a.dupe(u8, t) catch return error.ArithError);
+    }
+    fn apply(self: *AP, op: []const u8, l: i64, r: i64) ArithErr!i64 {
+        return if (self.dead > 0) 0 else applyOp(op, l, r);
+    }
 
     fn skip(self: *AP) void {
         while (self.i < self.s.len and (self.s[self.i] == ' ' or self.s[self.i] == '\t' or self.s[self.i] == '\n')) self.i += 1;
@@ -2018,12 +2273,7 @@ const AP = struct {
             }
             return 0;
         };
-        const t = std.mem.trim(u8, v, " \t");
-        if (t.len == 0) return 0;
-        return parseNum(t) orelse blk: {
-            // value may itself be an expression
-            break :blk evalArith(self.a, t) catch return error.ArithError;
-        };
+        return self.number(v);
     }
 
     fn expr(self: *AP) ArithErr!i64 {
@@ -2041,45 +2291,28 @@ const AP = struct {
     fn assign(self: *AP) ArithErr!i64 {
         self.skip();
         const save = self.i;
-        if (self.i < self.s.len and (std.ascii.isAlphabetic(self.s[self.i]) or self.s[self.i] == '_')) {
-            var j = self.i;
-            while (j < self.s.len and isNameChar(self.s[j])) j += 1;
-            const name = self.s[self.i..j];
-            self.i = j;
-            var subtxt: ?[]const u8 = null;
-            if (self.i < self.s.len and self.s[self.i] == '[') {
-                var depth: usize = 0;
-                var q = self.i;
-                while (q < self.s.len) : (q += 1) {
-                    if (self.s[q] == '[') depth += 1 else if (self.s[q] == ']') {
-                        depth -= 1;
-                        if (depth == 0) break;
-                    }
-                }
-                if (q >= self.s.len) return error.ArithError;
-                subtxt = self.s[self.i + 1 .. q];
-                self.i = q + 1;
-            }
+        if (try self.ref()) |r| {
             self.skip();
             const aops = [_][]const u8{ "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=", "=" };
             for (aops) |op| {
-                if (std.mem.startsWith(u8, self.s[self.i..], op)) {
-                    if (std.mem.eql(u8, op, "=") and self.i + 1 < self.s.len and self.s[self.i + 1] == '=') break;
-                    self.i += op.len;
-                    const rhs = try self.assign();
-                    var nv = rhs;
-                    if (!std.mem.eql(u8, op, "=")) {
-                        var cur: i64 = 0;
-                        if (subtxt) |st| {
-                            const ev = lookupElem(self.a, name, st) orelse "";
-                            cur = if (ev.len == 0) 0 else (parseNum(std.mem.trim(u8, ev, " \t")) orelse 0);
-                        } else cur = try self.varValue(name);
-                        nv = try applyOp(op[0 .. op.len - 1], cur, rhs);
-                    }
-                    const txt = fmtU(self.a, nv);
-                    if (subtxt) |st| _ = setElem(self.a, name, st, txt, false) else _ = setVar(name, txt);
-                    return nv;
+                if (!std.mem.startsWith(u8, self.s[self.i..], op)) continue;
+                const plain = op.len == 1;
+                if (plain and self.i + 1 < self.s.len and self.s[self.i + 1] == '=') break;
+                self.i += op.len;
+                if (self.dead > 0) return self.assign();
+                // like bash: `=` looks at the subscript last, the others first
+                var key: ?[]const u8 = "";
+                var cur: i64 = 0;
+                if (!plain) {
+                    if (r.sub != null) key = try self.elemKey(r);
+                    if (key) |k| cur = try self.load(r, k);
                 }
+                var value = try self.assign();
+                if (plain) {
+                    if (r.sub != null) key = try self.elemKey(r);
+                } else value = try applyOp(op[0 .. op.len - 1], cur, value);
+                if (key) |k| try self.store(r, k, value);
+                return value;
             }
             self.i = save;
         }
@@ -2091,11 +2324,15 @@ const AP = struct {
         self.skip();
         if (self.i < self.s.len and self.s[self.i] == '?') {
             self.i += 1;
+            self.dead += @intFromBool(cond == 0);
             const a1 = try self.assign();
+            self.dead -= @intFromBool(cond == 0);
             self.skip();
             if (self.i >= self.s.len or self.s[self.i] != ':') return error.ArithError;
             self.i += 1;
+            self.dead += @intFromBool(cond != 0);
             const b1 = try self.assign();
+            self.dead -= @intFromBool(cond != 0);
             return if (cond != 0) a1 else b1;
         }
         return cond;
@@ -2138,15 +2375,16 @@ const AP = struct {
             }
             const op = found orelse return l;
             self.i += op.len;
-            if (std.mem.eql(u8, op, "&&")) {
+            const both = std.mem.eql(u8, op, "&&");
+            if (both or std.mem.eql(u8, op, "||")) {
+                const decided = (l != 0) != both; // the right side does not matter any more
+                self.dead += @intFromBool(decided);
                 const r = try self.binary(lvl + 1);
-                l = @intFromBool(l != 0 and r != 0);
-            } else if (std.mem.eql(u8, op, "||")) {
-                const r = try self.binary(lvl + 1);
-                l = @intFromBool(l != 0 or r != 0);
+                self.dead -= @intFromBool(decided);
+                l = @intFromBool(if (decided) !both else r != 0);
             } else {
                 const r = try self.binary(lvl + 1);
-                l = try applyOp(op, l, r);
+                l = try self.apply(op, l, r);
             }
         }
     }
@@ -2156,18 +2394,13 @@ const AP = struct {
         if (self.i >= self.s.len) return error.ArithError;
         const ch = self.s[self.i];
         if ((ch == '+' or ch == '-') and self.i + 2 < self.s.len and self.s[self.i + 1] == ch) {
-            var j = self.i + 2;
-            while (j < self.s.len and (self.s[j] == ' ' or self.s[j] == '\t')) j += 1;
-            if (j < self.s.len and (std.ascii.isAlphabetic(self.s[j]) or self.s[j] == '_')) {
-                var k = j;
-                while (k < self.s.len and isNameChar(self.s[k])) k += 1;
-                const name = self.s[j..k];
-                const cur = try self.varValue(name);
-                const nv = if (ch == '+') cur +% 1 else cur -% 1;
-                _ = setVar(name, fmtU(self.a, nv));
-                self.i = k;
-                return nv;
+            const save = self.i;
+            self.i += 2;
+            if (try self.ref()) |r| {
+                const old = try self.step(r, ch);
+                return if (ch == '+') old +% 1 else old -% 1;
             }
+            self.i = save;
         }
         if (ch == '-' or ch == '+' or ch == '!' or ch == '~') {
             self.i += 1;
@@ -2216,38 +2449,16 @@ const AP = struct {
             self.i = j;
             return v;
         }
-        if (std.ascii.isAlphabetic(ch) or ch == '_') {
-            var j = self.i;
-            while (j < self.s.len and isNameChar(self.s[j])) j += 1;
-            const name = self.s[self.i..j];
-            self.i = j;
-            if (self.i < self.s.len and self.s[self.i] == '[') {
-                var depth: usize = 0;
-                var q = self.i;
-                while (q < self.s.len) : (q += 1) {
-                    if (self.s[q] == '[') depth += 1 else if (self.s[q] == ']') {
-                        depth -= 1;
-                        if (depth == 0) break;
-                    }
-                }
-                if (q >= self.s.len) return error.ArithError;
-                const subtxt = self.s[self.i + 1 .. q];
-                self.i = q + 1;
-                const ev = lookupElem(self.a, name, subtxt) orelse return 0;
-                const t = std.mem.trim(u8, ev, " \t");
-                if (t.len == 0) return 0;
-                return parseNum(t) orelse evalArith(self.a, t) catch return error.ArithError;
-            }
-            var k = j;
+        if (try self.ref()) |r| {
+            var k = self.i;
             while (k < self.s.len and (self.s[k] == ' ' or self.s[k] == '\t')) k += 1;
             if (k + 1 < self.s.len and (self.s[k] == '+' or self.s[k] == '-') and self.s[k + 1] == self.s[k]) {
-                const cur = try self.varValue(name);
-                const nv = if (self.s[k] == '+') cur +% 1 else cur -% 1;
-                _ = setVar(name, fmtU(self.a, nv));
                 self.i = k + 2;
-                return cur;
+                return self.step(r, self.s[k]);
             }
-            return self.varValue(name);
+            if (self.dead > 0) return 0;
+            if (r.sub) |st| return self.number((elemText(self.a, r.name, st) catch return error.ArithError) orelse "");
+            return self.varValue(r.name);
         }
         return error.ArithError;
     }
@@ -2395,7 +2606,7 @@ fn tcRestore() void {
 }
 
 fn jcInit() void {
-    if (!interactive or !isTty(0)) return;
+    if (!interactive or !u.isTty(0)) return;
     const rc = linux.fcntl(0, 1030, 10);
     if (!u.ok(rc)) return;
     jc_tty = @intCast(rc);
@@ -2896,7 +3107,7 @@ fn builtinFg(a: std.mem.Allocator, args: []const []const u8, is_bg: bool) u8 {
     if (!jc) return builtinErr("fg", "no job control", .{}, 1);
     var st: u8 = 0;
     var specs = u.Vec([]const u8).init(a);
-    for (args) |x| specs.push(x);
+    specs.pushSlice(args);
     if (specs.items.len == 0) specs.push("%+");
     for (specs.items) |sp| {
         const k = jobBySpec(sp) orelse {
@@ -3014,6 +3225,19 @@ var parent_exit: ?[]const u8 = null;
 var parent_err: ?[]const u8 = null;
 var trap_touched = false;
 
+/// fork with all signals held back; the child takes them once childInit() has set up how it
+/// handles them. Otherwise a `kill` right after `cmd &` would meet what the shell itself does
+/// (an interactive one ignores SIGTERM) and get lost.
+fn forkShell() usize {
+    const all = linux.sigfillset();
+    var before: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &all, &before);
+    const pid = linux.fork();
+    if (pid == 0) child_mask = before else _ = linux.sigprocmask(linux.SIG.SETMASK, &before, null);
+    return pid;
+}
+var child_mask: linux.sigset_t = undefined;
+
 fn childInit() void {
     if (!in_subshell) {
         parent_trap_cmd = trap_cmd;
@@ -3025,7 +3249,7 @@ fn childInit() void {
     in_subshell = true;
     jobs.items.len = 0;
     trap_exit = null;
-    trap_err = null;
+    if (!opt_E) trap_err = null;
     var sig: usize = 1;
     while (sig < 64) : (sig += 1) {
         if (trap_cmd[sig] != null) {
@@ -3044,6 +3268,7 @@ fn childInit() void {
         setSignal(22, .dfl);
     }
     jc = false;
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &child_mask, null);
 }
 
 fn exitChild(status: u8) noreturn {
@@ -3078,13 +3303,14 @@ fn cmdSubst(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
     }
     var fds: [2]i32 = undefined;
     if (u.errno(linux.pipe(&fds)) != .SUCCESS) return fatal(1, "cannot create pipe", .{});
-    const pid_raw = linux.fork();
+    const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) return fatal(1, "fork failed", .{});
     if (pid_raw == 0) {
         _ = linux.close(fds[0]);
         _ = linux.dup2(fds[1], 1);
         _ = linux.close(fds[1]);
         childInit();
+        cmd_mode = false;
         const st = evalString(text);
         exitChild(st);
     }
@@ -3113,7 +3339,7 @@ var ps_list = u.Vec(PsEntry).init(A);
 fn procSubst(a: std.mem.Allocator, text: []const u8, is_input: bool) ShErr![]const u8 {
     var fds: [2]i32 = undefined;
     if (u.errno(linux.pipe(&fds)) != .SUCCESS) return fatal(1, "cannot create pipe", .{});
-    const pid_raw = linux.fork();
+    const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) return fatal(1, "fork failed", .{});
     if (pid_raw == 0) {
         for (ps_list.items) |pe| _ = linux.close(pe.fd);
@@ -3165,7 +3391,7 @@ fn restoreFds(saves: *u.Vec(Saved)) void {
             _ = linux.close(e.saved);
         } else _ = linux.close(e.fd);
     }
-    saves.items.len = 0;
+    saves.deinit();
 }
 
 fn redirErr(comptime fmt: []const u8, args: anytype) bool {
@@ -3213,7 +3439,9 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                     }
                     flags.EXCL = false;
                 }
-                const rc = linux.open(u.zstr(path), flags, 0o666);
+                var z = u.PathZ{};
+                defer z.deinit();
+                const rc = linux.open(z.set(path), flags, 0o666);
                 if (!u.ok(rc)) {
                     const en = u.errno(rc);
                     if (r.op == .in or en == .NOENT and r.op == .rdwr) return redirErr("cannot open {s}: {s}", .{ path, u.strerr(en) });
@@ -3259,7 +3487,9 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                     }
                 }
                 flags.EXCL = false;
-                const rc = linux.open(u.zstr(path), flags, 0o666);
+                var z = u.PathZ{};
+                defer z.deinit();
+                const rc = linux.open(z.set(path), flags, 0o666);
                 if (!u.ok(rc)) return redirErr("cannot create {s}: {s}", .{ path, u.strerr(u.errno(rc)) });
                 saveFd(saves, 2);
                 if (!u.ok(linux.dup2(@intCast(rc), 2))) return redirErr("2: Bad file descriptor", .{});
@@ -3273,7 +3503,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                     expandInto(&e, hd.body, true, false) catch return false;
                     e.finish();
                     var o = u.Vec(u8).init(a);
-                    for (e.fields.items) |f| for (f.buf) |ch| o.push(ch);
+                    for (e.fields.items) |f| o.pushSlice(f.buf);
                     body = o.items;
                 }
                 const mfd = linux.memfd_create("sh-heredoc", 0);
@@ -3295,9 +3525,10 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
 
 // ===================== execution =====================
 fn errCheck(status: u8) void {
-    if (status == 0 or noerr > 0 or flow == .exit_) return;
+    if (status == 0 or noerr > 0 or flow == .exit_ or flow == .discard) return;
     if (trap_err) |cmd| {
-        if (!running_trap) {
+        // functions do not inherit it without `set -E`
+        if (!running_trap and (opt_E or func_depth <= trap_err_depth)) {
             running_trap = true;
             const saved = last_status;
             _ = evalString(cmd);
@@ -3320,8 +3551,7 @@ fn execNode(n: *Node) u8 {
         .subshell, .group, .if_, .while_, .until_, .for_, .case_, .for_arith, .dbracket, .arith, .select_ => execCompound(n),
         .time_ => execTime(n),
         .funcdef => blk: {
-            const key = A.dupe(u8, n.name) catch break :blk 1;
-            funcs.put(A, key, n.children[0]) catch break :blk 1;
+            if (funcs.getPtr(n.name)) |body| body.* = n.children[0] else funcs.put(A, own(n.name), n.children[0]) catch break :blk 1;
             break :blk 0;
         },
     };
@@ -3352,7 +3582,7 @@ fn execList(n: *Node) u8 {
 }
 
 fn execBackground(n: *Node) u8 {
-    const pid_raw = linux.fork();
+    const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) {
         u.err("sh: fork failed\n");
         return 1;
@@ -3439,7 +3669,7 @@ fn execPipeline(n: *Node) u8 {
             lastpipe_ran = true;
             break;
         }
-        const pid_raw = linux.fork();
+        const pid_raw = forkShell();
         if (u.errno(pid_raw) != .SUCCESS) {
             u.err("sh: fork failed\n");
             break;
@@ -3500,8 +3730,8 @@ fn aliasLookup(name: []const u8) ?[]const u8 {
 fn execCompound(n: *Node) u8 {
     const ps_mark = ps_list.items.len;
     defer psCleanup(ps_mark);
-    var arena = std.heap.ArenaAllocator.init(A);
-    defer arena.deinit();
+    var arena = takeArena();
+    defer giveArena(&arena);
     const a = arena.allocator();
     var saves = u.Vec(Saved).init(A);
     if (n.redirs.len > 0 and n.kind != .subshell) {
@@ -3524,11 +3754,12 @@ fn execCompound(n: *Node) u8 {
         else => 0,
     };
     if (saves.items.len > 0) restoreFds(&saves);
+    if (n.kind == .dbracket or n.kind == .arith) errCheck(st);
     return st;
 }
 
 fn execSubshell(n: *Node, a: std.mem.Allocator) u8 {
-    const pid_raw = linux.fork();
+    const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) {
         u.err("sh: fork failed\n");
         return 1;
@@ -3536,6 +3767,7 @@ fn execSubshell(n: *Node, a: std.mem.Allocator) u8 {
     if (pid_raw == 0) {
         jcChild(0, true);
         childInit();
+        cmd_mode = false;
         if (n.redirs.len > 0 and !applyRedirs(a, n.redirs, null)) linux.exit_group(1);
         const st = execNode(n.children[0]);
         exitChild(st);
@@ -3606,7 +3838,10 @@ fn execFor(n: *Node, a: std.mem.Allocator) u8 {
     if (n.has_in) {
         items = expandWords(a, n.words) catch return last_status;
     } else {
-        items = a.dupe([]const u8, pos_args.items) catch return 1;
+        // copies: the body may use `set` or `shift`
+        var copy = u.Vec([]const u8).init(a);
+        for (pos_args.items) |x| copy.push(a.dupe(u8, x) catch return 1);
+        items = copy.items;
     }
     loop_depth += 1;
     defer loop_depth -= 1;
@@ -3669,15 +3904,17 @@ fn execForArith(n: *Node, a: std.mem.Allocator) u8 {
     if (n.words[0].len > 0) _ = arithText(a, n.words[0]) orelse return 1;
     loop_depth += 1;
     defer loop_depth -= 1;
-    while (true) {
+    var arena = takeArena(); // for one step of the loop
+    defer giveArena(&arena);
+    while (true) : (_ = arena.reset(.{ .retain_with_limit = 16384 })) {
         if (n.words[1].len > 0) {
-            const c0 = arithText(a, n.words[1]) orelse return 1;
+            const c0 = arithText(arena.allocator(), n.words[1]) orelse return 1;
             if (c0 == 0) break;
         }
         st = execNode(n.children[0]);
         checkTraps();
         if (loopFlow() == .stop) break;
-        if (n.words[2].len > 0) _ = arithText(a, n.words[2]) orelse return 1;
+        if (n.words[2].len > 0) _ = arithText(arena.allocator(), n.words[2]) orelse return 1;
     }
     return st;
 }
@@ -3686,8 +3923,8 @@ fn execSelect(n: *Node, a: std.mem.Allocator) u8 {
     var items = u.Vec([]const u8).init(a);
     if (n.has_in) {
         const w = expandWords(a, n.words) catch return last_status;
-        for (w) |x| items.push(x);
-    } else for (pos_args.items) |x| items.push(x);
+        items.pushSlice(w);
+    } else for (pos_args.items) |x| items.push(a.dupe(u8, x) catch return 1);
     if (items.items.len == 0) return 0;
     var st: u8 = 0;
     loop_depth += 1;
@@ -3856,11 +4093,13 @@ const DB = struct {
             'n' => return arg.len > 0,
             'o' => return optEnabled(arg),
             'v' => return getVar(arg) != null or std.mem.indexOfScalar(u8, arg, '[') != null and lookup(self.a, arg) != null,
-            't' => return isTty(std.fmt.parseInt(i32, arg, 10) catch return false),
+            't' => return u.isTty(std.fmt.parseInt(i32, arg, 10) catch return false),
             'R' => return false,
             else => {},
         }
-        const z = u.zstr(arg);
+        var path = u.PathZ{};
+        defer path.deinit();
+        const z = path.set(arg);
         switch (op) {
             'r' => return u.ok(linux.access(z, 4)),
             'w' => return u.ok(linux.access(z, 2)),
@@ -3968,6 +4207,7 @@ var nocasematch = false;
 
 fn optEnabled(name: []const u8) bool {
     if (std.mem.eql(u8, name, "errexit")) return opt_e;
+    if (std.mem.eql(u8, name, "errtrace")) return opt_E;
     if (std.mem.eql(u8, name, "nounset")) return opt_u;
     if (std.mem.eql(u8, name, "noglob")) return opt_f;
     if (std.mem.eql(u8, name, "xtrace")) return opt_x;
@@ -3992,8 +4232,7 @@ fn setRematch(a: std.mem.Allocator, m: ?regex.Match, text: []const u8) void {
             arrPut(ar, fmtU(a, ix), if (g) |gg| text[gg.start..gg.end] else "");
         }
     }
-    v.arr = ar;
-    arrSync(v);
+    setArr(v, ar);
 }
 
 // ----- simple commands -----
@@ -4023,7 +4262,10 @@ fn findCmd(a: std.mem.Allocator, name: []const u8, path: []const u8) ?[]const u8
     while (it.next()) |dir| {
         const cand = std.fmt.allocPrint(a, "{s}/{s}", .{ if (dir.len == 0) "." else dir, name }) catch return null;
         const st = u.stat(cand, true) orelse continue;
-        if (st.mode & linux.S.IFMT == linux.S.IFREG and u.ok(linux.access(u.zstr(cand), 1))) return cand;
+        if (st.mode & linux.S.IFMT != linux.S.IFREG) continue;
+        var z = u.PathZ{};
+        defer z.deinit();
+        if (u.ok(linux.access(z.set(cand), 1))) return cand;
     }
     return null;
 }
@@ -4076,10 +4318,10 @@ fn xtrace(argv: []const []const u8) void {
     if (!opt_x) return;
     var o = u.Vec(u8).init(A);
     const ps4 = getVar("PS4") orelse "+ ";
-    for (ps4) |ch| o.push(ch);
+    o.pushSlice(ps4);
     for (argv, 0..) |x, i| {
         if (i > 0) o.push(' ');
-        for (x) |ch| o.push(ch);
+        o.pushSlice(x);
     }
     o.push('\n');
     u.err(o.items);
@@ -4098,9 +4340,7 @@ fn callFunction(body: *Node, argv: []const []const u8) u8 {
         return 1;
     }
     const saved_args = pos_args;
-    var np = u.Vec([]const u8).init(A);
-    for (argv[1..]) |x| np.push(A.dupe(u8, x) catch x);
-    pos_args = np;
+    pos_args = ownArgs(argv[1..]);
     func_depth += 1;
     func_names.push(argv[0]);
     const base = locals.items.len;
@@ -4110,29 +4350,41 @@ fn callFunction(body: *Node, argv: []const []const u8) u8 {
         rs = @intCast(flow_n & 0xff);
         flow = .none;
     }
-    if (trap_return) |tr| {
+    if (trap_return) |tr| if (flow != .discard) {
         if (trap_return_depth == func_depth and func_depth > 0) {
             const sv = last_status;
             _ = evalString(tr);
             last_status = sv;
         }
-    }
+    };
     func_names.pop();
     func_depth -= 1;
     // restore locals
     while (locals.items.len > base) {
         const l = locals.items[locals.items.len - 1];
         locals.pop();
-        if (l.old) |o| {
-            vars.put(A, l.name, o) catch {};
-            if (o.exported) u.setEnv(l.name, o.val);
-        } else {
-            _ = vars.remove(l.name);
-            u.unsetVar(l.name);
-        }
+        restoreVar(l.name, l.old);
+        if (l.old) |o| if (o.exported) u.setEnv(l.name, o.val);
+        A.free(l.name);
     }
-    pos_args = saved_args;
+    setArgs(saved_args);
     return rs;
+}
+
+/// Arenas for the life of one command, kept between commands so that a loop does not go to
+/// malloc for every step. Nesting (functions, command lists) takes several at a time.
+var spare_arenas: [8]std.heap.ArenaAllocator = undefined;
+var spare_count: usize = 0;
+
+fn takeArena() std.heap.ArenaAllocator {
+    if (spare_count == 0) return std.heap.ArenaAllocator.init(A);
+    spare_count -= 1;
+    return spare_arenas[spare_count];
+}
+fn giveArena(arena: *std.heap.ArenaAllocator) void {
+    if (spare_count == spare_arenas.len or !arena.reset(.{ .retain_with_limit = 16384 })) return arena.deinit();
+    spare_arenas[spare_count] = arena.*;
+    spare_count += 1;
 }
 
 fn execSimple(n: *Node, in_place: bool) u8 {
@@ -4140,8 +4392,8 @@ fn execSimple(n: *Node, in_place: bool) u8 {
     defer psCleanup(ps_mark);
     cur_line = n.line;
     cmdsub_status = 0;
-    var arena = std.heap.ArenaAllocator.init(A);
-    defer arena.deinit();
+    var arena = takeArena();
+    defer giveArena(&arena);
     const a = arena.allocator();
 
     var pend = u.Vec(Pend).init(a);
@@ -4178,10 +4430,7 @@ fn execSimple(n: *Node, in_place: bool) u8 {
             const okay = if (isPlainAssign(as)) setVar(as.name, eq[as.name.len + 1 ..]) else applyAssign(a, as);
             if (!okay) {
                 st = 1;
-                if (!interactive) {
-                    flow = .exit_;
-                    flow_n = fatalCode();
-                }
+                giveUp(fatalCode());
             }
         }
         if (n.redirs.len > 0) {
@@ -4242,13 +4491,8 @@ fn execSimple(n: *Node, in_place: bool) u8 {
             st = appletFn(name).?(argv[1..]);
         }
         for (olds.items) |o| {
-            if (o.old) |ov| {
-                vars.put(A, o.name, ov) catch {};
-                if (ov.exported) u.setEnv(o.name, ov.val) else u.setVar(o.name, ov.val);
-            } else {
-                _ = vars.remove(o.name);
-                u.unsetVar(o.name);
-            }
+            restoreVar(o.name, o.old);
+            if (o.old) |ov| if (ov.exported) u.setEnv(o.name, ov.val) else u.setVar(o.name, ov.val);
         }
         if (saves.items.len > 0) restoreFds(&saves);
         checkTraps();
@@ -4263,7 +4507,7 @@ fn execSimple(n: *Node, in_place: bool) u8 {
         const code = execExternal(a, argv, assign_strs.items);
         linux.exit_group(code);
     }
-    const pid_raw = linux.fork();
+    const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) {
         u.err("sh: fork failed\n");
         return 1;
@@ -4342,7 +4586,7 @@ fn quoteSingle(a: std.mem.Allocator, s: []const u8) []const u8 {
     o.push('\'');
     for (s) |ch| {
         if (ch == '\'') {
-            for ("'\\''") |x| o.push(x);
+            o.pushSlice("'\\''");
         } else o.push(ch);
     }
     o.push('\'');
@@ -4406,7 +4650,7 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
         var o = u.Vec(u8).init(a);
         for (args, 0..) |x, i| {
             if (i > 0) o.push(' ');
-            for (x) |ch| o.push(ch);
+            o.pushSlice(x);
         }
         return evalString(o.items);
     }
@@ -4419,12 +4663,10 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
         const text = readWhole(path) orelse return builtinErr(".", "{s}: No such file or directory", .{path}, 1);
         const saved = pos_args;
         if (args.len > 1) {
-            var np = u.Vec([]const u8).init(A);
-            for (args[1..]) |x| np.push(A.dupe(u8, x) catch x);
-            pos_args = np;
+            pos_args = ownArgs(args[1..]);
         }
         const st = runText(text, null);
-        if (args.len > 1) pos_args = saved;
+        if (args.len > 1) setArgs(saved);
         var rs = st;
         if (flow == .return_) {
             rs = @intCast(flow_n & 0xff);
@@ -4448,9 +4690,9 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
         var n: usize = 1;
         if (args.len > 0) n = @intCast(@max(parseInt(args[0]) orelse return builtinErr("shift", "Illegal number: {s}", .{args[0]}, 2), 0));
         if (n > pos_args.items.len) return builtinErr("shift", "can't shift that many", .{}, 1);
-        var np = u.Vec([]const u8).init(A);
-        for (pos_args.items[n..]) |x| np.push(x);
-        pos_args = np;
+        for (pos_args.items[0..n]) |x| A.free(x);
+        std.mem.copyForwards([]const u8, pos_args.items, pos_args.items[n..]);
+        pos_args.items.len -= n;
         return 0;
     }
     if (eq(u8, name, "times")) {
@@ -4490,11 +4732,7 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
             var it = aliases.iterator();
             var names = u.Vec([]const u8).init(a);
             while (it.next()) |en| names.push(en.key_ptr.*);
-            std.mem.sort([]const u8, names.items, {}, struct {
-                fn lt(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.lt);
+            u.sort([]const u8, names.items, {}, u.lessText);
             for (names.items) |k| u.outf("alias {s}={s}\n", .{ k, quoteSingle(a, aliases.get(k).?) });
             return 0;
         }
@@ -4568,7 +4806,7 @@ fn readWhole(path: []const u8) ?[]const u8 {
     while (true) {
         const n = f.read(&buf);
         if (n == 0) break;
-        for (buf[0..n]) |b| all.push(b);
+        all.pushSlice(buf[0..n]);
     }
     return all.items;
 }
@@ -4619,11 +4857,7 @@ fn builtinExport(a: std.mem.Allocator, readonly: bool, args: []const []const u8)
         while (it.next()) |en| {
             if (readonly and en.value_ptr.readonly or !readonly and en.value_ptr.exported) names.push(en.key_ptr.*);
         }
-        std.mem.sort([]const u8, names.items, {}, struct {
-            fn lt(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.lt);
+        u.sort([]const u8, names.items, {}, u.lessText);
         for (names.items) |k| u.outf("{s} {s}={s}\n", .{ if (readonly) "readonly" else "export", k, quoteSingle(a, vars.get(k).?.val) });
     }
     return st;
@@ -4632,6 +4866,7 @@ fn builtinExport(a: std.mem.Allocator, readonly: bool, args: []const []const u8)
 fn setOpt(ch: u8, on: bool) bool {
     switch (ch) {
         'e' => opt_e = on,
+        'E' => opt_E = on,
         'u' => opt_u = on,
         'f' => opt_f = on,
         'x' => opt_x = on,
@@ -4639,7 +4874,7 @@ fn setOpt(ch: u8, on: bool) bool {
         'n' => opt_n = on,
         'C' => opt_C = on,
         'a' => opt_a = on,
-        'm', 'b', 'h', 'i', 'l', 's', 'B', 'H', 'P', 'T', 'E', 'p', 'k', 't' => {},
+        'm', 'b', 'h', 'i', 'l', 's', 'B', 'H', 'P', 'T', 'p', 'k', 't' => {},
         else => return false,
     }
     return true;
@@ -4647,7 +4882,7 @@ fn setOpt(ch: u8, on: bool) bool {
 
 fn setNamedOpt(name: []const u8, on: bool) bool {
     const map = [_]struct { n: []const u8, c: u8 }{
-        .{ .n = "errexit", .c = 'e' }, .{ .n = "nounset", .c = 'u' }, .{ .n = "noglob", .c = 'f' }, .{ .n = "xtrace", .c = 'x' },
+        .{ .n = "errexit", .c = 'e' }, .{ .n = "errtrace", .c = 'E' }, .{ .n = "nounset", .c = 'u' }, .{ .n = "noglob", .c = 'f' }, .{ .n = "xtrace", .c = 'x' },
         .{ .n = "verbose", .c = 'v' }, .{ .n = "noexec", .c = 'n' }, .{ .n = "noclobber", .c = 'C' }, .{ .n = "allexport", .c = 'a' },
     };
     if (std.mem.eql(u8, name, "pipefail")) {
@@ -4665,11 +4900,7 @@ fn builtinSet(a: std.mem.Allocator, args: []const []const u8) u8 {
         var names = u.Vec([]const u8).init(a);
         var it = vars.iterator();
         while (it.next()) |en| names.push(en.key_ptr.*);
-        std.mem.sort([]const u8, names.items, {}, struct {
-            fn lt(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.lt);
+        u.sort([]const u8, names.items, {}, u.lessText);
         for (names.items) |k| u.outf("{s}={s}\n", .{ k, quoteSingle(a, vars.get(k).?.val) });
         return 0;
     }
@@ -4685,7 +4916,7 @@ fn builtinSet(a: std.mem.Allocator, args: []const []const u8) u8 {
         if (x.len == 2 and x[1] == 'o') {
             if (i + 1 >= args.len) {
                 const lst = [_]struct { n: []const u8, v: bool }{
-                    .{ .n = "allexport", .v = opt_a },  .{ .n = "errexit", .v = opt_e },   .{ .n = "noclobber", .v = opt_C },
+                    .{ .n = "allexport", .v = opt_a },  .{ .n = "errexit", .v = opt_e }, .{ .n = "errtrace", .v = opt_E },   .{ .n = "noclobber", .v = opt_C },
                     .{ .n = "noexec", .v = opt_n },     .{ .n = "noglob", .v = opt_f },    .{ .n = "nounset", .v = opt_u },
                     .{ .n = "pipefail", .v = opt_pipefail }, .{ .n = "verbose", .v = opt_v }, .{ .n = "xtrace", .v = opt_x },
                 };
@@ -4699,9 +4930,7 @@ fn builtinSet(a: std.mem.Allocator, args: []const []const u8) u8 {
         for (x[1..]) |ch| if (!setOpt(ch, on)) return builtinErr("set", "Illegal option {c}{c}", .{ x[0], ch }, 2);
     }
     if (i <= args.len and (i > 0 and std.mem.eql(u8, args[i - 1], "--") or i < args.len)) {
-        var np = u.Vec([]const u8).init(A);
-        for (args[i..]) |x| np.push(A.dupe(u8, x) catch x);
-        pos_args = np;
+        setArgs(ownArgs(args[i..]));
     }
     return 0;
 }
@@ -4750,6 +4979,7 @@ fn builtinTrap(a: std.mem.Allocator, args: []const []const u8) u8 {
         if (sig == 0) {
             trap_exit = if (stored != null and stored.?.len == 0) null else stored;
         } else if (sig == 65) {
+            trap_err_depth = func_depth;
             trap_err = if (stored != null and stored.?.len == 0) null else stored;
         } else if (sig == 66) {
             trap_return = if (stored != null and stored.?.len == 0) null else stored;
@@ -4796,7 +5026,7 @@ fn normalizePath(a: std.mem.Allocator, path: []const u8) []const u8 {
     var o = u.Vec(u8).init(a);
     for (parts.items) |p| {
         o.push('/');
-        for (p) |ch| o.push(ch);
+        o.pushSlice(p);
     }
     if (o.items.len == 0) o.push('/');
     return o.items;
@@ -4840,7 +5070,9 @@ fn builtinCd(a: std.mem.Allocator, args: []const []const u8) u8 {
     const old = getVar("PWD") orelse "";
     var logical: []const u8 = target;
     if (target[0] != '/') logical = std.fmt.allocPrint(a, "{s}/{s}", .{ old, target }) catch target;
-    const rc = linux.chdir(u.zstr(if (physical) target else target));
+    var z = u.PathZ{};
+    defer z.deinit();
+    const rc = linux.chdir(z.set(target));
     if (!u.ok(rc)) {
         u.errf("sh: cd: {s}: {s}\n", .{ dir, u.strerr(u.errno(rc)) });
         return 1;
@@ -4877,6 +5109,55 @@ fn readByte(fd: i32) ?u8 {
         return b[0];
     }
 }
+
+/// Do the shell's locale variables ask for UTF-8? As in musl, everything but C and POSIX does,
+/// and so does having none. The C library, which matches patterns, is told when that changes.
+fn utf8Vars() bool {
+    const now = for ([_][]const u8{ "LC_ALL", "LC_CTYPE", "LANG" }) |name| {
+        const v = getVar(name) orelse continue;
+        if (v.len > 0) break !std.mem.eql(u8, v, "C") and !std.mem.eql(u8, v, "POSIX");
+    } else true;
+    if (utf8_now == null or utf8_now.? != now) {
+        _ = lc.setlocale(lc.LC_CTYPE, if (now) "C.UTF-8" else "C");
+        utf8_now = now;
+    }
+    return now;
+}
+var utf8_now: ?bool = null;
+
+/// Byte input that leaves the rest for whoever reads next: from a file in blocks, setting the
+/// position back in done(), from anything else one at a time.
+const ByteInput = struct {
+    fd: i32,
+    base: ?u64, // file offset of buf; null: no block reads
+    pos: usize = 0,
+    len: usize = 0,
+    buf: [512]u8 = undefined,
+
+    fn init(fd: i32) ByteInput {
+        return .{ .fd = fd, .base = u.seek(fd, 0, std.posix.SEEK.CUR) };
+    }
+    fn next(self: *ByteInput) ?u8 {
+        if (self.pos == self.len) {
+            const base = self.base orelse return readByte(self.fd);
+            const rc = linux.pread(self.fd, &self.buf, self.buf.len, @intCast(base + self.len));
+            if (!u.ok(rc)) {
+                self.done();
+                self.base = null;
+                return readByte(self.fd);
+            }
+            if (rc == 0) return null;
+            self.base = base + self.len;
+            self.pos = 0;
+            self.len = rc;
+        }
+        self.pos += 1;
+        return self.buf[self.pos - 1];
+    }
+    fn done(self: *ByteInput) void {
+        if (self.base) |base| _ = u.seek(self.fd, @intCast(base + self.pos), std.posix.SEEK.SET);
+    }
+};
 
 fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
     var raw = false;
@@ -4928,16 +5209,22 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
             }
         }
     }
-    if (prompt) |pr| if (isTty(fd)) u.err(pr);
+    if (prompt) |pr| if (u.isTty(fd)) u.err(pr);
     var vnames = u.Vec([]const u8).init(a);
-    for (args[i..]) |x| vnames.push(x);
+    vnames.pushSlice(args[i..]);
     if (vnames.items.len == 0 and arr_name == null) vnames.push("REPLY");
     var line = u.Vec(u8).init(a);
     var eof = false;
     var timed_out = false;
     var escaped_mask = u.Vec(bool).init(a);
+    var in = ByteInput.init(fd);
+    // -n and -N count characters: how many bytes the current one still needs
+    const wide = nchars != null and utf8Vars();
+    var chars: usize = 0;
+    var more: u3 = 0;
+    var lead: u8 = 0;
     while (true) {
-        if (nchars) |nc| if (line.items.len >= nc) break;
+        if (nchars) |nc| if (chars >= nc and more == 0) break;
         if (timeout_ms) |tm| {
             var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
             const pr = linux.poll(&pfd, 1, tm);
@@ -4946,24 +5233,51 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
                 break;
             }
         }
-        const b = readByte(fd) orelse {
+        const b = in.next() orelse {
+            if (more > 0) { // the input ends inside a character: it counts
+                more = 0;
+                continue;
+            }
             eof = true;
             break;
         };
-        if (!exact and delim != null and b == delim.?) break;
-        if (b == '\\' and !raw and !exact) {
-            const nb = readByte(fd) orelse {
+        if (more > 0 and (exact or b != delim)) {
+            line.push(b);
+            escaped_mask.push(false);
+            // a byte that cannot follow ends the (invalid) character
+            const low: u8 = if (lead == 0xE0) 0xA0 else if (lead == 0xF0) 0x90 else 0x80;
+            const high: u8 = if (lead == 0xED) 0x9F else if (lead == 0xF4) 0x8F else 0xBF;
+            more = if (b >= low and b <= high) more - 1 else 0;
+            lead = 0;
+            continue;
+        }
+        if (!exact and b == delim) break;
+        chars += 1;
+        if (b == '\\' and !raw) {
+            const nb = in.next() orelse {
                 eof = true;
                 break;
             };
-            if (nb == '\n') continue;
+            if (nb == '\n') {
+                chars -= 1;
+                continue;
+            }
             line.push(nb);
             escaped_mask.push(true);
-            continue;
+            lead = nb;
+        } else {
+            line.push(b);
+            escaped_mask.push(false);
+            lead = b;
         }
-        line.push(b);
-        escaped_mask.push(false);
+        if (wide) more = switch (lead) {
+            0xC2...0xDF => 1,
+            0xE0...0xEF => 2,
+            0xF0...0xF4 => 3,
+            else => 0,
+        };
     }
+    in.done();
     const ifs = if (exact) "" else ifsValue();
     const text = line.items;
     var pos: usize = 0;
@@ -4994,8 +5308,7 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
             while (pos < text.len and isIfs(ifs, text[pos]) and isWs(text[pos]) and !escaped_mask.items[pos]) pos += 1;
             if (pos < text.len and isIfs(ifs, text[pos]) and !isWs(text[pos]) and !escaped_mask.items[pos]) pos += 1;
         }
-        v.arr = ar;
-        arrSync(v);
+        setArr(v, ar);
         return if (timed_out) 142 else if (eof) 1 else 0;
     }
     for (vnames.items, 0..) |vn, vi| {
@@ -5069,11 +5382,7 @@ fn sortedVarNames(a: std.mem.Allocator) []const []const u8 {
     var names = u.Vec([]const u8).init(a);
     var it = vars.iterator();
     while (it.next()) |en| names.push(en.key_ptr.*);
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lt(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lt);
+    u.sort([]const u8, names.items, {}, u.lessText);
     return names.items;
 }
 
@@ -5119,11 +5428,7 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
         if (names.len == 0) {
             var it = funcs.iterator();
             while (it.next()) |en| fnames.push(en.key_ptr.*);
-            std.mem.sort([]const u8, fnames.items, {}, struct {
-                fn lt(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.lt);
+            u.sort([]const u8, fnames.items, {}, u.lessText);
             if (fl.funcnames) for (fnames.items) |fnm_| u.outf("declare -f {s}\n", .{fnm_});
             return 0;
         }
@@ -5180,10 +5485,9 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
         }
         const local = is_local or (func_depth > 0 and !fl.global);
         if (local) {
-            locals.push(.{ .name = A.dupe(u8, nm) catch nm, .old = copyVar(vars.get(nm)) });
+            locals.push(.{ .name = own(nm), .old = copyVar(vars.get(nm)) });
             if (value == null) {
-                _ = vars.remove(nm);
-                u.unsetVar(nm);
+                dropVar(nm);
             }
         }
         if (fl.nameref != 0) {
@@ -5192,7 +5496,12 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
                 continue;
             };
             nr.nameref = fl.nameref > 0;
-            if (value) |val| nr.val = A.dupe(u8, val) catch val;
+            if (value) |val| {
+                const target = own(val);
+                freeVar(nr.*);
+                nr.arr = null;
+                nr.val = target;
+            }
             continue;
         }
         const any_flag = fl.arr != 0 or fl.assoc != 0 or fl.int != 0 or fl.ro != 0 or fl.exp != 0 or fl.low != 0 or fl.up != 0;
@@ -5210,12 +5519,12 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
         if (fl.assoc == 1 and (v0.arr == null or !v0.arr.?.assoc)) {
             const ar = newArr(true);
             if (existed and v0.arr == null and v0.val.len > 0) arrPut(ar, "0", v0.val);
-            v0.arr = ar;
+            setArr(v0, ar);
         }
         if (fl.arr == 1 and v0.arr == null) {
             const ar = newArr(false);
             if (existed and v0.val.len > 0) arrPut(ar, "0", v0.val);
-            v0.arr = ar;
+            setArr(v0, ar);
         }
         if (fl.int != 0) v0.integer = fl.int > 0;
         if (fl.low != 0) {
@@ -5328,18 +5637,20 @@ fn builtinMapfile(a: std.mem.Allocator, args: []const []const u8) u8 {
     var ar: *Arr = undefined;
     if (origin != null and v.arr != null and !v.arr.?.assoc) ar = v.arr.? else {
         ar = newArr(false);
-        v.arr = ar;
+        setArr(v, ar);
     }
     var idx: i64 = origin orelse 0;
     var line = u.Vec(u8).init(a);
     var nread: usize = 0;
     var skipped: usize = 0;
+    var in = ByteInput.init(fd);
+    defer in.done();
     var eof = false;
     while (!eof) {
         line.items.len = 0;
         var got_delim = false;
         while (true) {
-            const b = readByte(fd) orelse {
+            const b = in.next() orelse {
                 eof = true;
                 break;
             };
@@ -5477,7 +5788,7 @@ fn printDirs(a: std.mem.Allocator, long: bool, per_line: bool, verbose: bool) vo
     var first = true;
     var all = u.Vec([]const u8).init(a);
     all.push(curDir(a));
-    for (dstack.items) |d| all.push(d);
+    all.pushSlice(dstack.items);
     for (all.items) |d| {
         const shown = tildeAbbrev(a, d, long);
         if (verbose) {
@@ -5518,11 +5829,11 @@ fn builtinDirs(a: std.mem.Allocator, args: []const []const u8) u8 {
 fn rotateTo(a: std.mem.Allocator, n: usize) u8 {
     var all = u.Vec([]const u8).init(a);
     all.push(curDir(a));
-    for (dstack.items) |d| all.push(d);
+    all.pushSlice(dstack.items);
     if (n >= all.items.len) return builtinErr("pushd", "directory stack index out of range", .{}, 1);
     var rot = u.Vec([]const u8).init(a);
-    for (all.items[n..]) |d| rot.push(d);
-    for (all.items[0..n]) |d| rot.push(d);
+    rot.pushSlice(all.items[n..]);
+    rot.pushSlice(all.items[0..n]);
     const st = builtinCd(a, &.{rot.items[0]});
     if (st != 0) return st;
     dstack = u.Vec([]const u8).init(A);
@@ -5557,14 +5868,14 @@ fn builtinPushd(a: std.mem.Allocator, args: []const []const u8) u8 {
     if (noswitch) {
         var nd = u.Vec([]const u8).init(A);
         nd.push(A.dupe(u8, t) catch t);
-        for (dstack.items) |d| nd.push(d);
+        nd.pushSlice(dstack.items);
         dstack = nd;
     } else {
         const st = builtinCd(a, &.{t});
         if (st != 0) return st;
         var nd = u.Vec([]const u8).init(A);
         nd.push(old);
-        for (dstack.items) |d| nd.push(d);
+        nd.pushSlice(dstack.items);
         dstack = nd;
     }
     printDirs(a, false, false, false);
@@ -5729,7 +6040,7 @@ fn builtinCommand(a: std.mem.Allocator, args: []const []const u8) u8 {
     const name = argv[0];
     if (isBuiltin(name)) return runBuiltin(a, argv);
     if (isInproc(name)) return appletFn(name).?(argv[1..]);
-    const pid_raw = linux.fork();
+    const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) return 1;
     if (pid_raw == 0) {
         childInit();
@@ -5990,8 +6301,10 @@ const Feeder = struct {
             u.err(ps);
         }
         var got = false;
+        var in = ByteInput.init(0);
+        defer in.done();
         while (true) {
-            const b = readByte(0) orelse break;
+            const b = in.next() orelse break;
             got = true;
             buf.push(b);
             if (b == '\n') break;
@@ -6007,7 +6320,10 @@ fn evalString(text: []const u8) u8 {
 
 fn runText(text0: []const u8, feeder: ?*Feeder) u8 {
     var buf = u.Vec(u8).init(A);
-    for (text0) |ch| buf.push(ch);
+    buf.pushSlice(text0);
+    // function bodies stay in use: their tree and source text are kept
+    var keep_text = feeder != null;
+    defer if (!keep_text) buf.deinit();
     var start: usize = 0;
     var st: u8 = last_status;
     var base_line: u32 = 1;
@@ -6016,11 +6332,21 @@ fn runText(text0: []const u8, feeder: ?*Feeder) u8 {
         // nothing buffered yet: the first prompt is shown by fill()
     }
     while (true) {
-        if (flow == .exit_ or flow == .return_) break;
+        if (flow == .exit_ or flow == .return_ or flow == .discard) break;
         var p = P.Parser.init(buf.items[start..]);
         p.aliases = aliasLookup;
         p.line = base_line;
-        const parsed = p.parseComplete() catch |e| {
+        var arena = takeArena();
+        const functions = P.functions;
+        defer if (P.functions == functions) giveArena(&arena) else {
+            keep_text = true;
+        };
+        const parsed = blk: {
+            const outer = P.A;
+            P.A = arena.allocator();
+            defer P.A = outer;
+            break :blk p.parseComplete();
+        } catch |e| {
             if (e == error.Incomplete) {
                 if (feeder) |f| {
                     if (f.fill(&buf, false)) continue;
@@ -6066,6 +6392,11 @@ fn runText(text0: []const u8, feeder: ?*Feeder) u8 {
         start += consumed;
         base_line = p.line;
         if (!opt_n) st = execNode(parsed.?);
+        if (flow == .discard) {
+            flow = .none;
+            st = 1;
+            last_status = 1;
+        }
         checkTraps();
         reapBg();
         if (flow != .none) break;
@@ -6107,7 +6438,7 @@ fn runExitTrap() void {
 fn initShell() void {
     pos_args = u.Vec([]const u8).init(A);
     shell_pid = @intCast(c.getpid());
-    start_time = nowSecs();
+    start_time = u.nowSecs();
     @import("printf.zig").bash_mode = true;
     for (u.raw_env) |kv| {
         const p = kv orelse continue;
@@ -6139,11 +6470,6 @@ fn initShell() void {
     }
     _ = setVar("OPTIND", "1");
     if (!vars.contains("PATH")) _ = setVar("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-}
-
-fn isTty(fd: i32) bool {
-    var t: [64]u8 = undefined;
-    return u.ok(linux.ioctl(fd, 0x5401, @intFromPtr(&t)));
 }
 
 pub fn runApplet(args: []const []const u8) u8 {
@@ -6198,14 +6524,14 @@ pub fn runApplet(args: []const []const u8) u8 {
             arg0 = args[i];
             i += 1;
         }
-        for (args[i..]) |x| pos_args.push(x);
+        setArgs(ownArgs(args[i..]));
         interactive = force_interactive;
         setupSignals();
         st = runText(text, null);
     } else if (i < args.len and !read_stdin) {
         const path = args[i];
         arg0 = path;
-        for (args[i + 1 ..]) |x| pos_args.push(x);
+        setArgs(ownArgs(args[i + 1 ..]));
         const text = readWhole(path) orelse {
             u.errf("sh: {s}: {s}\n", .{ path, "No such file or directory" });
             return 127;
@@ -6214,8 +6540,8 @@ pub fn runApplet(args: []const []const u8) u8 {
         setupSignals();
         st = runText(text, null);
     } else {
-        for (args[i..]) |x| pos_args.push(x);
-        interactive = force_interactive or (isTty(0) and isTty(2));
+        setArgs(ownArgs(args[i..]));
+        interactive = force_interactive or (u.isTty(0) and u.isTty(2));
         setupSignals();
         var f = Feeder{};
         if (interactive) {

@@ -44,6 +44,7 @@ fn parseCount(prog_opt: []const u8, v: []const u8) ?usize {
 const State = struct {
     opts: Options,
     file: u.File,
+    pending: u.Vec(u8) = .init(u.alloc), // output not written yet
     prev: std.ArrayList(u8) = .empty,
     have: bool = false,
     count: usize = 0,
@@ -52,7 +53,14 @@ const State = struct {
     failed: bool = false,
 
     fn write(self: *State, data: []const u8) void {
-        if (!self.file.write(data)) {
+        self.pending.pushSlice(data);
+        if (self.pending.items.len >= 32 * 1024) self.flush();
+    }
+
+    fn flush(self: *State) void {
+        const data = self.pending.items;
+        self.pending.items.len = 0;
+        if (data.len > 0 and !self.file.write(data)) {
             if (!self.failed) u.err("uniq: write error\n");
             self.failed = true;
         }
@@ -224,19 +232,26 @@ pub fn run(args: []const []const u8) u8 {
         const rc = linux.read(source.fd, &buffer, buffer.len);
         if (u.errno(rc) == .INTR) continue;
         if (!u.ok(rc)) {
+            st.flush();
             u.errf("uniq: {s}: {s}\n", .{ name, u.strerr(u.errno(rc)) });
             return 1;
         }
         if (rc == 0) break;
-        for (buffer[0..rc]) |byte| {
-            if (byte == opts.terminator) {
+        var rest: []const u8 = buffer[0..rc];
+        while (std.mem.indexOfScalar(u8, rest, opts.terminator)) |at| {
+            if (current.items.len == 0) st.feed(rest[0..at]) else {
+                current.appendSlice(u.alloc, rest[0..at]) catch return 1;
                 st.feed(current.items);
                 current.clearRetainingCapacity();
-            } else current.append(u.alloc, byte) catch return 1;
+            }
+            rest = rest[at + 1 ..];
         }
+        current.appendSlice(u.alloc, rest) catch return 1;
+        if (rc < buffer.len) st.flush(); // the producer may be slow: show what we have
         if (st.failed) return 1;
     }
     if (current.items.len > 0) st.feed(current.items);
     st.endGroup();
+    st.flush();
     return if (st.failed) 1 else 0;
 }

@@ -5,6 +5,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
+const Crc32 = @import("crc32.zig").Crc32;
 const g = @import("getopt.zig");
 const lz = @import("lzmacodec.zig");
 
@@ -29,7 +30,7 @@ fn errText(e: anyerror) []const u8 {
 // ---------------------------------------------------------------- integrity checks
 const Check = struct {
     kind: CheckKind,
-    c32: std.hash.Crc32 = std.hash.Crc32.init(),
+    c32: Crc32 = Crc32.init(),
     c64: std.hash.crc.Crc64Xz = std.hash.crc.Crc64Xz.init(),
     sha: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
 
@@ -88,14 +89,8 @@ const OutCtx = struct {
     discard: bool = false,
 };
 
-fn writeAll(fd: i32, data: []const u8) lz.Error!void {
-    var off: usize = 0;
-    while (off < data.len) {
-        const r = linux.write(fd, data.ptr + off, data.len - off);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r)) return error.Io;
-        off += r;
-    }
+fn writeAll(fd: i32, data: []const u8) error{Io}!void {
+    if (!(u.File{ .fd = fd }).write(data)) return error.Io;
 }
 
 fn sinkWrite(ctx: *anyopaque, data: []const u8) lz.Error!void {
@@ -150,7 +145,7 @@ fn decodeXzStream(src: *lz.Source, oc: *OutCtx, info: *StreamInfo) XzError!void 
     var hdr: [12]u8 = undefined;
     try src.read(&hdr);
     if (!std.mem.eql(u8, hdr[0..6], "\xFD7zXZ\x00")) return error.Format;
-    if (std.hash.Crc32.hash(hdr[6..8]) != std.mem.readInt(u32, hdr[8..12], .little)) return error.Corrupt;
+    if (Crc32.hash(hdr[6..8]) != std.mem.readInt(u32, hdr[8..12], .little)) return error.Corrupt;
     if (hdr[6] != 0 or hdr[7] & 0xf0 != 0) return error.Unsupported;
     const kind = kindFromId(hdr[7] & 0x0f) orelse return error.Unsupported;
     info.check = kind;
@@ -165,7 +160,7 @@ fn decodeXzStream(src: *lz.Source, oc: *OutCtx, info: *StreamInfo) XzError!void 
         defer u.alloc.free(bh);
         bh[0] = hb;
         try src.read(bh[1..]);
-        if (std.hash.Crc32.hash(bh[0 .. hsize - 4]) != std.mem.readInt(u32, bh[hsize - 4 ..][0..4], .little)) return error.Corrupt;
+        if (Crc32.hash(bh[0 .. hsize - 4]) != std.mem.readInt(u32, bh[hsize - 4 ..][0..4], .little)) return error.Corrupt;
         const bflags = bh[1];
         const nfilters: usize = (bflags & 3) + 1;
         var off: usize = 2;
@@ -250,7 +245,7 @@ fn decodeXzStream(src: *lz.Source, oc: *OutCtx, info: *StreamInfo) XzError!void 
     var ft: [12]u8 = undefined;
     try src.read(&ft);
     if (!std.mem.eql(u8, ft[10..12], "YZ")) return error.Corrupt;
-    if (std.hash.Crc32.hash(ft[4..10]) != std.mem.readInt(u32, ft[0..4], .little)) return error.Corrupt;
+    if (Crc32.hash(ft[4..10]) != std.mem.readInt(u32, ft[0..4], .little)) return error.Corrupt;
     if (!std.mem.eql(u8, ft[8..10], &stream_hdr_flags)) return error.Corrupt;
     if ((@as(u64, std.mem.readInt(u32, ft[4..8], .little)) + 1) * 4 != idx_size + 4) return error.Corrupt;
 }
@@ -322,7 +317,7 @@ fn vecAppend(ctx: *anyopaque, data: []const u8) lz.Error!void {
 
 fn compressXz(data: []const u8, level: Level, kind: CheckKind, out: *u.Vec(u8)) XzError!void {
     var hdr = [_]u8{ 0xFD, '7', 'z', 'X', 'Z', 0, 0, @intFromEnum(kind), 0, 0, 0, 0 };
-    std.mem.writeInt(u32, hdr[8..12], std.hash.Crc32.hash(hdr[6..8]), .little);
+    std.mem.writeInt(u32, hdr[8..12], Crc32.hash(hdr[6..8]), .little);
     out.pushSlice(&hdr);
     var index = u.Vec(u8).init(u.alloc);
     index.push(0);
@@ -334,7 +329,7 @@ fn compressXz(data: []const u8, level: Level, kind: CheckKind, out: *u.Vec(u8)) 
         const dict = if (data.len < level.dict) @max(@as(u32, 4096), std.math.ceilPowerOfTwo(u32, @intCast(@min(data.len, 1 << 30))) catch level.dict) else level.dict;
         const dprop = dictToProp(@max(dict, 4096));
         var bh = [_]u8{ 2, 0, 0x21, 1, dprop, 0, 0, 0, 0, 0, 0, 0 };
-        std.mem.writeInt(u32, bh[8..12], std.hash.Crc32.hash(bh[0..8]), .little);
+        std.mem.writeInt(u32, bh[8..12], Crc32.hash(bh[0..8]), .little);
         out.pushSlice(&bh);
         const start = out.items.len;
         try lz.lzma2Encode(data, .{ .dict_size = @intCast(dictFromProp(dprop).?), .nice_len = level.nice, .depth = level.depth, .lazy = level.lazy }, out, vecAppend);
@@ -350,14 +345,14 @@ fn compressXz(data: []const u8, level: Level, kind: CheckKind, out: *u.Vec(u8)) 
     }
     index.pushN(0, (4 - (index.items.len % 4)) % 4);
     var c: [4]u8 = undefined;
-    std.mem.writeInt(u32, &c, std.hash.Crc32.hash(index.items), .little);
+    std.mem.writeInt(u32, &c, Crc32.hash(index.items), .little);
     index.pushSlice(&c);
     out.pushSlice(index.items);
     var ft: [12]u8 = undefined;
     std.mem.writeInt(u32, ft[4..8], @intCast(index.items.len / 4 - 1), .little);
     ft[8] = 0;
     ft[9] = @intFromEnum(kind);
-    std.mem.writeInt(u32, ft[0..4], std.hash.Crc32.hash(ft[4..10]), .little);
+    std.mem.writeInt(u32, ft[0..4], Crc32.hash(ft[4..10]), .little);
     ft[10] = 'Y';
     ft[11] = 'Z';
     out.pushSlice(&ft);
@@ -403,23 +398,7 @@ fn wmsg(cfg: *const Cfg, comptime fmt: []const u8, args: anytype) void {
     u.errf("{s}: " ++ fmt ++ "\n", .{cfg.prog} ++ args);
 }
 
-fn readAllFd(fd: i32) ?[]u8 {
-    var data = u.Vec(u8).init(u.alloc);
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const r = linux.read(fd, &buf, buf.len);
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r)) return null;
-        if (r == 0) break;
-        data.pushSlice(buf[0..r]);
-    }
-    return data.items;
-}
-
-fn isTty(fd: i32) bool {
-    var t: linux.termios = undefined;
-    return u.ok(linux.ioctl(fd, 0x5401, @intFromPtr(&t)));
-}
+const readAllFd = @import("input.zig").readFd;
 
 /// Decode everything readable from `in_fd` to `out_fd` (or discard). Returns error on bad data.
 fn decodeAll(cfg: *const Cfg, in_fd: i32, out_fd: i32, discard: bool, info_out: ?*StreamInfo) XzError!void {
@@ -594,7 +573,7 @@ fn processFile(cfg: *const Cfg, name: []const u8) u8 {
                     return 0;
                 }
             }
-            if (is_stdin and isTty(0)) {
+            if (is_stdin and u.isTty(0)) {
                 msg(cfg, "Compressed data cannot be read from a terminal", .{});
                 return 1;
             }
@@ -658,7 +637,7 @@ fn processFile(cfg: *const Cfg, name: []const u8) u8 {
                     warned = true;
                     return 0;
                 }
-            } else if (isTty(1)) {
+            } else if (u.isTty(1)) {
                 msg(cfg, "Compressed data cannot be written to a terminal", .{});
                 return 1;
             }

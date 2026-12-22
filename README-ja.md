@@ -132,6 +132,7 @@ Zig 0.16.x、rpmbuild、Python 3、binutils、bzip2、gzipと比較用GNUコマ�
 本体は`/usr/bin/cmdbox`に配置し、`/bin/busybox`からも呼び出せます。
 `Provides: busybox`と`Obsoletes: busybox < 2.0`により旧パッケージを置き換えます。
 Zig実装のHTTP/HTTPSにより`Provides: wget`も提供します。外部のダウンロードコマンドには依存しません。
+**IPv6:** `ping`・`traceroute`・`nslookup`・`telnet`・`whois`・`rdate`・`ntpd`・`ftpput`・`wget`・`curl`はIPv4とIPv6の両方で動きます（`ping`・`traceroute`・`telnet`・`wget`・`curl`は`-4`／`-6`で指定可能。`ping6`・`traceroute6`もあります）。リンクローカルアドレスは`ping fe80::1%eth0`または`ping -I eth0 fe80::1`のように指定します。`route -6`でIPv6経路の表示・追加・削除ができます。`arping`とDHCP系はIPv4専用です。
 HTTPSの検証にはシステムのPEM CA bundleまたは`--ca-certificate`を使用します。
 対応済み68コマンドは旧BusyBoxの所有パスに配置し、既存コマンドを置き換えます。
 旧BusyBoxに加えてGNU等も同じパスを所有している環境では、RPMのファイル置換指定が必要です。
@@ -165,6 +166,7 @@ python3 tests/temp_compat.py zig-out/bin/cmdbox
 python3 tests/extended_compat.py zig-out/bin/cmdbox
 python3 tests/compression_compat.py zig-out/bin/cmdbox
 python3 tests/wget_compat.py zig-out/bin/cmdbox
+sudo python3 tests/ipv6_compat.py zig-out/bin/cmdbox
 python3 tests/package_layout.py
 ```
 

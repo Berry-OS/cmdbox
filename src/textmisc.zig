@@ -7,34 +7,12 @@ const linux = std.os.linux;
 const u = @import("util.zig");
 const g = @import("getopt.zig");
 const input = @import("input.zig");
+const mem = @import("memops.zig");
 
-const HELP: u8 = 200;
-const VERSION: u8 = 201;
-
-fn readFd(fd: i32) ?[]u8 {
-    var cap: usize = 64 * 1024;
-    if (u.statFd(fd)) |st| {
-        if (st.mode & linux.S.IFMT == linux.S.IFREG and st.size > 0) cap = @intCast(st.size +| 1);
-    }
-    var buf = u.alloc.alloc(u8, cap) catch return null;
-    var len: usize = 0;
-    while (true) {
-        if (len == buf.len) buf = u.alloc.realloc(buf, buf.len + buf.len / 2 + 4096) catch return null;
-        const rc = linux.read(fd, buf.ptr + len, buf.len - len);
-        if (u.errno(rc) == .INTR) continue;
-        if (!u.ok(rc)) {
-            u.alloc.free(buf);
-            return null;
-        }
-        if (rc == 0) break;
-        len += rc;
-    }
-    return buf[0..len];
-}
 
 /// read a whole operand ("-" = stdin); prints the GNU diagnostic on failure
 fn slurp(prog: []const u8, name: []const u8) ?[]u8 {
-    if (std.mem.eql(u8, name, "-")) return readFd(0) orelse {
+    if (std.mem.eql(u8, name, "-")) return input.readFd(0) orelse {
         u.errf("{s}: standard input: read error\n", .{prog});
         return null;
     };
@@ -43,7 +21,7 @@ fn slurp(prog: []const u8, name: []const u8) ?[]u8 {
         u.errf("{s}: {s}: {s}\n", .{ prog, name, u.strerr(u.errno(rc)) });
         return null;
     }
-    const d = readFd(@intCast(rc));
+    const d = input.readFd(@intCast(rc));
     _ = linux.close(@intCast(rc));
     return d orelse {
         u.errf("{s}: {s}: read error\n", .{ prog, name });
@@ -51,22 +29,39 @@ fn slurp(prog: []const u8, name: []const u8) ?[]u8 {
     };
 }
 
-fn common(prog: []const u8, key: u8, usage: []const u8) ?u8 {
-    if (key == HELP) {
-        u.out(usage);
-        return 0;
-    }
-    if (key == VERSION) {
-        u.outf("{s} (cmdbox)\n", .{prog});
-        return 0;
-    }
-    return null;
+/// streaming counterpart of slurp(), with the same diagnostics
+fn openText(prog: []const u8, name: []const u8, delim: u8) ?input.Reader {
+    return input.Reader.open(name, true, delim) orelse {
+        const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
+        u.errf("{s}: {s}: {s}\n", .{ prog, name, u.strerr(u.errno(rc)) });
+        return null;
+    };
 }
 
-const hv = [_]g.Opt{
-    .{ .name = "help", .key = HELP },
-    .{ .name = "version", .key = VERSION },
-};
+fn closeText(prog: []const u8, rd: *input.Reader) bool {
+    defer rd.close();
+    if (rd.failed) u.errf("{s}: {s}: read error\n", .{ prog, if (rd.fd == 0) "standard input" else rd.name });
+    return !rd.failed;
+}
+
+/// the unread part of the window, refilled when empty; null at the end
+fn nextChunk(rd: *input.Reader) ?[]const u8 {
+    if (!rd.fill()) return null;
+    const chunk = rd.buf[rd.start..rd.end];
+    rd.start = rd.end;
+    return chunk;
+}
+
+/// hand finished output to stdout once there is a block's worth
+fn spill(o: *u.Vec(u8)) void {
+    if (o.items.len < 32 * 1024) return;
+    u.out(o.items);
+    o.items.len = 0;
+}
+
+const common = g.common;
+
+const hv = g.help_version;
 
 // ===================== tac =====================
 /// tac for regular files with a one-byte separator: read the file backwards in chunks,
@@ -232,62 +227,43 @@ pub fn rev(args: []const []const u8) u8 {
     };
     const sep: u8 = if (zero) 0 else '\n';
     var rc: u8 = 0;
+    var o = u.Vec(u8).init(u.alloc);
     for (files.items) |name| {
-        const data = blk: {
-            if (std.mem.eql(u8, name, "-")) break :blk slurp("rev", name) orelse {
-                rc = 1;
-                continue;
-            };
-            const f = u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse {
-                u.errf("rev: cannot open {s}: No such file or directory\n", .{name});
-                rc = 1;
-                continue;
-            };
-            f.close();
-            break :blk slurp("rev", name) orelse {
-                rc = 1;
-                continue;
-            };
+        var rd = input.Reader.open(name, true, sep) orelse {
+            u.errf("rev: cannot open {s}: No such file or directory\n", .{name});
+            rc = 1;
+            continue;
         };
-        var o = u.Vec(u8).init(u.alloc);
-        var it = std.mem.splitScalar(u8, data, sep);
-        var bad = false;
-        while (it.next()) |ln| {
-            const last = it.peek() == null;
-            if (last and ln.len == 0) break;
-            // reverse by code points; invalid input is an error like fgetwc() in util-linux
-            var items = u.Vec([]const u8).init(u.alloc);
-            var j: usize = 0;
-            while (j < ln.len) {
-                const b = ln[j];
-                if (b < 0x80) {
-                    items.push(ln[j .. j + 1]);
-                    j += 1;
-                    continue;
-                }
-                const l = if (utf8) (std.unicode.utf8ByteSequenceLength(b) catch 0) else 0;
-                if (l < 2 or j + l > ln.len or !std.unicode.utf8ValidateSlice(ln[j .. j + l])) {
-                    bad = true;
-                    break;
-                }
-                items.push(ln[j .. j + l]);
-                j += l;
+        while (rd.next()) |rec| {
+            o.items.len = 0;
+            if (!reverse(rec.text, utf8, &o)) {
+                u.err("rev: fgetwc() failed: Invalid or incomplete multibyte or wide character\n");
+                return 1;
             }
-            if (bad) break;
-            var k = items.items.len;
-            while (k > 0) {
-                k -= 1;
-                o.pushSlice(items.items[k]);
-            }
-            if (!last) o.push(sep);
+            if (rec.terminated) o.push(sep);
+            u.out(o.items);
         }
-        u.out(o.items);
-        if (bad) {
-            u.err("rev: fgetwc() failed: Invalid or incomplete multibyte or wide character\n");
-            return 1;
-        }
+        if (!closeText("rev", &rd)) rc = 1;
     }
     return rc;
+}
+
+/// Append `line` reversed by code points; false on invalid input, an error like fgetwc() in util-linux
+fn reverse(line: []const u8, utf8: bool, o: *u.Vec(u8)) bool {
+    o.pushN(0, line.len);
+    var at = o.items.len; // filled from the back
+    var j: usize = 0;
+    while (j < line.len) {
+        var l: usize = 1;
+        if (line[j] >= 0x80) {
+            l = if (utf8) (std.unicode.utf8ByteSequenceLength(line[j]) catch 0) else 0;
+            if (l < 2 or j + l > line.len or !std.unicode.utf8ValidateSlice(line[j..][0..l])) return false;
+        }
+        at -= l;
+        if (l == 1) o.items[at] = line[j] else @memcpy(o.items[at..][0..l], line[j..][0..l]);
+        j += l;
+    }
+    return true;
 }
 
 // ===================== nl =====================
@@ -366,14 +342,12 @@ pub fn nl(args: []const []const u8) u8 {
     var blank_run: usize = 0;
     var rc: u8 = 0;
     for (files.items) |name| {
-        var rd = input.Reader.open(name, true, '\n') orelse {
-            // same diagnostic as the other slurping applets
-            _ = slurp("nl", name);
+        var rd = openText("nl", name, '\n') orelse {
             rc = 1;
             continue;
         };
-        defer rd.close();
         var o = u.Vec(u8).init(u.alloc);
+        defer o.deinit();
         while (rd.next()) |rec| {
             const ln = rec.text;
             o.items.len = 0;
@@ -389,7 +363,11 @@ pub fn nl(args: []const []const u8) u8 {
                 blank_run += 1;
                 if (blank_run < join) number_it = false else blank_run = 0;
             } else if (!blank) blank_run = 0;
-            if (number_it) {
+            if (number_it and n >= 0 and fmt[0] == 'r') {
+                u.putUint(&o, @intCast(n), 10, width, if (fmt[1] == 'z') '0' else ' ');
+                o.pushSlice(sepstr);
+                n += inc;
+            } else if (number_it) {
                 var tmp: [64]u8 = undefined;
                 const digits = std.fmt.bufPrint(&tmp, "{d}", .{n}) catch "";
                 if (std.mem.eql(u8, fmt, "rz")) {
@@ -421,7 +399,7 @@ pub fn nl(args: []const []const u8) u8 {
             o.push('\n');
             u.out(o.items);
         }
-        if (rd.failed) rc = 1;
+        if (!closeText("nl", &rd)) rc = 1;
     }
     return rc;
 }
@@ -467,61 +445,80 @@ pub fn fold(args: []const []const u8) u8 {
     if (files.items.len == 0) files.push("-");
     var rc: u8 = 0;
     for (files.items) |name| {
-        const data = slurp("fold", name) orelse {
+        var rd = openText("fold", name, '\n') orelse {
             rc = 1;
             continue;
         };
         var o = u.Vec(u8).init(u.alloc);
+        defer o.deinit();
         var col: usize = 0;
         var line = u.Vec(u8).init(u.alloc); // pending text of the current output line
-        for (data) |ch| {
-            if (ch == '\n') {
-                o.pushSlice(line.items);
-                o.push('\n');
-                line.items.len = 0;
-                col = 0;
-                continue;
-            }
-            if (ch == '\r') {
-                line.push(ch);
-                col = 0;
-                continue;
-            }
-            if (ch == 8) {
-                line.push(ch);
-                if (col > 0) col -= 1;
-                continue;
-            }
-            const w: usize = if (ch == '\t') 8 - (col % 8) else if (bytes or ((ch & 0xc0) != 0x80)) 1 else 0;
-            if (col + w > width and !(ch & 0xc0 == 0x80 and !bytes)) {
-                // break the line
-                if (spaces) {
-                    if (std.mem.lastIndexOfAny(u8, line.items, " \t")) |sp| {
-                        o.pushSlice(line.items[0 .. sp + 1]);
-                        o.push('\n');
-                        const rest = u.alloc.dupe(u8, line.items[sp + 1 ..]) catch "";
-                        line.items.len = 0;
-                        line.pushSlice(rest);
-                        col = 0;
-                        for (rest) |rc2| col += if (rc2 == '\t') 8 - (col % 8) else if (bytes or ((rc2 & 0xc0) != 0x80)) @as(usize, 1) else 0;
+        defer line.deinit();
+        while (nextChunk(&rd)) |chunk| {
+            var i: usize = 0;
+            while (i < chunk.len) {
+                // as much printable ASCII as fits on the line in one go
+                const from = i;
+                const stop = @min(chunk.len, i + (width -| col));
+                while (i < stop and chunk[i] >= ' ' and chunk[i] < 0x7f) i += 1;
+                if (i > from) {
+                    line.pushSlice(chunk[from..i]);
+                    col += i - from;
+                    continue;
+                }
+                const ch = chunk[i];
+                i += 1;
+                if (ch == '\n') {
+                    o.pushSlice(line.items);
+                    o.push('\n');
+                    line.items.len = 0;
+                    col = 0;
+                    spill(&o);
+                    continue;
+                }
+                if (ch == '\r') {
+                    line.push(ch);
+                    col = 0;
+                    continue;
+                }
+                if (ch == 8) {
+                    line.push(ch);
+                    if (col > 0) col -= 1;
+                    continue;
+                }
+                const w: usize = if (ch == '\t') 8 - (col % 8) else if (bytes or ((ch & 0xc0) != 0x80)) 1 else 0;
+                if (col + w > width and !(ch & 0xc0 == 0x80 and !bytes)) {
+                    // break the line
+                    if (spaces) {
+                        if (std.mem.lastIndexOfAny(u8, line.items, " \t")) |sp| {
+                            o.pushSlice(line.items[0 .. sp + 1]);
+                            o.push('\n');
+                            const rest = line.items[0 .. line.items.len - sp - 1];
+                            std.mem.copyForwards(u8, rest, line.items[sp + 1 ..]);
+                            line.items = rest;
+                            col = 0;
+                            for (rest) |rc2| col += if (rc2 == '\t') 8 - (col % 8) else if (bytes or ((rc2 & 0xc0) != 0x80)) @as(usize, 1) else 0;
+                        } else {
+                            o.pushSlice(line.items);
+                            o.push('\n');
+                            line.items.len = 0;
+                            col = 0;
+                        }
                     } else {
                         o.pushSlice(line.items);
                         o.push('\n');
                         line.items.len = 0;
                         col = 0;
                     }
-                } else {
-                    o.pushSlice(line.items);
-                    o.push('\n');
-                    line.items.len = 0;
-                    col = 0;
                 }
+                line.push(ch);
+                col += if (ch == '\t') 8 - (col % 8) else if (bytes or ((ch & 0xc0) != 0x80)) @as(usize, 1) else 0;
+                spill(&o);
             }
-            line.push(ch);
-            col += if (ch == '\t') 8 - (col % 8) else if (bytes or ((ch & 0xc0) != 0x80)) @as(usize, 1) else 0;
         }
         o.pushSlice(line.items);
         u.out(o.items);
+        if (!closeText("fold", &rd)) rc = 1;
     }
     return rc;
 }
@@ -567,84 +564,58 @@ pub fn paste(args: []const []const u8) u8 {
     var files = p.operands;
     if (files.items.len == 0) files.push("-");
     if (delims.items.len == 0) delims.push(0);
-    var contents = u.Vec([]const u8).init(u.alloc);
+    // one reader per operand; every "-" shares standard input, taking lines in turn
     var rc: u8 = 0;
-    var dash_count: usize = 0;
-    for (files.items) |name| if (std.mem.eql(u8, name, "-")) {
-        dash_count += 1;
-    };
-    var dash_parts = u.Vec(u.Vec(u8)).init(u.alloc);
-    if (dash_count > 1) {
-        // several "-" operands share standard input line by line
-        const all = readFd(0) orelse "";
-        var k: usize = 0;
-        while (k < dash_count) : (k += 1) dash_parts.push(u.Vec(u8).init(u.alloc));
-        var it = std.mem.splitScalar(u8, all, term);
-        var idx: usize = 0;
-        while (it.next()) |ln| {
-            if (it.peek() == null and ln.len == 0) break;
-            dash_parts.items[idx % dash_count].pushSlice(ln);
-            dash_parts.items[idx % dash_count].push(term);
-            idx += 1;
-        }
-    }
-    var dash_seen: usize = 0;
+    var stdin: ?*input.Reader = null;
+    var readers = u.Vec(?*input.Reader).init(u.alloc);
     for (files.items) |name| {
-        if (dash_count > 1 and std.mem.eql(u8, name, "-")) {
-            contents.push(dash_parts.items[dash_seen].items);
-            dash_seen += 1;
+        const is_stdin = std.mem.eql(u8, name, "-");
+        if (is_stdin and stdin != null) {
+            readers.push(stdin);
             continue;
         }
-        contents.push(slurp("paste", name) orelse {
+        const rd = u.alloc.create(input.Reader) catch return 1;
+        rd.* = openText("paste", name, term) orelse {
             rc = 1;
-            contents.push("");
+            readers.push(null); // an empty column
             continue;
-        });
+        };
+        if (is_stdin) stdin = rd;
+        readers.push(rd);
     }
     var o = u.Vec(u8).init(u.alloc);
     if (serial) {
-        for (contents.items) |d| {
-            var it = std.mem.splitScalar(u8, d, term);
-            var di: usize = 0;
-            var first = true;
-            while (it.next()) |ln| {
-                if (it.peek() == null and ln.len == 0) break;
-                if (!first) {
-                    o.push(delims.items[di % delims.items.len]);
-                    di += 1;
-                }
-                first = false;
-                o.pushSlice(ln);
-            }
-            o.push(term);
-        }
-    } else {
-        var lists = u.Vec(std.mem.SplitIterator(u8, .scalar)).init(u.alloc);
-        for (contents.items) |d| lists.push(std.mem.splitScalar(u8, d, term));
-        // count lines of each file
-        var maxn: usize = 0;
-        var counts = u.Vec(usize).init(u.alloc);
-        for (contents.items) |d| {
+        for (readers.items) |reader| {
             var n: usize = 0;
-            for (d) |ch| if (ch == term) {
-                n += 1;
+            if (reader) |rd| while (rd.next()) |rec| : (n += 1) {
+                if (n > 0) o.push(delims.items[(n - 1) % delims.items.len]);
+                o.pushSlice(rec.text);
+                spill(&o);
             };
-            if (d.len > 0 and d[d.len - 1] != term) n += 1;
-            counts.push(n);
-            maxn = @max(maxn, n);
-        }
-        var row: usize = 0;
-        while (row < maxn) : (row += 1) {
-            for (lists.items, 0..) |*it, fi| {
-                if (fi > 0) o.push(delims.items[(fi - 1) % delims.items.len]);
-                if (row < counts.items[fi]) {
-                    if (it.next()) |ln| o.pushSlice(ln);
-                }
-            }
             o.push(term);
         }
+    } else while (true) {
+        const row = o.items.len;
+        var any = false;
+        for (readers.items, 0..) |reader, k| {
+            if (k > 0) o.push(delims.items[(k - 1) % delims.items.len]);
+            if (reader) |rd| if (rd.next()) |rec| {
+                any = true;
+                o.pushSlice(rec.text);
+            };
+        }
+        if (!any) {
+            o.items.len = row;
+            break;
+        }
+        o.push(term);
+        spill(&o);
     }
     u.out(o.items);
+    for (readers.items) |reader| if (reader) |rd| if (rd.failed) {
+        u.errf("paste: {s}: read error\n", .{if (rd.fd == 0) "standard input" else rd.name});
+        rc = 1;
+    };
     return rc;
 }
 
@@ -686,20 +657,11 @@ pub fn comm(args: []const []const u8) u8 {
         u.err("Try 'comm --help' for more information.\n");
         return 1;
     }
-    const a = slurp("comm", ops[0]) orelse return 1;
-    const b = slurp("comm", ops[1]) orelse return 1;
-    var la = u.Vec([]const u8).init(u.alloc);
-    var lb = u.Vec([]const u8).init(u.alloc);
-    for ([_][]const u8{ a, b }, 0..) |d, k| {
-        var it = std.mem.splitScalar(u8, d, term);
-        while (it.next()) |ln| {
-            if (it.peek() == null and ln.len == 0) break;
-            if (k == 0) la.push(ln) else lb.push(ln);
-        }
-    }
+    var in: [2]input.Reader = undefined;
+    for (&in, ops) |*rd, name| rd.* = openText("comm", name, term) orelse return 1;
+    var cur = [2]?input.Record{ in[0].next(), in[1].next() };
+    var last = [2]u.Vec(u8){ u.Vec(u8).init(u.alloc), u.Vec(u8).init(u.alloc) }; // for --check-order
     var o = u.Vec(u8).init(u.alloc);
-    var i: usize = 0;
-    var j: usize = 0;
     var counts = [_]usize{ 0, 0, 0 };
     var disorder = false;
     const emit = struct {
@@ -711,38 +673,29 @@ pub fn comm(args: []const []const u8) u8 {
             out.push(t);
         }
     }.line;
-    while (i < la.items.len or j < lb.items.len) {
-        var ord: std.math.Order = undefined;
-        if (i >= la.items.len) ord = .gt else if (j >= lb.items.len) ord = .lt else ord = std.mem.order(u8, la.items[i], lb.items[j]);
-        if (check_order) {
-            if (i > 0 and i < la.items.len and std.mem.order(u8, la.items[i - 1], la.items[i]) == .gt and !disorder) {
-                u.errf("comm: file 1 is not in sorted order\n", .{});
+    while (cur[0] != null or cur[1] != null) {
+        const ord: std.math.Order = if (cur[0] == null) .gt else if (cur[1] == null) .lt else std.mem.order(u8, cur[0].?.text, cur[1].?.text);
+        spill(&o);
+        const col: usize = switch (ord) {
+            .lt => 0,
+            .gt => 1,
+            .eq => 2,
+        };
+        emit(&o, col, hide, delim, cur[if (col == 1) 1 else 0].?.text, term);
+        counts[col] += 1;
+        for (0..2) |k| if (col == k or col == 2) {
+            if (check_order) {
+                last[k].items.len = 0;
+                last[k].pushSlice(cur[k].?.text);
+            }
+            cur[k] = in[k].next();
+            if (check_order and !disorder and cur[k] != null and std.mem.order(u8, last[k].items, cur[k].?.text) == .gt) {
+                u.errf("comm: file {d} is not in sorted order\n", .{k + 1});
                 disorder = true;
             }
-            if (j > 0 and j < lb.items.len and std.mem.order(u8, lb.items[j - 1], lb.items[j]) == .gt and !disorder) {
-                u.errf("comm: file 2 is not in sorted order\n", .{});
-                disorder = true;
-            }
-        }
-        switch (ord) {
-            .lt => {
-                emit(&o, 0, hide, delim, la.items[i], term);
-                counts[0] += 1;
-                i += 1;
-            },
-            .gt => {
-                emit(&o, 1, hide, delim, lb.items[j], term);
-                counts[1] += 1;
-                j += 1;
-            },
-            .eq => {
-                emit(&o, 2, hide, delim, la.items[i], term);
-                counts[2] += 1;
-                i += 1;
-                j += 1;
-            },
-        }
+        };
     }
+    for (&in) |*rd| if (!closeText("comm", rd)) return 1;
     if (total) o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}{s}{d}{s}{d}{s}total\n", .{ counts[0], delim, counts[1], delim, counts[2], delim }) catch "");
     u.out(o.items);
     return if (disorder) 1 else 0;
@@ -808,32 +761,49 @@ pub fn expand(args: []const []const u8) u8 {
     if (files.items.len == 0) files.push("-");
     var rc: u8 = 0;
     for (files.items) |name| {
-        const data = slurp("expand", name) orelse {
+        var rd = openText("expand", name, '\n') orelse {
             rc = 1;
             continue;
         };
         var o = u.Vec(u8).init(u.alloc);
+        defer o.deinit();
         var col: usize = 0;
         var leading = true;
-        for (data) |ch| {
-            if (ch == '\t' and (!initial or leading)) {
-                const nx = nextStop(tabs.stops, tabs.rep, col);
-                o.pushN(' ', nx - col);
-                col = nx;
-            } else {
+        while (nextChunk(&rd)) |chunk| {
+            var i: usize = 0;
+            while (i < chunk.len) {
+                // printable ASCII goes through in runs
+                const from = i;
+                while (i < chunk.len and chunk[i] > ' ' and chunk[i] < 0x7f) i += 1;
+                if (i > from) {
+                    o.pushSlice(chunk[from..i]);
+                    col += i - from;
+                    leading = false;
+                    continue;
+                }
+                const ch = chunk[i];
+                i += 1;
+                if (ch == '\t' and (!initial or leading)) {
+                    const nx = nextStop(tabs.stops, tabs.rep, col);
+                    o.pushN(' ', nx - col);
+                    col = nx;
+                    continue;
+                }
+                o.push(ch);
                 if (ch == '\n') {
                     col = 0;
                     leading = true;
+                    spill(&o);
                 } else {
                     if (ch != ' ' and ch != '\t') leading = false;
                     if (ch == 8) {
                         if (col > 0) col -= 1;
                     } else if ((ch & 0xc0) != 0x80) col += 1;
                 }
-                o.push(ch);
             }
         }
         u.out(o.items);
+        if (!closeText("expand", &rd)) rc = 1;
     }
     return rc;
 }
@@ -866,14 +836,14 @@ pub fn unexpand(args: []const []const u8) u8 {
     if (files.items.len == 0) files.push("-");
     var rc: u8 = 0;
     for (files.items) |name| {
-        const data = slurp("unexpand", name) orelse {
+        var rd = openText("unexpand", name, '\n') orelse {
             rc = 1;
             continue;
         };
         var o = u.Vec(u8).init(u.alloc);
-        var it = std.mem.splitScalar(u8, data, '\n');
-        while (it.next()) |ln| {
-            if (it.peek() == null and ln.len == 0) break;
+        defer o.deinit();
+        while (rd.next()) |rec| {
+            const ln = rec.text;
             var col: usize = 0;
             var i: usize = 0;
             var leading = true;
@@ -890,7 +860,7 @@ pub fn unexpand(args: []const []const u8) u8 {
                         var cur = col;
                         while (true) {
                             const nx = nextStop(tabs.stops, tabs.rep, cur);
-                            if (nx <= ccol and (j - i > 1 or ln[i] == '\t' or nx - cur > 1 or true)) {
+                            if (nx <= ccol) {
                                 if (nx - cur == 1 and ccol - cur == 1 and ln[i] == ' ' and j - i == 1) break;
                                 o.push('\t');
                                 cur = nx;
@@ -902,16 +872,18 @@ pub fn unexpand(args: []const []const u8) u8 {
                     i = j;
                 } else {
                     leading = false;
-                    o.push(ln[i]);
-                    if (ln[i] == 8) {
-                        if (col > 0) col -= 1;
-                    } else if ((ln[i] & 0xc0) != 0x80) col += 1;
-                    i += 1;
+                    const start = i;
+                    while (i < ln.len and ln[i] != ' ' and ln[i] != '\t') : (i += 1) {
+                        if (ln[i] == 8) col -|= 1 else col += @intFromBool((ln[i] & 0xc0) != 0x80);
+                    }
+                    o.pushSlice(ln[start..i]);
                 }
             }
-            if (it.peek() != null) o.push('\n');
+            if (rec.terminated) o.push('\n');
+            spill(&o);
         }
         u.out(o.items);
+        if (!closeText("unexpand", &rd)) rc = 1;
     }
     return rc;
 }

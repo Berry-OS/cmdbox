@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const u = @import("util.zig");
+const input = @import("input.zig");
 const g = @import("getopt.zig");
 const color = @import("color.zig");
 const regex = @import("regex.zig");
@@ -63,9 +64,7 @@ fn setStyle(st: Style) void {
 }
 
 // ---------------------------------------------------------------- colour
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 fn colorCode(key: []const u8, default_code: []const u8) []const u8 {
     var code = default_code;
     var entries = std.mem.splitScalar(u8, palette, ':');
@@ -110,6 +109,7 @@ const File = struct {
 
 fn splitLines(data: []const u8) []const []const u8 {
     var result = u.Vec([]const u8).init(u.alloc);
+    result.reserveExact(std.mem.count(u8, data, "\n") + 1);
     var start: usize = 0;
     while (start < data.len) {
         const end = if (std.mem.indexOfScalarPos(u8, data, start, '\n')) |p| p + 1 else data.len;
@@ -167,6 +167,7 @@ fn anyNorm() bool {
 
 fn classify(f0: *File, f1: *File) void {
     var map = std.StringHashMapUnmanaged(u32){};
+    defer map.deinit(u.alloc);
     var next: u32 = 0;
     var tmp = u.Vec(u8).init(u.alloc);
     const files = [2]*File{ f0, f1 };
@@ -188,8 +189,8 @@ fn classify(f0: *File, f1: *File) void {
 const Seq = struct {
     xs: []const u32,
     ys: []const u32,
-    fd: []isize,
-    bd: []isize,
+    fd: []i32, // furthest x on each diagonal, forwards and backwards
+    bd: []i32,
     off: isize,
     chx: []bool,
     chy: []bool,
@@ -201,14 +202,12 @@ const SNAKE_LIMIT: isize = 20;
 inline fn eqAt(s: *const Seq, x: isize, y: isize) bool {
     return s.xs[@intCast(x)] == s.ys[@intCast(y)];
 }
-inline fn fdAt(s: *Seq, d: isize) *isize {
-    return &s.fd[@intCast(d + s.off)];
-}
-inline fn bdAt(s: *Seq, d: isize) *isize {
-    return &s.bd[@intCast(d + s.off)];
-}
-
 fn diag(s: *Seq, xoff: isize, xlim: isize, yoff: isize, ylim: isize, find_minimal: bool) Part {
+    const xs = s.xs.ptr;
+    const ys = s.ys.ptr;
+    // indexed by diagonal, which may be negative: wrapping arithmetic on the pointer
+    const fd = s.fd.ptr + @as(usize, @intCast(s.off));
+    const bd = s.bd.ptr + @as(usize, @intCast(s.off));
     const dmin = xoff - ylim;
     const dmax = xlim - yoff;
     const fmid = xoff - yoff;
@@ -218,56 +217,56 @@ fn diag(s: *Seq, xoff: isize, xlim: isize, yoff: isize, ylim: isize, find_minima
     var bmin = bmid;
     var bmax = bmid;
     const odd = @mod(fmid - bmid, 2) != 0;
-    fdAt(s, fmid).* = xoff;
-    bdAt(s, bmid).* = xlim;
+    fd[@bitCast(fmid)] = @intCast(xoff);
+    bd[@bitCast(bmid)] = @intCast(xlim);
     var cost: isize = 1;
     while (true) : (cost += 1) {
         var big_snake = false;
         if (fmin > dmin) {
             fmin -= 1;
-            fdAt(s, fmin - 1).* = -1;
+            fd[@bitCast(fmin - 1)] = @intCast(-1);
         } else fmin += 1;
         if (fmax < dmax) {
             fmax += 1;
-            fdAt(s, fmax + 1).* = -1;
+            fd[@bitCast(fmax + 1)] = @intCast(-1);
         } else fmax -= 1;
         var d = fmax;
         while (d >= fmin) : (d -= 2) {
-            const tlo = fdAt(s, d - 1).*;
-            const thi = fdAt(s, d + 1).*;
+            const tlo: isize = fd[@bitCast(d - 1)];
+            const thi: isize = fd[@bitCast(d + 1)];
             const x0 = if (tlo < thi) thi else tlo + 1;
             var x = x0;
             var y = x0 - d;
-            while (x < xlim and y < ylim and eqAt(s, x, y)) {
+            while (x < xlim and y < ylim and xs[@intCast(x)] == ys[@intCast(y)]) {
                 x += 1;
                 y += 1;
             }
             if (x - x0 > SNAKE_LIMIT) big_snake = true;
-            fdAt(s, d).* = x;
-            if (odd and bmin <= d and d <= bmax and bdAt(s, d).* <= x) return .{ .xmid = x, .ymid = y };
+            fd[@bitCast(d)] = @intCast(x);
+            if (odd and bmin <= d and d <= bmax and bd[@bitCast(d)] <= x) return .{ .xmid = x, .ymid = y };
         }
         if (bmin > dmin) {
             bmin -= 1;
-            bdAt(s, bmin - 1).* = std.math.maxInt(isize);
+            bd[@bitCast(bmin - 1)] = std.math.maxInt(i32);
         } else bmin += 1;
         if (bmax < dmax) {
             bmax += 1;
-            bdAt(s, bmax + 1).* = std.math.maxInt(isize);
+            bd[@bitCast(bmax + 1)] = std.math.maxInt(i32);
         } else bmax -= 1;
         d = bmax;
         while (d >= bmin) : (d -= 2) {
-            const tlo = bdAt(s, d - 1).*;
-            const thi = bdAt(s, d + 1).*;
+            const tlo: isize = bd[@bitCast(d - 1)];
+            const thi: isize = bd[@bitCast(d + 1)];
             const x0 = if (tlo < thi) tlo else thi - 1;
             var x = x0;
             var y = x0 - d;
-            while (xoff < x and yoff < y and eqAt(s, x - 1, y - 1)) {
+            while (xoff < x and yoff < y and xs[@intCast(x - 1)] == ys[@intCast(y - 1)]) {
                 x -= 1;
                 y -= 1;
             }
             if (x0 - x > SNAKE_LIMIT) big_snake = true;
-            bdAt(s, d).* = x;
-            if (!odd and fmin <= d and d <= fmax and x <= fdAt(s, d).*) return .{ .xmid = x, .ymid = y };
+            bd[@bitCast(d)] = @intCast(x);
+            if (!odd and fmin <= d and d <= fmax and x <= fd[@bitCast(d)]) return .{ .xmid = x, .ymid = y };
         }
         if (find_minimal) continue;
 
@@ -278,7 +277,7 @@ fn diag(s: *Seq, xoff: isize, xlim: isize, yoff: isize, ylim: isize, find_minima
             d = fmax;
             while (d >= fmin) : (d -= 2) {
                 const dd = d - fmid;
-                const x = fdAt(s, d).*;
+                const x: isize = fd[@bitCast(d)];
                 const y = x - d;
                 const v = (x - xoff) * 2 - dd;
                 if (v > 12 * (cost + (if (dd < 0) -dd else dd))) {
@@ -304,7 +303,7 @@ fn diag(s: *Seq, xoff: isize, xlim: isize, yoff: isize, ylim: isize, find_minima
             d = bmax;
             while (d >= bmin) : (d -= 2) {
                 const dd = d - bmid;
-                const x = bdAt(s, d).*;
+                const x: isize = bd[@bitCast(d)];
                 const y = x - d;
                 const v = (xlim - x) * 2 + dd;
                 if (v > 12 * (cost + (if (dd < 0) -dd else dd))) {
@@ -334,7 +333,7 @@ fn diag(s: *Seq, xoff: isize, xlim: isize, yoff: isize, ylim: isize, find_minima
             var fxbest: isize = 0;
             d = fmax;
             while (d >= fmin) : (d -= 2) {
-                var x = @min(fdAt(s, d).*, xlim);
+                var x: isize = @min(fd[@bitCast(d)], xlim);
                 var y = x - d;
                 if (ylim < y) {
                     x = ylim + d;
@@ -349,7 +348,7 @@ fn diag(s: *Seq, xoff: isize, xlim: isize, yoff: isize, ylim: isize, find_minima
             var bxbest: isize = 0;
             d = bmax;
             while (d >= bmin) : (d -= 2) {
-                var x = @max(xoff, bdAt(s, d).*);
+                var x: isize = @max(xoff, bd[@bitCast(d)]);
                 var y = x - d;
                 if (y < yoff) {
                     x = yoff + d;
@@ -610,8 +609,8 @@ fn computeHunks(f0: *File, f1: *File) []const Hunk {
     var seq = Seq{
         .xs = x0.items,
         .ys = x1.items,
-        .fd = u.alloc.alloc(isize, diag_len) catch @panic("oom"),
-        .bd = u.alloc.alloc(isize, diag_len) catch @panic("oom"),
+        .fd = u.alloc.alloc(i32, diag_len) catch @panic("oom"),
+        .bd = u.alloc.alloc(i32, diag_len) catch @panic("oom"),
         .off = @intCast(ry + 1),
         .chx = chx,
         .chy = chy,
@@ -1044,16 +1043,8 @@ fn charWidth(cp: u21) usize {
     return 1;
 }
 
-fn utf8Locale() bool {
-    const l = u.getEnv("LC_ALL") orelse u.getEnv("LC_CTYPE") orelse u.getEnv("LANG") orelse "";
-    var buf: [64]u8 = undefined;
-    const n = @min(l.len, buf.len);
-    for (l[0..n], 0..) |ch, k| buf[k] = std.ascii.toLower(ch);
-    return std.mem.indexOf(u8, buf[0..n], "utf-8") != null or std.mem.indexOf(u8, buf[0..n], "utf8") != null;
-}
-
 fn halfLine(buf: *u.Vec(u8), text: []const u8, indent: usize, out_bound: usize) usize {
-    const utf8 = utf8Locale();
+    const utf8 = u.utf8Locale();
     var in_pos: usize = 0;
     var out_pos: usize = 0;
     var i: usize = 0;
@@ -1188,19 +1179,10 @@ fn readAll(name: []const u8) ?[]const u8 {
     defer if (fd != 0) {
         _ = std.os.linux.close(fd);
     };
-    var data = u.Vec(u8).init(u.alloc);
-    var chunk: [65536]u8 = undefined;
-    while (true) {
-        const rc = std.os.linux.read(fd, &chunk, chunk.len);
-        if (u.errno(rc) == .INTR) continue;
-        if (!u.ok(rc)) {
-            u.errf("diff: {s}: {s}\n", .{ name, u.strerr(u.errno(rc)) });
-            return null;
-        }
-        if (rc == 0) break;
-        data.pushSlice(chunk[0..rc]);
-    }
-    return data.items;
+    return input.slurpFd(fd) catch {
+        u.errf("diff: {s}: {s}\n", .{ name, u.strerr(input.read_errno) });
+        return null;
+    };
 }
 
 fn looksBinary(data: []const u8) bool {
@@ -1633,7 +1615,7 @@ pub fn run(args: []const []const u8) u8 {
 
     // operands
     var ops = u.Vec([]const u8).init(u.alloc);
-    for (p.operands.items) |x| ops.push(x);
+    ops.pushSlice(p.operands.items);
     if (from_file) |ff| {
         if (ops.items.len == 0) return usageErr(std.fmt.allocPrint(u.alloc, "missing operand after '{s}'", .{if (args.len > 0) args[args.len - 1] else "diff"}) catch "missing operand");
         // diff --from-file=F operand...: compare F with every operand

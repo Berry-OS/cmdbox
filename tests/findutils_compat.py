@@ -49,6 +49,7 @@ if has('xargs', b'GNU findutils'):
 ("a\0b\0","-0 echo"),("a b\0c\0","-0 -n1 echo"),("a,b,c","-d, echo"),("","echo none"),("","-r echo none"),("a b\n","-t echo"),("'a b' c\n","echo"),('"x y" z\n',"echo"),("a\\ b c\n","echo"),
 ("a b EOF c\n","-E EOF echo"),("a b c\n","-s 10 echo"),("a b c d e f\n","-s 12 echo"),("x\n","false"),("x\n","sh -c 'exit 255'"),("x\n","nonexistcmd_zz"),("a\nb\n","-n1 sh -c 'echo $0'"),
 ("1 2 3\n","-n2 printf [%s]\\n"),("a b\n","-i echo {}!"),("a  b\n","-n1 echo"),("a\n\n\nb\n","echo"),(" a \n","echo"),
+("3 1 2\n","-n1 -P0 true"),("1\n2\n","-n1 -P2 false"),("a\n","-P x echo"),("\n","-I{} echo {}"),(" a \n\nb\n","-d\\\\n -I{} echo [{}]"),
     ]
     for data, args in xcases:
         checks += 1
@@ -61,6 +62,40 @@ if has('xargs', b'GNU findutils'):
             print('XARGS DIFF:', repr(data), args, outs)
 else:
     print('GNU xargs not available: xargs comparison skipped')
+
+# -P really runs commands side by side: each waits for the other to have started
+with tempfile.TemporaryDirectory() as d:
+    checks += 1
+    script = 'touch %s/$0; for i in $(seq 100); do [ -e %s/$((3-$0)) ] && exit 0; sleep 0.05; done; exit 1' % (d, d)
+    r = subprocess.run([B, 'xargs', '-n1', '-P2', 'sh', '-c', script], input=b'1 2\n', capture_output=True, env=env)
+    if r.returncode != 0:
+        fails += 1
+        print('XARGS -P: not parallel', r)
+
+# -p asks on the terminal, and runs only what is confirmed
+import pty
+checks += 1
+pid, fd = pty.fork()
+if pid == 0:
+    r, w = os.pipe()
+    os.write(w, b'one two three\n')
+    os.close(w)
+    os.dup2(r, 0)
+    os.execv(B, [B, 'xargs', '-p', '-n1', 'echo', 'a b'])
+os.write(fd, b'y\nn\nyes\n')
+shown = b''
+while True:
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    shown += data
+rc = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+if rc != 0 or b"echo 'a b' two?..." not in shown or b'a b one\r\n' not in shown or b'a b three\r\n' not in shown or b'a b two\r\n' in shown:
+    fails += 1
+    print('XARGS -p:', rc, shown)
 
 if fails:
     sys.exit(1)

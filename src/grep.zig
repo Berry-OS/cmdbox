@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const u = @import("util.zig");
+const mem = @import("memops.zig");
 const input = @import("input.zig");
 const re = @import("regex.zig");
 const dfa = @import("dfa.zig");
@@ -41,10 +42,102 @@ const Options = struct {
     max: usize = std.math.maxInt(usize),
 };
 const Pattern = struct { text: []const u8, regex: ?re.Regex = null, literal: bool = false, dfa: ?*dfa.Dfa = null };
+/// With several patterns: one pass over a line for all of them.
+const AnyOf = union(enum) {
+    none,
+    literals: Literals,
+    dfa: *dfa.Dfa,
+
+    fn init(patterns: []const Pattern, opts: Options) AnyOf {
+        if (patterns.len < 2) return .none;
+        for (patterns) |p| {
+            if (!opts.fixed and !p.literal) break;
+        } else return if (Literals.init(patterns, opts.insensitive)) |l| .{ .literals = l } else .none;
+        if (opts.fixed or opts.delimiter != '\n') return .none;
+        const texts = u.alloc.alloc([]const u8, patterns.len) catch @panic("oom");
+        defer u.alloc.free(texts);
+        for (texts, patterns) |*t, p| t.* = p.text;
+        return if (dfa.compileAny(texts, opts.extended, opts.insensitive)) |d| .{ .dfa = d } else .none;
+    }
+    fn run(self: AnyOf, line: []const u8) dfa.Result {
+        return switch (self) {
+            .none => .unknown,
+            .literals => |*l| if (l.in(line)) .yes else .no,
+            .dfa => |d| d.run(line),
+        };
+    }
+};
+
+/// Many plain strings at once (Wu and Manber): two bytes at the end of a window as long as the
+/// shortest string tell how far it can move on.
+const Literals = struct {
+    patterns: []const Pattern,
+    fold: [256]u8,
+    window: usize,
+    shift: *[65536]u8,
+    heads: *[4096]u32, // strings whose window ends in this pair (hashed): index + 1
+    chain: []u32,
+
+    fn init(patterns: []const Pattern, insensitive: bool) ?Literals {
+        var window: usize = 255;
+        for (patterns) |p| {
+            window = @min(window, p.text.len);
+            if (insensitive) for (p.text) |ch| if (ch >= 0x80) return null;
+        }
+        if (window < 2) return null;
+        var self = Literals{
+            .patterns = patterns,
+            .fold = undefined,
+            .window = window,
+            .shift = u.alloc.create([65536]u8) catch @panic("oom"),
+            .heads = u.alloc.create([4096]u32) catch @panic("oom"),
+            .chain = u.alloc.alloc(u32, patterns.len) catch @panic("oom"),
+        };
+        for (&self.fold, 0..) |*f, b| f.* = if (insensitive) std.ascii.toLower(@intCast(b)) else @intCast(b);
+        @memset(self.shift, @intCast(window - 1));
+        @memset(self.heads, 0);
+        for (patterns, 0..) |p, k| {
+            for (2..window + 1) |end| {
+                const s = &self.shift[self.pair(p.text, end)];
+                s.* = @min(s.*, @as(u8, @intCast(window - end)));
+            }
+            const head = &self.heads[bucket(self.pair(p.text, window))];
+            self.chain[k] = head.*;
+            head.* = @intCast(k + 1);
+        }
+        return self;
+    }
+    inline fn pair(self: *const Literals, text: []const u8, end: usize) usize {
+        return @as(usize, self.fold[text[end - 2]]) << 8 | self.fold[text[end - 1]];
+    }
+    inline fn bucket(two: usize) usize {
+        return (two ^ two >> 4) & 4095;
+    }
+    fn in(self: *const Literals, line: []const u8) bool {
+        var end = self.window;
+        while (end <= line.len) {
+            const two = self.pair(line, end);
+            const step = self.shift[two];
+            if (step > 0) {
+                end += step;
+                continue;
+            }
+            const rest = line[end - self.window ..];
+            var k = self.heads[bucket(two)];
+            next: while (k != 0) : (k = self.chain[k - 1]) {
+                const text = self.patterns[k - 1].text;
+                if (text.len > rest.len) continue;
+                for (text, rest[0..text.len]) |x, y| if (self.fold[x] != self.fold[y]) continue :next;
+                return true;
+            }
+            end += 1;
+        }
+        return false;
+    }
+};
+
 const Hit = struct { start: usize, end: usize };
-fn same(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
+const same = u.same;
 fn addPatterns(patterns: *u.Vec(Pattern), text: []const u8) void {
     var parts = std.mem.splitScalar(u8, text, '\n');
     while (parts.next()) |p| patterns.push(.{ .text = p });
@@ -165,11 +258,13 @@ pub fn run(args: []const []const u8) u8 {
     };
     // single pattern with a required literal: lets the reader skip non-candidate records in bulk
     const skip_lit: ?[]const u8 = blk: {
-        if (patterns.items.len != 1 or opts.invert or opts.insensitive) break :blk null;
+        if (patterns.items.len != 1 or opts.invert) break :blk null;
         const p = patterns.items[0];
         if (opts.fixed or p.literal) break :blk if (p.text.len > 0) p.text else null;
+        if (opts.insensitive) break :blk null;
         break :blk requiredLiteral(p.text, opts.extended);
     };
+    const any_of = AnyOf.init(patterns.items, opts);
     if (files.items.len == 0) files.push(if (opts.recursive) "." else "-");
     gnu_ow_quirk = u.getEnv("CMDBOX_GREP_CORRECT") == null;
     opts.colored = color.grepEnabled(opts.color_mode);
@@ -204,7 +299,7 @@ pub fn run(args: []const []const u8) u8 {
             if (matches >= opts.max and index >= after_until) break;
             // jump over whole records that cannot match (required literal absent)
             if (skip_lit) |lit| if (opts.before == 0 and index >= after_until) {
-                index += rd.skipWithout(lit);
+                index += rd.skipWithout(lit, opts.insensitive);
             };
             cur = rd.next() orelse break;
             const record = cur;
@@ -213,7 +308,8 @@ pub fn run(args: []const []const u8) u8 {
                 skipped_binary = true;
                 break;
             }
-            const match = if (!opts.only and !opts.colored) anyMatch(patterns.items, record.text, opts) else find(patterns.items, record.text, 0, opts) != null;
+            const quick = any_of.run(record.text);
+            const match = if (quick == .no) false else if (quick == .yes and !opts.word and !opts.whole) true else if (!opts.only and !opts.colored) anyMatch(patterns.items, record.text, opts) else find(patterns.items, record.text, 0, opts) != null;
             const hit = match != opts.invert and matches < opts.max;
             if (hit) {
                 matches += 1;
@@ -470,14 +566,7 @@ fn find(patterns: []const Pattern, line: []const u8, offset: usize, opts: Option
             const hit0: Hit = if (opts.fixed or pattern.literal) blk: {
                 var found: ?usize = null;
                 if (pattern.text.len <= line.len) {
-                    if (!opts.insensitive) {
-                        found = std.mem.indexOfPos(u8, line, position, pattern.text);
-                    } else while (position + pattern.text.len <= line.len) : (position += 1) {
-                        if (std.ascii.eqlIgnoreCase(line[position .. position + pattern.text.len], pattern.text)) {
-                            found = position;
-                            break;
-                        }
-                    }
+                    found = if (opts.insensitive) mem.findNoCase(line, position, pattern.text) else mem.find(line, position, pattern.text);
                 }
                 const start = found orelse break;
                 break :blk .{ .start = start, .end = start + pattern.text.len };

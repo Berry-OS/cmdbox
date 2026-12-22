@@ -13,17 +13,8 @@ const c = @cImport({
     @cInclude("unistd.h");
 });
 
-fn readFile(path: []const u8) ?[]const u8 {
-    var f = u.File.open(path, .{ .ACCMODE = .RDONLY }, 0) orelse return null;
-    defer f.close();
-    var all = u.Vec(u8).init(u.alloc);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = f.read(&buf);
-        if (n == 0) break;
-        for (buf[0..n]) |b| all.push(b);
-    }
-    return all.items;
+fn readFile(path: []const u8) ?[]u8 {
+    return @import("input.zig").readFile(path, true);
 }
 
 fn parseAge(s: []const u8) ?i64 {
@@ -109,7 +100,7 @@ pub fn run(args: []const []const u8) u8 {
                 var n: usize = 1;
                 while (n < u.signals.len) : (n += 1) {
                     if (o.items.len > 0) o.push(' ');
-                    for (u.signals[n]) |ch| o.push(ch);
+                    o.pushSlice(u.signals[n]);
                 }
                 o.push('\n');
                 u.out(o.items);
