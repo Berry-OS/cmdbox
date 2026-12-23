@@ -455,7 +455,7 @@ fn assignArray(a: std.mem.Allocator, name0: []const u8, body: []const u8, append
                 continue;
             };
         }
-        const items = expandWords(a, &.{w}) catch return false;
+        const items = expandWords(a, &.{w}, false) catch return false;
         for (items) |it| {
             if (assoc) continue;
             arrPut(ar, fmtU(a, cursor), caseAttr(a, v.*, it));
@@ -482,13 +482,14 @@ fn applyAssign(a: std.mem.Allocator, as: P.Assign) bool {
         if (as.name[as.name.len - 1] != ']') return false;
         return setElem(a, as.name[0..b], as.name[b + 1 .. as.name.len - 1], val, as.append);
     }
-    if (as.append) {
-        const cur = getVar(as.name) orelse "";
-        const isint = if (vars.get(as.name)) |x| x.integer else false;
-        const nv = if (isint) fmtU(a, (arithText(a, cur) orelse 0) +% (arithText(a, val) orelse 0)) else std.fmt.allocPrint(a, "{s}{s}", .{ cur, val }) catch return false;
-        return setVar(as.name, nv);
-    }
-    return setVar(as.name, val);
+    return setVar(as.name, if (as.append) appended(a, as.name, val) else val);
+}
+/// The value after NAME+=VAL.
+fn appended(a: std.mem.Allocator, name: []const u8, val: []const u8) []const u8 {
+    const cur = getVar(name) orelse "";
+    const isint = if (vars.get(name)) |x| x.integer else false;
+    if (isint) return fmtU(a, (arithText(a, cur) orelse 0) +% (arithText(a, val) orelse 0));
+    return std.mem.concat(a, u8, &.{ cur, val }) catch @panic("oom");
 }
 
 fn getVar(name0: []const u8) ?[]const u8 {
@@ -617,12 +618,47 @@ fn lookup(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn ifsValue() []const u8 {
-    return getVar("IFS") orelse " \t\n";
+/// The characters of IFS.
+const Ifs = struct {
+    set: []const u8,
+    wide: bool = false, // some take more than one byte
+    bytes: std.StaticBitSet(256) = .initEmpty(),
+
+    fn get() Ifs {
+        const set = getVar("IFS") orelse " \t\n";
+        var self = Ifs{ .set = set, .wide = isWide(set) };
+        for (set) |ch| self.bytes.set(ch);
+        return self;
+    }
+    /// How many bytes the separator at `at` has; 0: none there.
+    inline fn sepLen(self: *const Ifs, text: []const u8, at: usize) usize {
+        return if (!self.wide or text[at] < 0x80) @intFromBool(self.bytes.isSet(text[at])) else self.wideSepLen(text, at);
+    }
+    fn wideSepLen(self: *const Ifs, text: []const u8, at: usize) usize {
+        const ch = text[at..][0..charLen(text, at, true)];
+        var k: usize = 0;
+        while (k < self.set.len) {
+            const n = charLen(self.set, k, true);
+            if (std.mem.eql(u8, self.set[k..][0..n], ch)) return n;
+            k += n;
+        }
+        return 0;
+    }
+    /// What "$*" puts between the parameters.
+    fn first(self: Ifs) []const u8 {
+        return if (self.set.len == 0) "" else self.set[0..charLen(self.set, 0, self.wide)];
+    }
+};
+fn isBlank(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\n';
 }
 
 // ===================== expansion =====================
 const Field = struct { buf: []u8, q: []bool };
+
+/// Where a list comes from: ${a[@]} itself, changed by an operator, a part of it, its subscripts,
+/// or ${!prefix@}. In places that take one word bash joins these in different ways.
+const ListForm = enum { plain, changed, part, keys, names };
 
 const Exp = struct {
     a: std.mem.Allocator,
@@ -632,6 +668,11 @@ const Exp = struct {
     have: bool = false,
     split: bool = true,
     ended_ws: bool = false,
+    assign: bool = false, // the value of an assignment or a here-string
+    in_brace: bool = false, // in the word of ${x:-word}, where quotes work inside quotes too
+    lead_blank: bool = false, // nothing but blanks so far
+    lead_empty: bool = false, // the first field is an empty one that such blanks and a separator made
+    has_list: bool = false, // $* or $@ was in the word
 
     fn init(a: std.mem.Allocator, split: bool) Exp {
         return .{ .a = a, .fields = u.Vec(Field).init(a), .cur = u.Vec(u8).init(a), .curq = u.Vec(bool).init(a), .split = split };
@@ -658,34 +699,60 @@ const Exp = struct {
             self.addQ(text, false);
             return;
         }
-        const ifs = ifsValue();
-        if (ifs.len == 0) {
+        const ifs = Ifs.get();
+        if (ifs.set.len == 0) {
             if (text.len > 0) self.addQ(text, false);
             return;
         }
-        for (text) |ch| {
-            if (std.mem.indexOfScalar(u8, ifs, ch)) |_| {
-                const is_ws = ch == ' ' or ch == '\t' or ch == '\n';
-                if (is_ws) {
-                    if (self.have) {
-                        self.finish();
-                        self.ended_ws = true;
-                    }
-                } else {
-                    if (self.have) {
-                        self.finish();
-                    } else if (!self.ended_ws) {
-                        self.fields.push(.{ .buf = &.{}, .q = &.{} });
-                    }
-                    self.ended_ws = false;
-                }
+        var at: usize = 0;
+        while (at < text.len) {
+            const start = at;
+            var sep: usize = 0;
+            while (at < text.len) : (at += if (ifs.wide) charLen(text, at, true) else 1) {
+                sep = ifs.sepLen(text, at);
+                if (sep > 0) break;
+            }
+            if (at > start) self.addQ(text[start..at], false);
+            if (at == text.len) break;
+            if (isBlank(text[at])) {
+                if (self.have) {
+                    self.finish();
+                    self.ended_ws = true;
+                } else if (self.fields.items.len == 0) self.lead_blank = true;
             } else {
-                self.cur.push(ch);
-                self.curq.push(false);
-                self.have = true;
+                if (self.have) {
+                    self.finish();
+                } else if (!self.ended_ws) {
+                    if (self.fields.items.len == 0 and self.lead_blank) self.lead_empty = true;
+                    self.fields.push(.{ .buf = &.{}, .q = &.{} });
+                }
                 self.ended_ws = false;
             }
+            at += sep;
         }
+    }
+
+    /// The fields of a finished word. bash makes no empty one of what comes before a leading
+    /// separator with blanks if there is a $* or $@ in the word.
+    fn words(self: *Exp) []const Field {
+        self.finish();
+        return self.fields.items[@intFromBool(self.has_list and self.lead_empty)..];
+    }
+
+    /// From one parameter of "$@" to the next: a new word, or a space where there is only one.
+    fn nextQuoted(self: *Exp, form: ListForm) void {
+        if (self.split) self.finish() else self.addQ(if (self.assign and form != .plain) ifsOrSpace() else " ", true);
+    }
+
+    /// What comes between two parameters or array elements in an unquoted $* (`star`) or $@.
+    fn between(self: *Exp, star: bool, form: ListForm) void {
+        if (!self.split) return self.addQ(if (star) Ifs.get().first() else if (self.assign and form == .names) ifsOrSpace() else " ", false);
+        const sep = Ifs.get().first();
+        if (sep.len == 0) self.finish() else self.addSplit(sep);
+    }
+    fn ifsOrSpace() []const u8 {
+        const sep = Ifs.get().first();
+        return if (sep.len == 0) " " else sep;
     }
 };
 
@@ -709,6 +776,12 @@ fn fatal(status0: u8, comptime fmt: []const u8, args: anytype) ShErr {
     giveUp(if (status0 == 127) fatalCode() else status0);
     return error.Abort;
 }
+/// Unlike the others this one gives 127 under `set -e` too.
+fn badArith() ShErr {
+    if (flow == .none) u.err("sh: arithmetic expression error\n");
+    giveUp(if (cmd_mode) 127 else 1);
+    return error.Abort;
+}
 /// The same for what POSIX does not know (array subscripts, ${v:offset:length}): bash gives up
 /// only the line in a script too.
 fn discard(comptime fmt: []const u8, args: anytype) ShErr {
@@ -724,6 +797,14 @@ fn giveUp(status: u8) void {
     last_status = status;
     flow = if (interactive and !in_subshell) .discard else .exit_;
     flow_n = status;
+}
+
+/// The word of ${x:-word} and ${x:+word}.
+fn expandAlternative(e: *Exp, word: []const u8, dq: bool) ShErr!void {
+    const outer = e.in_brace;
+    e.in_brace = true;
+    defer e.in_brace = outer;
+    return expandInto(e, word, dq, false);
 }
 
 fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!void {
@@ -820,7 +901,7 @@ fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!void {
                     if (!dq_added and saw_at_zero) e.have = dq_start_have;
                     i += 1;
                 } else {
-                    e.addQ("\"", true);
+                    if (!e.in_brace) e.addQ("\"", true);
                     i += 1;
                 }
             },
@@ -840,7 +921,7 @@ fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!void {
                 const out = try cmdSubst(e.a, body.items);
                 if (dq) {
                     e.addQ(out, true);
-                    dq_added = true;
+                    if (out.len > 0) dq_added = true;
                 } else e.addSplit(out);
                 i = @min(j + 1, raw.len);
             },
@@ -970,11 +1051,11 @@ fn expandDollar(e: *Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
                 try expandInto(&tmp, expr, true, false);
                 tmp.finish();
                 const text = if (tmp.fields.items.len > 0) tmp.fields.items[0].buf else "";
-                const v = evalArith(e.a, text) catch return fatal(127, "arithmetic expression error", .{});
+                const v = evalArith(e.a, text) catch return badArith();
                 const s = fmtU(e.a, v);
                 if (dq) {
                     e.addQ(s, true);
-                    dq_added.* = true;
+                    if (s.len > 0) dq_added.* = true;
                 } else e.addSplit(s);
                 return j + 1;
             }
@@ -1002,7 +1083,7 @@ fn expandDollar(e: *Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
         const out = try cmdSubst(e.a, body);
         if (dq) {
             e.addQ(out, true);
-            dq_added.* = true;
+            if (out.len > 0) dq_added.* = true;
         } else e.addSplit(out);
         return @min(j + 1, raw.len);
     }
@@ -1045,41 +1126,7 @@ fn expandDollar(e: *Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
 }
 
 fn addParam(e: *Exp, name: []const u8, dq: bool, dq_added: *bool, saw_at_zero: *bool) ShErr!void {
-    if (name.len == 1 and (name[0] == '@' or name[0] == '*')) {
-        const params = pos_args.items;
-        if (dq and name[0] == '@') {
-            if (params.len == 0) {
-                saw_at_zero.* = true;
-                return;
-            }
-            for (params, 0..) |p, idx| {
-                if (idx > 0) e.finish();
-                e.addQ(p, true);
-                e.have = true;
-            }
-            dq_added.* = true;
-            return;
-        }
-        if (dq) {
-            // "$*": joined with the first IFS character
-            const ifs = ifsValue();
-            var o = u.Vec(u8).init(e.a);
-            for (params, 0..) |p, idx| {
-                if (idx > 0 and ifs.len > 0) o.push(ifs[0]);
-                o.pushSlice(p);
-            }
-            e.addQ(o.items, true);
-            dq_added.* = true;
-            return;
-        }
-        for (params, 0..) |p, idx| {
-            if (idx > 0) {
-                if (name[0] == '@') e.finish() else e.addSplit(" ");
-            }
-            e.addSplit(p);
-        }
-        return;
-    }
+    if (name.len == 1 and (name[0] == '@' or name[0] == '*')) return emitList(e, pos_args.items, name[0] == '*', dq, dq_added, saw_at_zero, .plain);
     const v = lookup(e.a, name);
     if (v == null and opt_u) {
         return fatal(127, "{s}: parameter not set", .{name});
@@ -1087,7 +1134,7 @@ fn addParam(e: *Exp, name: []const u8, dq: bool, dq_added: *bool, saw_at_zero: *
     const val = v orelse "";
     if (dq) {
         e.addQ(val, true);
-        dq_added.* = true;
+        if (val.len > 0) dq_added.* = true; // else beside an empty "$@" it does not make a word
     } else e.addSplit(val);
 }
 
@@ -1107,6 +1154,7 @@ fn patternFrom(a: std.mem.Allocator, word: []const u8, dq: bool) ShErr![]const u
 
 fn wordText(a: std.mem.Allocator, word: []const u8, dq: bool) ShErr![]const u8 {
     var tmp = Exp.init(a, false);
+    tmp.in_brace = true;
     try expandInto(&tmp, word, dq, false);
     tmp.finish();
     var o = u.Vec(u8).init(a);
@@ -1382,7 +1430,8 @@ fn removeSuffix(val: []const u8, pat: []const u8, longest: bool) []const u8 {
     return val;
 }
 
-fn caseChange(a: std.mem.Allocator, val: []const u8, upper: bool, all: bool, pat: []const u8) []const u8 {
+const Case = enum { upper, lower, toggle };
+fn caseChange(a: std.mem.Allocator, val: []const u8, to: Case, all: bool, pat: []const u8) []const u8 {
     const wide = isWide(val);
     var o = u.Vec(u8).init(a);
     o.reserveExact(val.len);
@@ -1393,10 +1442,12 @@ fn caseChange(a: std.mem.Allocator, val: []const u8, upper: bool, all: bool, pat
         if (pat.len > 0 and !fnm(pat, ch)) {
             o.pushSlice(ch);
         } else if (ch.len == 1) {
-            o.push(if (upper) std.ascii.toUpper(ch[0]) else std.ascii.toLower(ch[0]));
+            const up = to == .upper or to == .toggle and !std.ascii.isUpper(ch[0]);
+            o.push(if (up) std.ascii.toUpper(ch[0]) else std.ascii.toLower(ch[0]));
         } else {
             const code = std.unicode.utf8Decode(ch) catch unreachable;
-            const new: u32 = if (upper) wc.towupper(code) else wc.towlower(code);
+            const up = to == .upper or to == .toggle and wc.iswupper(code) == 0;
+            const new: u32 = if (up) wc.towupper(code) else wc.towlower(code);
             var buf: [4]u8 = undefined;
             const n = std.unicode.utf8Encode(@intCast(new), &buf) catch 0;
             o.pushSlice(if (n > 0) buf[0..n] else ch);
@@ -1487,7 +1538,7 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
             }
             return o.items;
         },
-        '^', ',' => {
+        '^', ',', '~' => {
             var all = false;
             var w = word;
             if (w.len > 0 and w[0] == op) {
@@ -1495,16 +1546,20 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
                 w = w[1..];
             }
             const pat = try patternFrom(a, w, false);
-            return caseChange(a, val, op == '^', all, pat);
+            return caseChange(a, val, switch (op) {
+                '^' => .upper,
+                ',' => .lower,
+                else => .toggle,
+            }, all, pat);
         },
         '@' => {
             if (word.len == 0) return fatal(127, "bad substitution", .{});
             switch (word[0]) {
                 'Q' => return quoteSingle(a, val),
-                'U' => return caseChange(a, val, true, true, ""),
-                'L' => return caseChange(a, val, false, true, ""),
-                'u' => return caseChange(a, val, true, false, ""),
-                'l' => return caseChange(a, val, false, false, ""),
+                'U' => return caseChange(a, val, .upper, true, ""),
+                'L' => return caseChange(a, val, .lower, true, ""),
+                'u' => return caseChange(a, val, .upper, false, ""),
+                'l' => return caseChange(a, val, .lower, false, ""),
                 else => return val,
             }
         },
@@ -1512,14 +1567,14 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
     }
 }
 
-fn emitList(e: *Exp, vals: []const []const u8, star: bool, dq: bool, dq_added: *bool, saw_at_zero: *bool) void {
+fn emitList(e: *Exp, vals: []const []const u8, star: bool, dq: bool, dq_added: *bool, saw_at_zero: *bool, form: ListForm) void {
     if (dq and !star) {
         if (vals.len == 0) {
             saw_at_zero.* = true;
             return;
         }
         for (vals, 0..) |p, idx| {
-            if (idx > 0) e.finish();
+            if (idx > 0) e.nextQuoted(form);
             e.addQ(p, true);
             e.have = true;
         }
@@ -1527,20 +1582,19 @@ fn emitList(e: *Exp, vals: []const []const u8, star: bool, dq: bool, dq_added: *
         return;
     }
     if (dq) {
-        const ifs = ifsValue();
+        const sep = Ifs.get().first();
         var o = u.Vec(u8).init(e.a);
         for (vals, 0..) |p, idx| {
-            if (idx > 0 and ifs.len > 0) o.push(ifs[0]);
+            if (idx > 0) o.pushSlice(sep);
             o.pushSlice(p);
         }
         e.addQ(o.items, true);
-        dq_added.* = true;
+        if (o.items.len > 0) dq_added.* = true;
         return;
     }
+    if (!e.in_brace and (form == .plain or form == .changed)) e.has_list = true;
     for (vals, 0..) |p, idx| {
-        if (idx > 0) {
-            if (!star) e.finish() else e.addSplit(" ");
-        }
+        if (idx > 0) e.between(star, form);
         e.addSplit(p);
     }
 }
@@ -1604,7 +1658,7 @@ fn substring(a: std.mem.Allocator, val: []const u8, rest: []const u8, dq: bool) 
 fn expandArrayAll(e: *Exp, name: []const u8, star: bool, b: []const u8, dq: bool, dq_added: *bool, saw_at_zero: *bool) ShErr!void {
     const vals = arrayValues(e.a, name);
     if (b.len == 0) {
-        emitList(e, vals, star, dq, dq_added, saw_at_zero);
+        emitList(e, vals, star, dq, dq_added, saw_at_zero, .plain);
         return;
     }
     if (b[0] == ':' and !(b.len > 1 and std.mem.indexOfScalar(u8, "-+=?", b[1]) != null)) {
@@ -1631,7 +1685,7 @@ fn expandArrayAll(e: *Exp, name: []const u8, star: bool, b: []const u8, dq: bool
             if (l < 0) return discard("{s}: substring expression < 0", .{std.mem.trim(u8, rest[x + 1 ..], " ")});
             end = @min(n, start +| l);
         }
-        emitList(e, list.items[@intCast(start)..@intCast(end)], star, dq, dq_added, saw_at_zero);
+        emitList(e, list.items[@intCast(start)..@intCast(end)], star, dq, dq_added, saw_at_zero, .part);
         return;
     }
     {
@@ -1642,20 +1696,21 @@ fn expandArrayAll(e: *Exp, name: []const u8, star: bool, b: []const u8, dq: bool
             bb = bb[1..];
         }
         if (std.mem.indexOfScalar(u8, "-+=?", bb[0]) != null) {
-            var all_empty = true;
-            for (vals) |x| if (x.len > 0) {
-                all_empty = false;
-            };
+            // empty is what joins up to nothing: two empty ones have a separator between them
+            const all_empty = for (vals) |x| {
+                if (x.len > 0) break false;
+            } else vals.len < 2 or star and Ifs.get().set.len == 0;
             const is_null = vals.len == 0 or (colon and all_empty);
             const word = bb[1..];
             switch (bb[0]) {
                 '-', '=' => {
-                    if (is_null) return expandInto(e, word, dq, false);
-                    emitList(e, vals, star, dq, dq_added, saw_at_zero);
+                    if (is_null) return expandAlternative(e, word, dq);
+                    emitList(e, vals, star, dq, dq_added, saw_at_zero, .plain);
                     return;
                 },
                 '+' => {
-                    if (!is_null) return expandInto(e, word, dq, false);
+                    if (!is_null) return expandAlternative(e, word, dq);
+                    if (dq and !star) saw_at_zero.* = true; // no word at all, like "$@"
                     return;
                 },
                 else => {
@@ -1663,16 +1718,16 @@ fn expandArrayAll(e: *Exp, name: []const u8, star: bool, b: []const u8, dq: bool
                         const w = try wordText(e.a, word, dq);
                         return fatal(127, "{s}: {s}", .{ name, if (w.len == 0) "parameter null or not set" else w });
                     }
-                    emitList(e, vals, star, dq, dq_added, saw_at_zero);
+                    emitList(e, vals, star, dq, dq_added, saw_at_zero, .plain);
                     return;
                 },
             }
         }
     }
-    if (std.mem.indexOfScalar(u8, "#%/^,@", b[0]) != null) {
+    if (std.mem.indexOfScalar(u8, "#%/^,~@", b[0]) != null) {
         var out = u.Vec([]const u8).init(e.a);
         for (vals) |x| out.push(try modVal(e.a, x, b[0], b[1..], dq));
-        emitList(e, out.items, star, dq, dq_added, saw_at_zero);
+        emitList(e, out.items, star, dq, dq_added, saw_at_zero, .changed);
         return;
     }
     return fatal(127, "bad substitution", .{});
@@ -1736,7 +1791,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
                         keys.pushSlice(ar.keys.items);
                     } else keys.push("0");
                 }
-                emitList(e, keys.items, ss.sub[0] == '*', dq, dq_added, saw_at_zero);
+                emitList(e, keys.items, ss.sub[0] == '*', dq, dq_added, saw_at_zero, .keys);
                 return;
             }
         }
@@ -1745,7 +1800,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
             var it = vars.iterator();
             while (it.next()) |en| if (std.mem.startsWith(u8, en.key_ptr.*, nm[0 .. nm.len - 1])) names.push(en.key_ptr.*);
             u.sort([]const u8, names.items, {}, u.lessText);
-            emitList(e, names.items, nm[nm.len - 1] == '*', dq, dq_added, saw_at_zero);
+            emitList(e, names.items, nm[nm.len - 1] == '*', dq, dq_added, saw_at_zero, .names);
             return;
         }
         // ${!name}: indirect expansion
@@ -1776,7 +1831,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
         sub = ss.sub;
         b = ss.rest;
         if (ss.sub.len == 1 and (ss.sub[0] == '@' or ss.sub[0] == '*')) return expandArrayAll(e, name, ss.sub[0] == '*', b, dq, dq_added, saw_at_zero);
-    } else if (name.len == 1 and (name[0] == '@' or name[0] == '*') and b.len > 0 and b[0] == ':') {
+    } else if (name.len == 1 and (name[0] == '@' or name[0] == '*') and b.len > 0) {
         return expandArrayAll(e, name, name[0] == '*', b, dq, dq_added, saw_at_zero);
     }
     if (b.len == 0) {
@@ -1805,11 +1860,11 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
         '-', '+', '=', '?' => {
             switch (op) {
                 '-' => {
-                    if (is_null) return expandInto(e, word, dq, false);
+                    if (is_null) return expandAlternative(e, word, dq);
                     return addParamVal(e, v.?, dq, dq_added);
                 },
                 '+' => {
-                    if (!is_null) return expandInto(e, word, dq, false);
+                    if (!is_null) return expandAlternative(e, word, dq);
                     return;
                 },
                 '=' => {
@@ -1830,7 +1885,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
                 },
             }
         },
-        '#', '%', '/', '^', ',', '@' => {
+        '#', '%', '/', '^', ',', '~', '@' => {
             if (colon) return fatal(127, "bad substitution", .{});
             if (v == null and opt_u) return fatal(127, "{s}: parameter not set", .{name});
             return addParamVal(e, try modVal(e.a, v orelse "", op, word, dq), dq, dq_added);
@@ -1847,7 +1902,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
 fn addParamVal(e: *Exp, val: []const u8, dq: bool, dq_added: *bool) ShErr!void {
     if (dq) {
         e.addQ(val, true);
-        dq_added.* = true;
+        if (val.len > 0) dq_added.* = true; // else beside an empty "$@" it does not make a word
     } else e.addSplit(val);
 }
 
@@ -2155,16 +2210,32 @@ fn braceExpand(a: std.mem.Allocator, raw: []const u8, out: *u.Vec([]const u8)) v
 }
 
 /// full word-list expansion: split + pathname expansion
-fn expandWords(a: std.mem.Allocator, words: []const []const u8) ShErr![][]const u8 {
+/// Where the value starts in an argument of `export` and the like that is an assignment.
+fn declValue(w: []const u8) ?usize {
+    var k: usize = 0;
+    while (k < w.len and isNameChar(w[k])) k += 1;
+    if (k == 0 or std.ascii.isDigit(w[0])) return null;
+    if (k < w.len and w[k] == '[') k = w.len - (splitSubscript(w) orelse return null).rest.len;
+    if (k < w.len and w[k] == '+') k += 1;
+    return if (k < w.len and w[k] == '=') k + 1 else null;
+}
+
+/// `decl`: these are for `export` or the like, whose assignments are not split.
+fn expandWords(a: std.mem.Allocator, words: []const []const u8, decl: bool) ShErr![][]const u8 {
     var out = u.Vec([]const u8).init(a);
     for (words) |w0| {
         var bw = u.Vec([]const u8).init(a);
         if (opt_B and std.mem.indexOfScalar(u8, w0, '{') != null) braceExpand(a, w0, &bw) else bw.push(w0);
         for (bw.items) |w| {
+            if (decl) if (declValue(w)) |at| {
+                const name = try expandOne(a, w[0..at], false);
+                const value = try expandOne(a, w[at..], true);
+                out.push(std.mem.concat(a, u8, &.{ name, value }) catch @panic("oom"));
+                continue;
+            };
             var e = Exp.init(a, true);
             try expandInto(&e, w, false, false);
-            e.finish();
-            for (e.fields.items) |f| {
+            for (e.words()) |f| {
                 if (!opt_f and hasGlob(f)) globExpand(a, f, &out) else out.push(f.buf);
             }
         }
@@ -2174,6 +2245,7 @@ fn expandWords(a: std.mem.Allocator, words: []const []const u8) ShErr![][]const 
 
 fn expandOne(a: std.mem.Allocator, word: []const u8, assign: bool) ShErr![]const u8 {
     var e = Exp.init(a, false);
+    e.assign = assign;
     try expandInto(&e, word, false, assign);
     e.finish();
     if (e.fields.items.len == 1) return e.fields.items[0].buf;
@@ -3461,6 +3533,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
             },
             .herestr => {
                 var e = Exp.init(a, false);
+                e.assign = true;
                 expandInto(&e, r.word, false, false) catch return false;
                 e.finish();
                 var o = u.Vec(u8).init(a);
@@ -3836,7 +3909,7 @@ fn execFor(n: *Node, a: std.mem.Allocator) u8 {
     var st: u8 = 0;
     var items: []const []const u8 = undefined;
     if (n.has_in) {
-        items = expandWords(a, n.words) catch return last_status;
+        items = expandWords(a, n.words, false) catch return last_status;
     } else {
         // copies: the body may use `set` or `shift`
         var copy = u.Vec([]const u8).init(a);
@@ -3922,7 +3995,7 @@ fn execForArith(n: *Node, a: std.mem.Allocator) u8 {
 fn execSelect(n: *Node, a: std.mem.Allocator) u8 {
     var items = u.Vec([]const u8).init(a);
     if (n.has_in) {
-        const w = expandWords(a, n.words) catch return last_status;
+        const w = expandWords(a, n.words, false) catch return last_status;
         items.pushSlice(w);
     } else for (pos_args.items) |x| items.push(a.dupe(u8, x) catch return 1);
     if (items.items.len == 0) return 0;
@@ -4398,7 +4471,8 @@ fn execSimple(n: *Node, in_place: bool) u8 {
 
     var pend = u.Vec(Pend).init(a);
     var words_use = n.words;
-    if (n.words.len > 1 and isDeclCmd(n.words[0])) {
+    const decl = n.words.len > 1 and isDeclCmd(n.words[0]);
+    if (decl) {
         var fw = u.Vec([]const u8).init(a);
         for (n.words, 0..) |w, wi| {
             if (wi > 0) if (arrayLitWord(w)) |al| {
@@ -4410,7 +4484,7 @@ fn execSimple(n: *Node, in_place: bool) u8 {
         }
         words_use = fw.items;
     }
-    const argv = expandWords(a, words_use) catch return if (last_status == 0) 1 else last_status;
+    const argv = expandWords(a, words_use, decl) catch return if (last_status == 0) 1 else last_status;
 
     // assignments
     var assign_strs = u.Vec([]const u8).init(a);
@@ -5218,11 +5292,8 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
     var timed_out = false;
     var escaped_mask = u.Vec(bool).init(a);
     var in = ByteInput.init(fd);
-    // -n and -N count characters: how many bytes the current one still needs
-    const wide = nchars != null and utf8Vars();
-    var chars: usize = 0;
-    var more: u3 = 0;
-    var lead: u8 = 0;
+    var chars: usize = 0; // for -n and -N
+    var more: u3 = 0; // how many bytes the current character still needs
     while (true) {
         if (nchars) |nc| if (chars >= nc and more == 0) break;
         if (timeout_ms) |tm| {
@@ -5234,7 +5305,7 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
             }
         }
         const b = in.next() orelse {
-            if (more > 0) { // the input ends inside a character: it counts
+            if (more > 0 and nchars != null) { // the input ends inside a character: it counts
                 more = 0;
                 continue;
             }
@@ -5245,14 +5316,12 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
             line.push(b);
             escaped_mask.push(false);
             // a byte that cannot follow ends the (invalid) character
-            const low: u8 = if (lead == 0xE0) 0xA0 else if (lead == 0xF0) 0x90 else 0x80;
-            const high: u8 = if (lead == 0xED) 0x9F else if (lead == 0xF4) 0x8F else 0xBF;
-            more = if (b >= low and b <= high) more - 1 else 0;
-            lead = 0;
+            more = if (b & 0xC0 == 0x80) more - 1 else 0;
             continue;
         }
         if (!exact and b == delim) break;
         chars += 1;
+        var lead = b;
         if (b == '\\' and !raw) {
             const nb = in.next() orelse {
                 eof = true;
@@ -5268,72 +5337,73 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
         } else {
             line.push(b);
             escaped_mask.push(false);
-            lead = b;
         }
-        if (wide) more = switch (lead) {
+        if (lead >= 0xC2 and utf8Vars()) more = switch (lead) {
             0xC2...0xDF => 1,
             0xE0...0xEF => 2,
-            0xF0...0xF4 => 3,
+            0xF0...0xF7 => 3, // as in glibc: only the whole sequence is checked
+            0xF8...0xFB => 4,
+            0xFC...0xFD => 5,
             else => 0,
         };
     }
     in.done();
-    const ifs = if (exact) "" else ifsValue();
-    const text = line.items;
-    var pos: usize = 0;
-    const isIfs = struct {
-        fn f(ifs_: []const u8, ch: u8) bool {
-            return std.mem.indexOfScalar(u8, ifs_, ch) != null;
-        }
-    }.f;
-    const isWs = struct {
-        fn f(ch: u8) bool {
-            return ch == ' ' or ch == '\t' or ch == '\n';
-        }
-    }.f;
+    const status: u8 = if (timed_out) 142 else if (eof) 1 else 0;
+    var words = ReadWords{ .text = line.items, .escaped = escaped_mask.items, .ifs = if (exact) .{ .set = "" } else Ifs.get() };
     if (arr_name) |an| {
         if (!validName(an)) return builtinErr("read", "`{s}': not a valid identifier", .{an}, 1);
         const v = getOrCreateVar(an) orelse return 1;
         if (v.readonly) return builtinErr("read", "{s}: readonly variable", .{an}, 1);
         const ar = newArr(false);
         var idx: i64 = 0;
-        while (pos < text.len) {
-            while (pos < text.len and isIfs(ifs, text[pos]) and isWs(text[pos]) and !escaped_mask.items[pos]) pos += 1;
-            if (pos >= text.len) break;
-            var end = pos;
-            while (end < text.len and !(isIfs(ifs, text[end]) and !escaped_mask.items[end])) end += 1;
-            arrPut(ar, fmtU(a, idx), text[pos..end]);
-            idx += 1;
-            pos = end;
-            while (pos < text.len and isIfs(ifs, text[pos]) and isWs(text[pos]) and !escaped_mask.items[pos]) pos += 1;
-            if (pos < text.len and isIfs(ifs, text[pos]) and !isWs(text[pos]) and !escaped_mask.items[pos]) pos += 1;
-        }
+        while (words.next()) |word| : (idx += 1) arrPut(ar, fmtU(a, idx), word);
         setArr(v, ar);
-        return if (timed_out) 142 else if (eof) 1 else 0;
+        return status;
     }
-    for (vnames.items, 0..) |vn, vi| {
-        // skip leading IFS whitespace
-        while (pos < text.len and isIfs(ifs, text[pos]) and isWs(text[pos]) and !escaped_mask.items[pos]) pos += 1;
-        if (vi == vnames.items.len - 1) {
-            var end = text.len;
-            while (end > pos and isIfs(ifs, text[end - 1]) and isWs(text[end - 1]) and !escaped_mask.items[end - 1]) end -= 1;
-            _ = setVar(vn, text[pos..end]);
-            pos = text.len;
-        } else {
-            var end = pos;
-            while (end < text.len and !(isIfs(ifs, text[end]) and !escaped_mask.items[end])) end += 1;
-            _ = setVar(vn, text[pos..end]);
-            pos = end;
-            // consume the delimiter (and adjacent IFS whitespace)
-            while (pos < text.len and isIfs(ifs, text[pos]) and isWs(text[pos]) and !escaped_mask.items[pos]) pos += 1;
-            if (pos < text.len and isIfs(ifs, text[pos]) and !isWs(text[pos]) and !escaped_mask.items[pos]) {
-                pos += 1;
-                while (pos < text.len and isIfs(ifs, text[pos]) and isWs(text[pos]) and !escaped_mask.items[pos]) pos += 1;
-            }
-        }
-    }
-    return if (timed_out) 142 else if (eof) 1 else 0;
+    const last = vnames.items.len - 1;
+    for (vnames.items[0..last]) |vn| if (!setVar(vn, words.next() orelse "")) return 2;
+    return if (setVar(vnames.items[last], words.rest())) status else 1;
 }
+
+/// Splits a line for `read`; what followed a backslash separates nothing.
+const ReadWords = struct {
+    text: []const u8,
+    escaped: []const bool,
+    ifs: Ifs,
+    pos: usize = 0,
+
+    inline fn sepLen(self: *const ReadWords, at: usize) usize {
+        return if (self.escaped[at]) 0 else self.ifs.sepLen(self.text, at);
+    }
+    fn blankAt(self: *const ReadWords, at: usize) bool {
+        return isBlank(self.text[at]) and self.sepLen(at) > 0;
+    }
+    fn skipBlanks(self: *ReadWords) void {
+        while (self.pos < self.text.len and self.blankAt(self.pos)) self.pos += 1;
+    }
+    /// The next word; the separator after it is skipped, with the blanks around it.
+    fn next(self: *ReadWords) ?[]const u8 {
+        self.skipBlanks();
+        const start = self.pos;
+        if (start == self.text.len) return null;
+        while (self.pos < self.text.len and self.sepLen(self.pos) == 0) self.pos += if (self.ifs.wide) charLen(self.text, self.pos, true) else 1;
+        const word = self.text[start..self.pos];
+        self.skipBlanks();
+        if (self.pos < self.text.len) self.pos += self.sepLen(self.pos);
+        self.skipBlanks();
+        return word;
+    }
+    /// All that is left: one word, or the text as it is up to the blanks at its end.
+    fn rest(self: *ReadWords) []const u8 {
+        self.skipBlanks();
+        const start = self.pos;
+        const word = self.next() orelse return "";
+        if (self.pos == self.text.len) return word;
+        var end = self.text.len;
+        while (end > start and self.blankAt(end - 1)) end -= 1;
+        return self.text[start..end];
+    }
+};
 
 // ----- declare / typeset / local -----
 fn declQuote(a: std.mem.Allocator, sv: []const u8) []const u8 {
@@ -5461,7 +5531,8 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
         var nm = x;
         var value: ?[]const u8 = null;
         var append = false;
-        if (std.mem.indexOfScalar(u8, x, '=')) |eq| {
+        var elem: ?[]const u8 = null; // NAME[SUBSCRIPT]
+        if (if (declValue(x)) |at| at - 1 else std.mem.indexOfScalar(u8, x, '=')) |eq| {
             nm = x[0..eq];
             value = x[eq + 1 ..];
             if (nm.len > 0 and nm[nm.len - 1] == '+') {
@@ -5469,6 +5540,10 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
                 nm = nm[0 .. nm.len - 1];
             }
         }
+        if (splitSubscript(nm)) |ss| if (ss.rest.len == 0 and !fl.print) {
+            nm = ss.name;
+            elem = ss.sub;
+        };
         if (!validName(nm)) {
             u.errf("sh: {s}: `{s}': not a valid identifier\n", .{ cmd, x });
             st = 1;
@@ -5486,9 +5561,7 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
         const local = is_local or (func_depth > 0 and !fl.global);
         if (local) {
             locals.push(.{ .name = own(nm), .old = copyVar(vars.get(nm)) });
-            if (value == null) {
-                dropVar(nm);
-            }
+            if (value == null or elem != null) dropVar(nm);
         }
         if (fl.nameref != 0) {
             const nr = getOrCreateVar(nm) orelse {
@@ -5504,7 +5577,7 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
             }
             continue;
         }
-        const any_flag = fl.arr != 0 or fl.assoc != 0 or fl.int != 0 or fl.ro != 0 or fl.exp != 0 or fl.low != 0 or fl.up != 0;
+        const any_flag = elem != null or fl.arr != 0 or fl.assoc != 0 or fl.int != 0 or fl.ro != 0 or fl.exp != 0 or fl.low != 0 or fl.up != 0;
         if (value == null and !any_flag) continue;
         const existed = vars.contains(nm);
         const v0 = getOrCreateVar(nm) orelse {
@@ -5521,7 +5594,7 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
             if (existed and v0.arr == null and v0.val.len > 0) arrPut(ar, "0", v0.val);
             setArr(v0, ar);
         }
-        if (fl.arr == 1 and v0.arr == null) {
+        if ((fl.arr == 1 or elem != null) and v0.arr == null) {
             const ar = newArr(false);
             if (existed and v0.val.len > 0) arrPut(ar, "0", v0.val);
             setArr(v0, ar);
@@ -5540,8 +5613,8 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
             if (v0.exported) u.setEnv(nm, v0.val) else u.setVar(nm, v0.val);
         }
         if (value) |val| {
-            const nv = if (append) std.fmt.allocPrint(a, "{s}{s}", .{ getVar(nm) orelse "", val }) catch val else val;
-            if (!setVar(nm, nv)) st = 1;
+            const okay = if (elem) |sub| setElem(a, nm, sub, val, append) else setVar(nm, if (append) appended(a, nm, val) else val);
+            if (!okay) st = 1;
         } else if (v0.integer or v0.upper or v0.lower) {
             if (v0.arr == null) _ = setVar(nm, v0.val);
         }

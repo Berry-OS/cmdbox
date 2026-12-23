@@ -50,16 +50,33 @@ if has('xargs', b'GNU findutils'):
 ("a b EOF c\n","-E EOF echo"),("a b c\n","-s 10 echo"),("a b c d e f\n","-s 12 echo"),("x\n","false"),("x\n","sh -c 'exit 255'"),("x\n","nonexistcmd_zz"),("a\nb\n","-n1 sh -c 'echo $0'"),
 ("1 2 3\n","-n2 printf [%s]\\n"),("a b\n","-i echo {}!"),("a  b\n","-n1 echo"),("a\n\n\nb\n","echo"),(" a \n","echo"),
 ("3 1 2\n","-n1 -P0 true"),("1\n2\n","-n1 -P2 false"),("a\n","-P x echo"),("\n","-I{} echo {}"),(" a \n\nb\n","-d\\\\n -I{} echo [{}]"),
+("aa bb\n","-s 6 echo"),("aa\nbbbbbbbbb\n","-s 12 echo"),("aa\nbbbbbbbbb\n","-s 12 -n2 -x echo"),("aaaa bbbb\n","-x -s 12 echo"),("aaaa bbbb\n","-x -n2 -s 12 echo"),("aaaa bbbb\n","-L1 -s 12 echo"),
+("a\n","-s 3 echo"),("a\n","-s x echo"),("a\nbbbb\n","-I% -s 12 echo x%x%"),("'a b' c\n  \\\\x\"y  z\" \n''\nq'r\n","-I% echo [%]"),("a 'b\n","echo"),('a "b\n',"echo"),("a\\","echo"),("a \nb\nc\n","-L1 echo"),("a \n\n\nb\n\nc\n","-L1 echo"),("a\\ \nb\nc","-L1 echo"),("'a '\nb\n","-L1 echo"),("a b \n c\nd\n","-L2 echo"),("a\n","/etc/passwd"),("a\nb\n","-I% nonexist%_zz %"),("a\n","sh -c 'exit 127'"),("a\nb\n","-n1 sh -c 'kill -9 $$'"),
     ]
     for data, args in xcases:
         checks += 1
         outs = []
         for prog in ('xargs', B + ' xargs'):
-            r = subprocess.run(['bash', '-c', f"{prog} {args} 2>&1"], input=data.encode(), capture_output=True, env=env)
-            outs.append((r.stdout, r.returncode))
+            r = subprocess.run(['bash', '-c', f"{prog} {args}"], input=data.encode(), capture_output=True, env=env)
+            outs.append((r.stdout, r.stderr.replace(b'/usr/bin/', b''), r.returncode))
         if outs[0] != outs[1]:
             fails += 1
             print('XARGS DIFF:', repr(data), args, outs)
+    # what the commands' ends add up to: child i ends after i * 60 ms, with input left or not
+    script = 'sleep 0.$(printf %02d $(($1 * 6))); case $2 in K) kill -9 $$;; *) exit $2;; esac'
+    import itertools
+    from concurrent.futures import ThreadPoolExecutor
+    def ends(prog, seq, procs):
+        data = ''.join(f'{i + 1} {s}\n' for i, s in enumerate(seq)).encode()
+        r = subprocess.run(prog + ['-n2', f'-P{procs}', 'sh', '-c', script, 'x'], input=data, capture_output=True, env=env)
+        return r.returncode, r.stderr.count(b'\n')
+    seqs = [(q + rest, 3 if rest else 4) for q in itertools.product(['0', '1', '255', 'K'], repeat=3) for rest in ((), ('0', '0'))]
+    with ThreadPoolExecutor(8) as ex:
+        for (seq, procs), want, got in zip(seqs, ex.map(lambda s: ends(['xargs'], *s), seqs), ex.map(lambda s: ends([B, 'xargs'], *s), seqs)):
+            checks += 1
+            if want != got:
+                fails += 1
+                print('XARGS STATUS DIFF:', seq, procs, want, got)
 else:
     print('GNU xargs not available: xargs comparison skipped')
 

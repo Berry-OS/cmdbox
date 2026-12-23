@@ -908,6 +908,7 @@ pub fn xargs(args: []const []const u8) u8 {
     var no_run_empty = false;
     var verbose = false;
     var max_chars: usize = 128 * 1024;
+    var exit_big = false;
     var argfile: ?[]const u8 = null;
     while (p.next() catch return 1) |it| {
         switch (it.key) {
@@ -947,9 +948,18 @@ pub fn xargs(args: []const []const u8) u8 {
             },
             'p' => ask = true,
             'o' => tty_input = true,
-            'x' => {},
+            'x' => exit_big = true,
             'r' => no_run_empty = true,
-            's' => max_chars = std.fmt.parseInt(usize, it.val.?, 10) catch 128 * 1024,
+            's' => {
+                max_chars = std.fmt.parseInt(usize, it.val.?, 10) catch {
+                    u.errf("xargs: invalid number \"{s}\" for -s option\nTry 'xargs --help' for more information.\n", .{it.val.?});
+                    return 1;
+                };
+                const most = commandRoom();
+                if (max_chars == 0) u.err("xargs: value 0 for -s option should be >= 1\n");
+                if (max_chars > most) u.errf("xargs: value {d} for -s option should be <= {d}\n", .{ max_chars, most });
+                max_chars = std.math.clamp(max_chars, 1, most);
+            },
             't' => verbose = true,
             'a' => argfile = it.val,
             200 => {
@@ -967,8 +977,9 @@ pub fn xargs(args: []const []const u8) u8 {
     base_cmd.pushSlice(p.rest());
     if (base_cmd.items.len == 0) base_cmd.push("echo");
     var in = XargsInput{ .eof_text = eof_str };
-    if (use_null) in.delim = 0 else if (delim != null) in.delim = delim else if (repl != null) in.delim = '\n';
-    in.trim = repl != null and !use_null and delim == null;
+    if (use_null) in.delim = 0 else in.delim = delim;
+    in.by_line = repl != null;
+    if (in.delim != null) in.eof_text = null;
     if (argfile) |f| {
         const rc = linux.open(u.zstr(f), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
         if (!u.ok(rc)) {
@@ -977,59 +988,94 @@ pub fn xargs(args: []const []const u8) u8 {
         }
         in.fd = @intCast(rc);
     }
-    var cmd = XargsCommand{ .verbose = verbose, .ask = ask, .input = if (tty_input) "/dev/tty" else if (argfile == null) "/dev/null" else null, .max_procs = max_procs, .replacing = repl != null, .name = base_cmd.items[0] };
-    defer cmd.finish();
-    var have = in.next() catch return 1;
+    var cmd = XargsCommand{ .verbose = verbose, .ask = ask, .input = if (tty_input) "/dev/tty" else if (argfile == null) "/dev/null" else null, .max_procs = max_procs, .name = base_cmd.items[0] };
+    for (base_cmd.items[0..if (repl == null) base_cmd.items.len else 1]) |a| cmd.add(a);
+    if (cmd.text.items.len > max_chars) {
+        u.err("xargs: cannot fit single argument within argument list size limit\n");
+        return 1;
+    }
+    in.max_len = max_chars - cmd.text.items.len;
+    // with these, arguments that belong together are run together or not at all
+    const strict = exit_big or max_lines > 0 or repl != null;
+    var have = in.next() catch |e| {
+        in.report(e);
+        return 1;
+    };
     if (!have) {
         if (no_run_empty or repl != null) return 0;
-        for (base_cmd.items) |a| cmd.add(a);
-        cmd.replacing = false;
         cmd.run();
-        cmd.finish();
-        return cmd.status;
+        return cmd.finish();
     }
     while (have) {
         cmd.clear();
+        var full = true; // nothing more goes into this command
         if (repl) |rs| {
-            for (base_cmd.items) |a| {
+            cmd.add(base_cmd.items[0]);
+            for (base_cmd.items[1..]) |a| {
                 const text = std.mem.replaceOwned(u8, u.alloc, a, rs, in.token.items) catch @panic("oom");
                 defer u.alloc.free(text);
+                if (!cmd.fits(text, max_chars)) return cmd.tooMany();
                 cmd.add(text);
             }
-            have = in.next() catch return 1;
         } else {
             for (base_cmd.items) |a| cmd.add(a);
             var count: usize = 0;
             var lines: usize = 0;
-            while (have and (count == 0 or cmd.text.items.len + in.token.items.len + 1 <= max_chars)) {
+            while (true) {
                 cmd.add(in.token.items);
                 count += 1;
                 lines += @intFromBool(in.line_end);
-                const full = count == max_args or max_lines > 0 and lines == max_lines;
-                have = in.next() catch return 1;
+                full = count == max_args or max_lines > 0 and lines == max_lines;
                 if (full) break;
+                have = in.next() catch |e| {
+                    if (!strict) cmd.run();
+                    in.report(e);
+                    return cmd.abort();
+                };
+                if (!have or !cmd.fits(in.token.items, max_chars)) break;
             }
+            if (have and !full and strict and (max_args > 0 or max_lines > 0)) return cmd.tooMany();
         }
         cmd.run();
-        if (cmd.stop) return cmd.status;
+        if (cmd.stop) return cmd.finish();
+        if (full) have = in.next() catch |e| {
+            in.report(e);
+            return cmd.abort();
+        };
     }
-    cmd.finish();
-    return cmd.status;
+    return cmd.finish();
+}
+/// The longest command line the system takes along with the environment.
+fn commandRoom() usize {
+    var stack: linux.rlimit = undefined;
+    var room: usize = 128 * 1024;
+    if (u.ok(linux.getrlimit(.STACK, &stack))) room = @intCast(std.math.clamp(stack.cur / 4, room, 6 << 20));
+    for (std.mem.span(std.c.environ)) |entry| room -|= std.mem.len(entry.?) + 1;
+    return @max(room -| 2048, 4096);
 }
 
 /// The arguments xargs reads, one at a time.
 const XargsInput = struct {
     fd: i32 = 0,
     delim: ?u8 = null, // null: blanks and newlines, with quoting
-    trim: bool = false, // -I: without leading blanks and empty lines
+    by_line: bool = false, // -I: blanks inside a line belong to the argument
     eof_text: ?[]const u8,
     token: u.Vec(u8) = u.Vec(u8).init(u.alloc),
     line_end: bool = false, // the token was the last one on its line
     pos: usize = 0,
     end: usize = 0,
     eof: bool = false,
+    max_len: usize = 0, // of a token, with its NUL
+    quote: u8 = 0, // the one that is open
     buf: [32768]u8 = undefined,
 
+    const Error = error{ Quote, TooLong };
+    fn report(self: *const XargsInput, e: Error) void {
+        switch (e) {
+            error.Quote => u.errf("xargs: unmatched {s} quote; by default quotes are special to xargs unless you use the -0 option\n", .{if (self.quote == '"') "double" else "single"}),
+            error.TooLong => u.err("xargs: argument line too long\n"),
+        }
+    }
     fn peek(self: *XargsInput) ?u8 {
         while (self.pos == self.end) {
             if (self.eof) return null;
@@ -1046,35 +1092,30 @@ const XargsInput = struct {
     }
 
     /// Read the next one into `token`; false at the end of the input.
-    fn next(self: *XargsInput) error{Quote}!bool {
+    fn next(self: *XargsInput) Error!bool {
         if (!(if (self.delim) |d| self.delimited(d) else try self.quoted())) return false;
         if (self.eof_text) |t| if (std.mem.eql(u8, t, self.token.items)) return false;
-        return true;
+        return if (self.token.items.len < self.max_len) true else error.TooLong;
     }
     fn delimited(self: *XargsInput, d: u8) bool {
+        if (self.peek() == null) return false;
+        self.token.items.len = 0;
         while (self.peek() != null) {
-            self.token.items.len = 0;
-            while (self.peek() != null) {
-                const rest = self.buf[self.pos..self.end];
-                const at = std.mem.indexOfScalar(u8, rest, d);
-                self.token.pushSlice(rest[0 .. at orelse rest.len]);
-                self.pos += if (at) |n| n + 1 else rest.len;
-                if (at != null) break;
-            }
-            if (!self.trim) return true;
-            const text = std.mem.trimStart(u8, self.token.items, " \t");
-            std.mem.copyForwards(u8, self.token.items, text);
-            self.token.items.len = text.len;
-            if (text.len > 0) return true;
+            const rest = self.buf[self.pos..self.end];
+            const at = std.mem.indexOfScalar(u8, rest, d);
+            self.token.pushSlice(rest[0 .. at orelse rest.len]);
+            self.pos += if (at) |n| n + 1 else rest.len;
+            if (at != null) break;
         }
-        return false;
+        return true;
     }
-    fn quoted(self: *XargsInput) error{Quote}!bool {
+    fn quoted(self: *XargsInput) Error!bool {
         self.token.items.len = 0;
         self.line_end = false;
         while (self.peek()) |ch| : (self.pos += 1) if (ch != ' ' and ch != '\t' and ch != '\n') break;
         if (self.peek() == null) return false;
         var quote: u8 = 0;
+        var blank = false; // the last character was one, if only after a backslash
         while (self.peek()) |ch| {
             if (quote != 0) {
                 if (ch == '\n') break;
@@ -1082,7 +1123,8 @@ const XargsInput = struct {
                 if (ch == quote) quote = 0 else self.token.push(ch);
                 continue;
             }
-            if (ch == ' ' or ch == '\t' or ch == '\n') break;
+            if (ch == '\n' or !self.by_line and (ch == ' ' or ch == '\t')) break;
+            blank = false;
             const start = self.pos;
             while (self.pos < self.end and self.buf[self.pos] > ' ' and self.buf[self.pos] != '\'' and self.buf[self.pos] != '"' and self.buf[self.pos] != '\\') self.pos += 1;
             if (self.pos > start) {
@@ -1092,17 +1134,25 @@ const XargsInput = struct {
             self.pos += 1;
             if (ch == '\'' or ch == '"') {
                 quote = ch;
-            } else if (ch == '\\' and self.peek() != null) {
-                self.token.push(self.peek().?);
+            } else if (ch == '\\') {
+                const next_ch = self.peek() orelse break;
+                self.token.push(next_ch);
+                blank = next_ch == ' ' or next_ch == '\t';
                 self.pos += 1;
             } else self.token.push(ch);
         }
+        if (self.peek() == null and self.token.items.len == 0) return false; // as GNU has it, even after ''
         if (quote != 0) {
-            u.err("xargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\n");
+            if (self.token.items.len > 0 and self.token.items.len >= self.max_len) return error.TooLong;
+            self.quote = quote;
             return error.Quote;
         }
-        while (self.peek()) |ch| : (self.pos += 1) if (ch != ' ' and ch != '\t') break;
-        if (self.peek() == '\n') {
+        // a line that ends with a blank goes on in the next one
+        while (self.peek()) |ch| : (self.pos += 1) {
+            if (ch != ' ' and ch != '\t') break;
+            blank = true;
+        }
+        if (self.peek() == '\n' and !blank) {
             self.pos += 1;
             self.line_end = true;
         }
@@ -1143,6 +1193,8 @@ fn shellQuote(text: []const u8, o: *u.Vec(u8)) void {
 }
 
 /// A command line, stored the way execve wants it so that the child need not allocate.
+const sp = @cImport(@cInclude("spawn.h"));
+
 const XargsCommand = struct {
     text: u.Vec(u8) = u.Vec(u8).init(u.alloc), // NUL-terminated arguments
     starts: u.Vec(usize) = u.Vec(usize).init(u.alloc),
@@ -1150,13 +1202,18 @@ const XargsCommand = struct {
     verbose: bool,
     ask: bool, // -p: run only what is confirmed on the terminal
     tty: i32 = -1,
+    input_fd: i32 = -1,
+    path: ?[:0]const u8 = null, // where the command was found
+    started: bool = false, // it could be run once
+    env: ?@TypeOf(u.envp(&.{})) = null,
     input: ?[:0]const u8, // standard input of the command; null: that of xargs
     max_procs: usize, // how many may run at the same time
     name: []const u8, // for messages
-    replacing: bool, // -I: a command that cannot be run does not end xargs
     running: u.Vec(i32) = u.Vec(i32).init(u.alloc),
-    status: u8 = 0, // exit status of xargs so far
+    failed: u8 = 0, // exit status for the failures so far
+    leaving: u8 = 0, // that of leave()
     stop: bool = false, // start nothing more
+    finishing: bool = false, // there is nothing more to start
 
     fn clear(self: *XargsCommand) void {
         self.text.items.len = 0;
@@ -1167,20 +1224,31 @@ const XargsCommand = struct {
         self.text.pushSlice(arg);
         self.text.push(0);
     }
+    /// Is there room for `arg`? (the system counts the pointers too)
+    inline fn fits(self: *const XargsCommand, arg: []const u8, max_chars: usize) bool {
+        const len = self.text.items.len + arg.len + 1;
+        return len <= max_chars and (len <= 128 * 1024 or len + (self.starts.items.len + 2) * @sizeOf(usize) <= commandRoom());
+    }
+    /// Give up with this exit status: start nothing more, but wait for what runs. A failure seen
+    /// from then on counts more (as in GNU xargs).
+    fn leave(self: *XargsCommand, code: u8) void {
+        self.stop = true;
+        self.leaving = code;
+        self.failed = 0;
+    }
     /// Take note of how a command ended.
     fn ended(self: *XargsCommand, wait_status: u32) void {
-        if (self.stop) return;
-        const code: u8 = if (wait_status & 0x7f != 0) 125 else @intCast((wait_status >> 8) & 0xff);
-        if (code == 0) return;
-        self.status = 123;
-        if (code == 255) {
-            u.errf("xargs: {s}: exited with status 255; aborting\n", .{self.name});
-            self.status = 124;
-            self.stop = true;
-        } else if ((code == 126 or code == 127) and !self.replacing) {
-            self.status = code;
-            self.stop = true;
-        }
+        const signal = wait_status & 0x7f;
+        const code = (wait_status >> 8) & 0xff;
+        if (signal == 0 and code == 0) return;
+        const fatal: u8 = if (signal != 0) 125 else if (code == 255) 124 else {
+            self.failed = @max(self.failed, 123);
+            return;
+        };
+        if (signal != 0) {
+            u.errf("xargs: {s}: terminated by signal {d}\n", .{ self.name, signal });
+        } else u.errf("xargs: {s}: exited with status 255; aborting\n", .{self.name});
+        if (self.stop or self.finishing) self.failed = @max(self.failed, fatal) else self.leave(fatal);
     }
     /// Collect commands that have ended; if `at_least_one`, wait until one has.
     fn collect(self: *XargsCommand, at_least_one: bool) void {
@@ -1198,9 +1266,20 @@ const XargsCommand = struct {
             wait = false;
         }
     }
-    /// Wait for everything that still runs.
-    fn finish(self: *XargsCommand) void {
+    /// Wait for everything that still runs; the exit status of xargs.
+    fn finish(self: *XargsCommand) u8 {
+        self.finishing = true;
         while (self.running.items.len > 0) self.collect(true);
+        return if (self.failed != 0) self.failed else self.leaving;
+    }
+    fn tooMany(self: *XargsCommand) u8 {
+        u.err("xargs: argument list too long\n");
+        return self.abort();
+    }
+    /// The same after an error that has been reported.
+    fn abort(self: *XargsCommand) u8 {
+        if (!self.stop) self.leave(1);
+        return self.finish();
     }
     /// Read a line from the terminal: does it start with y or Y?
     fn confirmed(self: *XargsCommand) bool {
@@ -1225,8 +1304,7 @@ const XargsCommand = struct {
     }
     fn giveUp(self: *XargsCommand, what: []const u8, why: []const u8) bool {
         u.errf("\nxargs: {s}: {s}\n", .{ what, why });
-        self.status = 1;
-        self.stop = true;
+        self.leave(1);
         return false;
     }
     /// Start the command, then wait until there is room for another.
@@ -1246,36 +1324,68 @@ const XargsCommand = struct {
             u.err(o.items);
             if (self.ask and !self.confirmed()) return;
         }
-        var pid = linux.fork();
-        while (!u.ok(pid) and self.running.items.len > 0) : (pid = linux.fork()) self.collect(true); // no more room for processes
-        if (!u.ok(pid)) {
-            u.errf("xargs: cannot fork: {s}\n", .{u.strerr(u.errno(pid))});
-            self.status = 126;
-            self.stop = true;
-            return;
-        }
-        if (pid == 0) {
-            if (self.input) |from| {
-                const rc = linux.open(from, .{ .ACCMODE = .RDONLY }, 0);
-                if (!u.ok(rc)) {
-                    u.errf("xargs: {s}: {s}\n", .{ from, u.strerr(u.errno(rc)) });
-                    linux.exit_group(125);
-                }
-                if (rc != 0) {
-                    _ = linux.dup2(@intCast(rc), 0);
-                    _ = linux.close(@intCast(rc));
-                }
-            }
+        // room for one more, and the news of those that have ended
+        self.collect(self.running.items.len >= self.max_procs);
+        if (self.stop) return;
+        const e = self.spawn(name);
+        if (e == .SUCCESS) return;
+        u.errf("xargs: {s}: {s}\n", .{ name, u.strerr(e) });
+        self.leave(if (e == .NOENT) 127 else 126);
+    }
+    /// Unlike after a fork(), an error of the exec is known here. But this waits for the exec, so
+    /// where several run at a time only the first one is started like this.
+    fn spawn(self: *XargsCommand, name: []const u8) linux.E {
+        if (self.input) |from| if (self.input_fd < 0) {
+            const rc = linux.open(from, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+            if (!u.ok(rc)) return u.errno(rc);
+            self.input_fd = @intCast(rc);
+        };
+        if (self.path == null) {
             var pb: [u.PATH_MAX]u8 = undefined;
-            const path = u.findInPath(name, &pb) orelse {
-                u.errf("xargs: {s}: No such file or directory\n", .{name});
-                linux.exit_group(127);
-            };
-            _ = linux.execve(path.ptr, @ptrCast(self.argv.items.ptr), u.envp(&.{}));
-            u.errf("xargs: {s}: cannot run\n", .{name});
+            const direct = std.mem.indexOfScalar(u8, name, '/') != null;
+            self.path = if (direct) u.alloc.dupeZ(u8, name) catch @panic("oom") else u.findInPath(name, &pb) orelse return .NOENT;
+        }
+        const path = self.path.?.ptr;
+        const env = self.env orelse u.envp(&.{});
+        self.env = env;
+        // a script without #! is one for the shell
+        var script = u.Vec(?[*:0]const u8).init(u.alloc);
+        defer script.deinit();
+        script.push("/bin/sh");
+        script.push(path);
+        script.pushSlice(self.argv.items[1..]);
+        if (self.started and self.max_procs > 1) {
+            var pid = linux.fork();
+            while (u.errno(pid) == .AGAIN and self.running.items.len > 0) : (pid = linux.fork()) self.collect(true);
+            if (!u.ok(pid)) return u.errno(pid);
+            if (pid != 0) {
+                self.running.push(@intCast(pid));
+                return .SUCCESS;
+            }
+            if (self.input_fd >= 0) _ = linux.dup2(self.input_fd, 0);
+            var rc = linux.execve(path, @ptrCast(self.argv.items.ptr), env);
+            if (u.errno(rc) == .NOEXEC) rc = linux.execve("/bin/sh", @ptrCast(script.items.ptr), env);
+            u.errf("xargs: {s}: {s}\n", .{ name, u.strerr(u.errno(rc)) });
             linux.exit_group(126);
         }
-        self.running.push(@intCast(pid));
-        self.collect(self.running.items.len >= self.max_procs);
+        var actions: sp.posix_spawn_file_actions_t = undefined;
+        _ = sp.posix_spawn_file_actions_init(&actions);
+        defer _ = sp.posix_spawn_file_actions_destroy(&actions);
+        if (self.input_fd >= 0) _ = sp.posix_spawn_file_actions_adddup2(&actions, self.input_fd, 0);
+        const envp: [*c]const [*c]u8 = @ptrCast(@constCast(env));
+        while (true) {
+            var pid: c_int = 0;
+            var e = sp.posix_spawn(&pid, path, &actions, null, @ptrCast(@constCast(self.argv.items.ptr)), envp);
+            if (e == @intFromEnum(linux.E.NOEXEC)) e = sp.posix_spawn(&pid, "/bin/sh", &actions, null, @ptrCast(@constCast(script.items.ptr)), envp);
+            if (e == @intFromEnum(linux.E.AGAIN) and self.running.items.len > 0) { // no more room for processes
+                self.collect(true);
+                continue;
+            }
+            if (e == 0) {
+                self.started = true;
+                self.running.push(pid);
+            }
+            return @enumFromInt(e);
+        }
     }
 };
