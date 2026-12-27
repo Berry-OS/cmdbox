@@ -145,6 +145,7 @@ pub const applets = [_]Applet{
     a("mkdosfs", @import("mkfs.zig").mkfsVfat),
     a("mke2fs", @import("mkfs.zig").mke2fs),
     a("mkfs.ext2", @import("mkfs.zig").mke2fs),
+    a("mkfs.ext4", @import("mkfs.zig").mkfsExt4),
     a("mkfs.reiser", @import("mkfs.zig").mkfsReiser),
     a("udhcpc", @import("dhcp.zig").udhcpc),
     a("udhcpd", @import("dhcp.zig").udhcpd),

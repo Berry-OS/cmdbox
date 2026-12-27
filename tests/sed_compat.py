@@ -80,6 +80,15 @@ compare(['-n', '/a/='], S)
 compare(['='], b'x\ny')
 compare(['a\\'], b'x\n')
 
+# ---- the delimiter inside a bracket expression does not end the regex
+B = b'a/b x:y ]z 1]/2 [q\\ .=\n'
+for sc in ['s:^[[:space:]]*a:Q:', 's/[/]/x/', 's/[^/]*/x/', 's/[]/]/x/g', 's/[^]/]/x/g', '/[/]/p', '\\:[[:space:]]:p',
+           's/\\[/]/x/', 's/[\\/]/x/', 's/[\\n/]/x/', 's:[a\\:]:_:g', 's/[/x/', 's/[a/x/', 's:[[:foo/x:y:', 's:[[a:b]:y:', 's,[,],_,g', 's/a[/b/',
+           's/a\\/[/]b/Z/', 'y/[/]/ab/', 'y/[/]/', 's]a]b]', 's]x[:]y]Z]', 's/[a\\]/x/', 's/[\\]/]/x/', 's|[|]|x|', 's:[:]:x:g', 's/x/[/', 's/x/[/]/',
+           '/[/]/,/[]/]/s/[/]/[&]/g', 's/[[:alpha:]/]\\+/<&>/g', 's:[[:alpha:]:]*:<&>:g', 's/[\\\\/]/x/g', 's/[[]/x/', 's/[^[/]/x/g']:
+    both(sc, B)
+    both(sc, B, '-E')
+
 # ---- extended regex
 for sc in ['s/(a|e)l/[\\1]/g', 's/a+/X/g', 's/e?l/X/g', 's/(.)\\1/<&>/g', 's/[0-9]{2}/N/', 's/a{1,2}/X/g', 's/(alpha|beta) (one|two)/\\2 \\1/',
            's/\\(/X/', 's/\\)/X/', 's/a|e/X/g', '/^(a|b)/p', '/(a|b)$/p', 's/^(.)(.)/\\2\\1/', 's/(.*)e/\\1E/', 's/(a)|(b)/[\\1\\2]/g',

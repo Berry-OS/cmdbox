@@ -480,11 +480,35 @@ const Parser = struct {
                 continue;
             }
             if (b == '[' and is_regex) {
-                // keep bracket expressions intact (delimiter inside brackets is not special in GNU only for ']' handling)
+                try self.bracket(&out);
+                continue;
             }
             out.push(b);
         }
         return die("unterminated `s' command", .{});
+    }
+    /// The rest of a bracket expression: neither the delimiter nor a backslash is special there.
+    fn bracket(self: *Parser, out: *Buf) Fail!void {
+        out.push('[');
+        if (self.peek() == '^') {
+            out.push('^');
+            self.pos += 1;
+        }
+        var first = true; // a leading ] is an ordinary character
+        while (self.peek()) |b| : (first = false) {
+            if (b == '\n') return die("unterminated address regex", .{});
+            self.pos += 1;
+            out.push(b);
+            if (b == ']' and !first) return;
+            if (b != '[') continue;
+            // [:class:], [.x.], [=x=]: a ] inside does not close the expression
+            const kind = self.peek() orelse return;
+            if (kind != ':' and kind != '.' and kind != '=') continue;
+            const end = std.mem.indexOfPos(u8, self.text, self.pos + 1, &.{ kind, ']' }) orelse continue;
+            if (std.mem.indexOfScalar(u8, self.text[self.pos..end], '\n') != null) continue;
+            out.append(self.text[self.pos .. end + 2]);
+            self.pos = end + 2;
+        }
     }
     const RxFlags = struct { i: bool, m: bool };
     fn regexFlags(self: *Parser) RxFlags {

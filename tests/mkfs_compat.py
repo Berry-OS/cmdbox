@@ -1,6 +1,7 @@
 """mkfs.vfat / mke2fs: images must pass the real checkers (fsck.fat -n, e2fsck -fn) and carry the requested
 parameters; with root and unshare they are also loop-mounted and written to.  usage: mkfs_compat.py <cmdbox>"""
 import os, re, shutil, struct, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 binary = str(Path(sys.argv[1]).resolve())
 env = {**os.environ, 'LC_ALL': 'C'}
@@ -50,8 +51,69 @@ with tempfile.TemporaryDirectory() as d:
             check('ext2 uuid', '11111111-2222-3333-4444-555555555555' in o, o[:400])
             check('ext2 reserved', re.search(r'Reserved block count:\s+1310', o) is not None, o)
             check('ext2 features', 'filetype' in o and 'sparse_super' in o, o)
-        r = run('mke2fs', ['-t', 'ext4', img])
-        check('mke2fs ext4 refused', r.returncode != 0, r.stderr)
+        for t in ('ext3', 'xfs'):
+            r = run('mke2fs', ['-t', t, img])
+            check(f'mke2fs {t} refused', r.returncode != 0, r.stderr)
+        def ext4(name, size, extra=(), dirty=False, count=None):
+            """Make it, and have it checked; `dirty` fills the space with rubbish first, as on a used disk."""
+            img = os.path.join(d, f'ext4-{size}-{"".join(extra)}-{dirty}-{count}'.replace('/', '_'))
+            with open(img, 'wb') as f:
+                if dirty:
+                    for _ in range(size >> 20): f.write(rubbish)
+                else: f.truncate(size)
+            r = run('mkfs.ext4', ['-q', '-L', 'lbl', *extra, img] + ([count] if count else []))
+            c = subprocess.run([e2fsck, '-fn', img], capture_output=True, env=env)
+            check(f'ext4 {name} {extra} e2fsck', r.returncode == 0 and c.returncode == 0 and b'lbl: 11/' in c.stdout, (r.stderr[-200:], c.stdout[-400:], c.stderr[-200:]))
+            if count:
+                h = open(img, 'rb').read(2048)
+                got = struct.unpack_from('<I', h, 1028)[0] * (1024 << struct.unpack_from('<I', h, 1048)[0])
+                check(f'ext4 count {extra} {count}', got == int(count.rstrip('k')) * (4096 if extra else 1024), got)
+            os.unlink(img)
+        jobs = ThreadPoolExecutor(6)
+        waiting = []
+        def later(*args, **kw): waiting.append(jobs.submit(ext4, *args, **kw))
+        rubbish = os.urandom(1 << 20)
+        M, G = 1 << 20, 1 << 30
+        for size, extra in [(M, []), (2 * M, []), (8 * M, []), (9 * M, []), (64 * M, []), (511 * M, []), (512 * M, []), (3 * G, []), (20 * G, []), (300 * G, []), (700 * G, []),
+                            (5000 * G, []), (64 * M, ['-b', '2048']), (64 * M, ['-b', '4096']), (300 * M, ['-b', '8192']), (3 * G, ['-b', '65536']), (40 * G, ['-b', '1024']),
+                            (64 * M, ['-i', '1024']), (G, ['-i', '65536']), (G, ['-N', '100']), (G, ['-I', '1024']), (G, ['-m', '0']), (G, ['-J', 'size=100']),
+                            (300 * G, ['-b', '1024', '-J', 'size=1024']), (G, ['-E', 'lazy_itable_init=0']), (G, ['-O', '^has_journal']), (G, ['-O', '^64bit']),
+                            (G, ['-O', '^metadata_csum,^64bit,^flex_bg,^resize_inode']), (300 * G, ['-O', '^flex_bg']), (G, ['-O', '^metadata_csum'])]:
+            later(f'{size // M}M', size, extra)
+        for step in range(40): later('odd size', 8 * M + step * 211 * 1024 + 512)
+        later('used disk', 64 * M, dirty=True)
+        later('used disk', 200 * M, ['-O', '^metadata_csum'], dirty=True)
+        for args, blocks in [(['-b', '4096'], '30000'), ([], '120000k'), ([], '120000')]:
+            for size in (0, 200 * M): later('blocks-count', size, args, count=blocks)
+        for w in waiting: w.result()
+        mk(8)
+        for bad in (['-O', 'resize_inode'], ['-O', '^extent'], ['-O', 'nonsense'], ['-I', '128'], ['-J', 'size=100'], ['-J', 'device=/dev/x'], ['-m', '80']):
+            before = open(img, 'rb').read()
+            r = run('mkfs.ext4', [*bad, img])
+            check(f'ext4 {bad} refused, nothing written', r.returncode != 0 and r.stderr and open(img, 'rb').read() == before, r.stderr)
+        r = run('mke2fs', ['-t', 'ext4', '-O', '^has_journal', '/dev/full'])
+        check('write error reported', r.returncode != 0, r.stderr)
+        # the real tools work on it: fill, check, grow, shrink
+        debugfs, resize2fs = shutil.which('debugfs'), shutil.which('resize2fs')
+        if debugfs and resize2fs and dumpe2fs:
+            mk(300)
+            run('mke2fs', ['-t', 'ext4', '-q', '-U', '11111111-2222-3333-4444-555555555555', img])
+            o = subprocess.run([dumpe2fs, '-h', img], capture_output=True, env=env).stdout.decode()
+            for want in ('has_journal', 'extent', '64bit', 'flex_bg', 'metadata_csum', 'dir_index', 'huge_file', 'extra_isize'):
+                check(f'ext4 has {want}', re.search(rf'features:.* {want}( |$)', o, re.M) is not None, o[:400])
+            check('ext4 journal', re.search(r'Total journal blocks:\s+8192', o) is not None, o[-400:])
+            big = os.path.join(d, 'big'); Path(big).write_bytes(rubbish * 40)
+            script = 'mkdir a\ncd a\nwrite %s big\n' % big + ''.join(f'write {sys.argv[0]} f{i}\n' for i in range(500))
+            subprocess.run([debugfs, '-w', '-f', '-', img], input=script.encode(), capture_output=True, env=env)
+            for cmd in ([], [resize2fs, img, '600M'], [resize2fs, img, '150M']):
+                if cmd:
+                    os.truncate(img, max(os.path.getsize(img), 600 * M))
+                    r = subprocess.run(cmd, capture_output=True, env=env)
+                    check(f'ext4 {cmd[2]} resize', r.returncode == 0, r.stderr[-300:])
+                c = subprocess.run([e2fsck, '-fn', img], capture_output=True, env=env)
+                check(f'ext4 filled {cmd[2:]} e2fsck', c.returncode == 0, c.stdout[-400:])
+            back = os.path.join(d, 'back'); subprocess.run([debugfs, '-R', f'dump /a/big {back}', img], capture_output=True, env=env)
+            check('ext4 contents', os.path.exists(back) and Path(back).read_bytes() == rubbish * 40)
 if fails:
     for f in fails: print('FAIL', f)
     sys.exit(1)
