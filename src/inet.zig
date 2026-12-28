@@ -56,17 +56,17 @@ pub const Addr = struct {
     }
     /// "192.0.2.1", "2001:db8::1", "fe80::1%eth0"
     pub fn text(self: Addr) []const u8 {
-        if (!self.v6) return std.fmt.allocPrint(u.alloc, "{d}.{d}.{d}.{d}", .{ self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3] }) catch "";
+        if (!self.v6) return u.allocPrint(u.alloc, "{d}.{d}.{d}.{d}", .{ self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3] }) catch "";
         const t = fmtV6(self.bytes);
         if (self.scope == 0) return t;
         var name: [c.IF_NAMESIZE]u8 = undefined;
-        if (c.if_indextoname(self.scope, &name) == null) return std.fmt.allocPrint(u.alloc, "{s}%{d}", .{ t, self.scope }) catch t;
-        return std.fmt.allocPrint(u.alloc, "{s}%{s}", .{ t, std.mem.sliceTo(&name, 0) }) catch t;
+        if (c.if_indextoname(self.scope, &name) == null) return u.allocPrint(u.alloc, "{s}%{d}", .{ t, self.scope }) catch t;
+        return u.allocPrint(u.alloc, "{s}%{s}", .{ t, std.mem.sliceTo(&name, 0) }) catch t;
     }
     /// The name asked for in a reverse lookup.
     pub fn arpa(self: Addr) []const u8 {
         const b = &self.bytes;
-        if (!self.v6) return std.fmt.allocPrint(u.alloc, "{d}.{d}.{d}.{d}.in-addr.arpa", .{ b[3], b[2], b[1], b[0] }) catch "";
+        if (!self.v6) return u.allocPrint(u.alloc, "{d}.{d}.{d}.{d}.in-addr.arpa", .{ b[3], b[2], b[1], b[0] }) catch "";
         var o = u.Vec(u8).init(u.alloc);
         var i: usize = 16;
         while (i > 0) {
@@ -143,7 +143,7 @@ pub fn parseV6(s: []const u8) ?[16]u8 {
 /// RFC 5952: the longest run of zero groups becomes "::"
 pub fn fmtV6(a: [16]u8) []const u8 {
     if (std.mem.eql(u8, a[0..12], &([_]u8{0} ** 10 ++ [_]u8{ 0xff, 0xff }))) // IPv4-mapped
-        return std.fmt.allocPrint(u.alloc, "::ffff:{d}.{d}.{d}.{d}", .{ a[12], a[13], a[14], a[15] }) catch "";
+        return u.allocPrint(u.alloc, "::ffff:{d}.{d}.{d}.{d}", .{ a[12], a[13], a[14], a[15] }) catch "";
     var groups: [8]u16 = undefined;
     for (0..8) |i| groups[i] = std.mem.readInt(u16, a[i * 2 ..][0..2], .big);
     var best_start: usize = 8;
@@ -167,7 +167,7 @@ pub fn fmtV6(a: [16]u8) []const u8 {
             continue;
         }
         if (o.items.len > 0 and o.items[o.items.len - 1] != ':') o.push(':');
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "{x}", .{groups[i]}) catch "");
+        o.pushSlice(u.allocPrint(u.alloc, "{x}", .{groups[i]}) catch "");
         i += 1;
     }
     return o.items;

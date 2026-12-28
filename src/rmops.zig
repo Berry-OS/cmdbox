@@ -74,7 +74,7 @@ fn removeDir(ctx: *RmCtx, path: []const u8, st: u.Stat) void {
     }
     var ents = u.Vec(u.DirEnt).init(u.alloc);
     if (!u.listDir(path, &ents)) {
-        const en = u.errno(linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0));
+        const en = u.errno(u.open(u.zstr(path), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0));
         rmErr(ctx, "cannot remove '{s}': {s}", .{ path, u.strerr(if (en == .SUCCESS) .ACCES else en) });
         return;
     }

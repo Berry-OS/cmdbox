@@ -79,24 +79,6 @@ fn isRemote(t: []const u8, src: []const u8) bool {
     return std.mem.indexOfScalar(u8, src, ':') != null and !std.mem.startsWith(u8, src, "/");
 }
 
-const Statfs = extern struct {
-    type: i64, bsize: i64, blocks: u64, bfree: u64, bavail: u64, files: u64, ffree: u64,
-    fsid: [2]i32, namelen: i64, frsize: i64, flags: i64, spare: [4]i64,
-};
-
-fn doStatfs(path: []const u8) ?Statfs {
-    var s: Statfs = undefined;
-    const rc = linux.syscall2(if (@sizeOf(usize) == 4) .statfs64 else .statfs, @intFromPtr(u.zstr(path).ptr), @intFromPtr(&s));
-    if (@sizeOf(usize) == 4) {
-        // statfs64 takes (path, size, buf)
-        const rc2 = linux.syscall3(.statfs64, @intFromPtr(u.zstr(path).ptr), @sizeOf(Statfs), @intFromPtr(&s));
-        if (!u.ok(rc2)) return null;
-        return s;
-    }
-    if (!u.ok(rc)) return null;
-    return s;
-}
-
 const Unit = struct { human: u8 = 0, base: u128 = 1024, bs: u128 = 1024, header: []const u8 = "1K-blocks" }; // human: 0 none, 'h' 1024, 'H' 1000
 
 fn human(n: u128, base: u128, out: *u.Vec(u8), si: bool) void {
@@ -107,7 +89,7 @@ fn human(n: u128, base: u128, out: *u.Vec(u8), si: bool) void {
     while (e < 8 and n >= pw * base) : (e += 1) pw *= base;
     var tmp: [64]u8 = undefined;
     if (e == 0) {
-        const s = std.fmt.bufPrint(&tmp, "{d}", .{n}) catch return;
+        const s = u.bufPrint(&tmp, "{d}", .{n}) catch return;
         out.pushSlice(s);
         return;
     }
@@ -119,10 +101,10 @@ fn human(n: u128, base: u128, out: *u.Vec(u8), si: bool) void {
     }
     const sfx = if (si) suff_s[e] else suff_k[e];
     if (tenths < 100) {
-        const s = std.fmt.bufPrint(&tmp, "{d}.{d}{s}", .{ tenths / 10, tenths % 10, sfx }) catch return;
+        const s = u.bufPrint(&tmp, "{d}.{d}{s}", .{ tenths / 10, tenths % 10, sfx }) catch return;
         out.pushSlice(s);
     } else {
-        const s = std.fmt.bufPrint(&tmp, "{d}{s}", .{ (n + pw - 1) / pw, sfx }) catch return;
+        const s = u.bufPrint(&tmp, "{d}{s}", .{ (n + pw - 1) / pw, sfx }) catch return;
         out.pushSlice(s);
     }
 }
@@ -134,7 +116,7 @@ fn fmtNum(n: u128, unit: Unit, inodes: bool) []const u8 {
     } else {
         var tmp: [64]u8 = undefined;
         const v = if (inodes) n else (n + unit.bs - 1) / unit.bs;
-        const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch "";
+        const s = u.bufPrint(&tmp, "{d}", .{v}) catch "";
         o.pushSlice(s);
     }
     return o.items;
@@ -161,10 +143,10 @@ fn parseSizeSpec(s: []const u8) ?Unit {
     var tmp: [64]u8 = undefined;
     if (sfx.len > 0 and i == 0) {
         // header: 1K-blocks, 1M-blocks ...
-        const pre = std.fmt.bufPrint(&tmp, "1{s}-blocks", .{sfx}) catch return null;
+        const pre = u.bufPrint(&tmp, "1{s}-blocks", .{sfx}) catch return null;
         hb.pushSlice(pre);
     } else {
-        const pre = std.fmt.bufPrint(&tmp, "{s}-blocks", .{s}) catch return null;
+        const pre = u.bufPrint(&tmp, "{s}-blocks", .{s}) catch return null;
         hb.pushSlice(pre);
     }
     return .{ .human = 0, .bs = mult, .header = hb.items };
@@ -246,7 +228,7 @@ pub fn run(args: []const []const u8) u8 {
             if (local and isRemote(m.fstype, m.source)) continue;
             if (!all and isDummy(m.fstype)) continue;
             if (!matchTypes(m.fstype, incl.items, excl.items)) continue;
-            const sf = doStatfs(m.target) orelse continue;
+            const sf = u.statfs(m.target) orelse continue;
             if (!all and sf.blocks == 0 and !inodes) continue;
             if (!all and inodes and sf.files == 0) continue;
             const row = makeRow(m, sf, inodes);
@@ -284,7 +266,7 @@ pub fn run(args: []const []const u8) u8 {
                 continue;
             };
             if (!matchTypes(m.fstype, incl.items, excl.items)) continue;
-            const sf = doStatfs(path) orelse {
+            const sf = u.statfs(path) orelse {
                 u.errf("df: {s}: No such file or directory\n", .{path});
                 rc = 1;
                 continue;
@@ -398,7 +380,7 @@ fn matchTypes(t: []const u8, incl: []const []const u8, excl: []const []const u8)
     return true;
 }
 
-fn makeRow(m: Mnt, sf: Statfs, inodes: bool) Row {
+fn makeRow(m: Mnt, sf: u.Statfs, inodes: bool) Row {
     const fr: u128 = if (sf.frsize > 0) @intCast(sf.frsize) else @intCast(sf.bsize);
     if (inodes) {
         return .{ .source = m.source, .fstype = m.fstype, .target = m.target, .size = sf.files, .used = sf.files -| sf.ffree, .avail = sf.ffree };
@@ -419,5 +401,5 @@ fn pct(r: Row, inodes: bool) []const u8 {
     if (r.size == 0 or nonroot == 0) return "-";
     const hundred = r.used * 100;
     const p = hundred / nonroot + @as(u128, @intFromBool(hundred % nonroot != 0));
-    return std.fmt.allocPrint(u.alloc, "{d}%", .{p}) catch "-";
+    return u.allocPrint(u.alloc, "{d}%", .{p}) catch "-";
 }

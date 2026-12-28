@@ -314,7 +314,7 @@ fn planVolumes(path: []const u8) VolPlan {
         }
     } else if (path.len > 4 and path[path.len - 4] == '.' and std.ascii.isAlphabetic(path[path.len - 3]) and isDigits(path[path.len - 2 ..])) {
         // NAME.r00 / .r01 ...: start from NAME.rar
-        const rar = std.fmt.allocPrint(u.alloc, "{s}.rar", .{path[0 .. path.len - 4]}) catch return plan;
+        const rar = u.allocPrint(u.alloc, "{s}.rar", .{path[0 .. path.len - 4]}) catch return plan;
         if (u.stat(rar, true) != null) {
             plan.style = .old;
             plan.stem = path[0 .. path.len - 4];
@@ -327,12 +327,12 @@ fn planVolumes(path: []const u8) VolPlan {
 fn volumePathN(plan: VolPlan, i: usize) []const u8 {
     switch (plan.style) {
         .single => return plan.first,
-        .part => return std.fmt.allocPrint(u.alloc, "{s}.part{d:0>[3]}{s}", .{ plan.stem, plan.n0 + @as(u32, @intCast(i)), plan.ext, plan.width }) catch plan.first,
+        .part => return u.allocPrint(u.alloc, "{s}.part{d:0>[3]}{s}", .{ plan.stem, plan.n0 + @as(u32, @intCast(i)), plan.ext, plan.width }) catch plan.first,
         .old => {
-            if (i == 0) return std.fmt.allocPrint(u.alloc, "{s}{s}", .{ plan.stem, plan.ext }) catch plan.first;
+            if (i == 0) return u.allocPrint(u.alloc, "{s}{s}", .{ plan.stem, plan.ext }) catch plan.first;
             const k = i - 1;
             const letter: u8 = 'r' + @as(u8, @intCast(@min(k / 100, 8)));
-            return std.fmt.allocPrint(u.alloc, "{s}.{c}{d:0>2}", .{ plan.stem, letter, k % 100 }) catch plan.first;
+            return u.allocPrint(u.alloc, "{s}.{c}{d:0>2}", .{ plan.stem, letter, k % 100 }) catch plan.first;
         },
     }
 }
@@ -466,7 +466,7 @@ pub fn run(args: []const []const u8) u8 {
     var path = pos.items[0];
     var a = parseArchive(path, o.charset) orelse {
         if (u.stat(path, true) == null) {
-            const alt = std.fmt.allocPrint(u.alloc, "{s}.rar", .{path}) catch return 1;
+            const alt = u.allocPrint(u.alloc, "{s}.rar", .{path}) catch return 1;
             if (u.stat(alt, true) != null) {
                 path = alt;
                 return runArchive(alt, &o, pos.items[1..]);
@@ -563,7 +563,12 @@ fn extract(a: *Archive, path: []const u8, o: *const Opts, pats: []const []const 
     const printing = o.cmd == .print;
     if (!o.quiet and !printing) u.outf("\n{s} {s}\n\n", .{ if (testing) "Testing archive" else "Extracting from", path });
     if (dest.len > 0 and !testing and !printing) _ = au.mkdirp("", dest, true);
-    var dec = rc.Decoder.init(a.fd, a.solid);
+    const dec = u.alloc.create(rc.Decoder) catch {
+        u.err("unrar: out of memory\n");
+        return 8;
+    };
+    defer u.alloc.destroy(dec);
+    dec.init(a.fd, a.solid);
     var rcode: u8 = 0;
     var any = false;
     var files: usize = 0;
@@ -617,14 +622,14 @@ fn extract(a: *Archive, path: []const u8, o: *const Opts, pats: []const []const 
             const rel = au.safePath(e.uname, o.junk) orelse {
                 u.errf("unrar: skipping unsafe path: {s}\n", .{e.uname});
                 rcode = 1;
-                continue_decode_only(&dec, a, e);
+                continue_decode_only(dec, a, e);
                 continue;
             };
             dest_path = au.joinPath(dest, rel);
             if (!au.mkdirp(dest, rel, false)) {
                 u.errf("unrar: cannot create directory for {s}\n", .{dest_path});
                 rcode = 1;
-                continue_decode_only(&dec, a, e);
+                continue_decode_only(dec, a, e);
                 continue;
             }
             var skip = false;
@@ -632,14 +637,14 @@ fn extract(a: *Archive, path: []const u8, o: *const Opts, pats: []const []const 
                 if (o.overwrite == .no) skip = true else if (o.overwrite == .ask and !au.confirmOverwrite(dest_path)) skip = true else _ = linux.unlink(u.zstr(dest_path));
             }
             if (skip) {
-                continue_decode_only(&dec, a, e);
+                continue_decode_only(dec, a, e);
                 continue;
             }
             const mode: u32 = if (isUnixHost(e, a.ver)) (e.attr & 0o777) else 0o644;
             const f = u.File.open(dest_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, if (mode == 0) 0o644 else mode) orelse {
                 u.errf("unrar: cannot create {s}\n", .{dest_path});
                 rcode = 1;
-                continue_decode_only(&dec, a, e);
+                continue_decode_only(dec, a, e);
                 continue;
             };
             out_fd = f.fd;

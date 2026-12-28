@@ -78,7 +78,7 @@ fn change(path: []const u8, expression: ?[]const u8, reference: ?u32, recursive:
         var entries = u.Vec(u.DirEnt).init(u.alloc);
         if (!u.listDir(path, &entries)) return false;
         for (entries.items) |entry| {
-            const child = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ path, entry.name }) catch return false;
+            const child = u.allocPrint(u.alloc, "{s}/{s}", .{ path, entry.name }) catch return false;
             if (!change(child, expression, reference, true, silent, umask, false)) success = false;
         }
     }

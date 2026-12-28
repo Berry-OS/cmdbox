@@ -29,8 +29,8 @@ const Buf = struct {
     len: usize = 0,
     fn reserve(self: *Buf, extra: usize) void {
         if (self.len + extra <= self.data.len) return;
-        var ncap: usize = if (self.data.len == 0) 256 else self.data.len * 2;
-        while (ncap < self.len + extra) ncap *= 2;
+        var ncap: usize = if (self.data.len == 0) 256 else self.data.len *| 2;
+        while (ncap < self.len + extra) ncap *|= 2;
         const nb = A.alloc(u8, ncap) catch @panic("oom");
         @memcpy(nb[0..self.len], self.data[0..self.len]);
         if (self.data.len > 0) A.free(self.data);
@@ -876,11 +876,11 @@ const Input = struct {
         }
         if (self.end == self.buf.len) {
             if (self.start > 0) {
-                std.mem.copyForwards(u8, self.buf[0 .. self.end - self.start], self.buf[self.start..self.end]);
+                u.move(u8, self.buf[0 .. self.end - self.start], self.buf[self.start..self.end]);
                 self.end -= self.start;
                 self.start = 0;
             } else {
-                const nb = A.alloc(u8, if (self.buf.len == 0) 65536 else self.buf.len * 2) catch @panic("oom");
+                const nb = A.alloc(u8, if (self.buf.len == 0) 65536 else self.buf.len *| 2) catch @panic("oom");
                 @memcpy(nb[0..self.end], self.buf[0..self.end]);
                 if (self.buf.len > 0) A.free(self.buf);
                 self.buf = nb;
@@ -1125,9 +1125,14 @@ const Sed = struct {
             },
             .file => |name| {
                 self.out.fixNewline();
-                if (std.mem.eql(u8, name, "/dev/stdin")) {
-                    if (@import("input.zig").read("-", true)) |d| self.out.write(d);
-                } else if (@import("input.zig").read(name, true)) |d| self.out.write(d);
+                const f = if (std.mem.eql(u8, name, "/dev/stdin") or std.mem.eql(u8, name, "-")) u.File{ .fd = 0 } else u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse continue;
+                defer if (f.fd != 0) f.close();
+                var buf: [1 << 14]u8 = undefined;
+                while (true) {
+                    const n = f.read(&buf);
+                    if (n == 0) break;
+                    self.out.write(buf[0..n]);
+                }
             },
         };
         self.queue.items.len = 0;
@@ -1331,7 +1336,7 @@ const Sed = struct {
                 },
                 '=' => {
                     var b: [32]u8 = undefined;
-                    self.out.raw(std.fmt.bufPrint(&b, "{d}", .{self.input.lineno}) catch "");
+                    self.out.raw(u.bufPrint(&b, "{d}", .{self.input.lineno}) catch "");
                     self.out.raw(&[_]u8{self.delim});
                 },
                 'F' => {
@@ -1705,7 +1710,7 @@ fn runInner(args: []const []const u8) Fail!u8 {
                     continue;
                 }
                 const dir = if (std.mem.indexOfScalar(u8, name, '/') != null) u.dirname(name) else ".";
-                const temp = std.fmt.allocPrint(A, "{s}/sed{d:0>6}", .{ dir, @as(u32, @intCast(linux.getpid())) }) catch @panic("oom");
+                const temp = u.allocPrint(A, "{s}/sed{d:0>6}", .{ dir, @as(u32, @intCast(linux.getpid())) }) catch @panic("oom");
                 const tf = u.File.open(temp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600) orelse {
                     u.errf("sed: couldn't open temporary file {s}: Permission denied\n", .{temp});
                     return 4;

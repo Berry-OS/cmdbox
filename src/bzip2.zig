@@ -1034,7 +1034,7 @@ fn fail(code: u8) void {
 }
 
 fn padName(name: []const u8) []const u8 {
-    const s = std.fmt.allocPrint(u.alloc, "{s}:", .{name}) catch return name;
+    const s = u.allocPrint(u.alloc, "{s}:", .{name}) catch return name;
     if (s.len >= 8) return s;
     const o = u.alloc.alloc(u8, 8) catch return s;
     @memcpy(o[0..s.len], s);
@@ -1116,7 +1116,7 @@ fn processOne(cfg: *const Cfg, name: []const u8) void {
             fail(1);
             return;
         }
-        const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
+        const rc = u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
         if (!u.ok(rc)) {
             u.errf("{s}: Can't open input file {s}: {s}.\n", .{ cfg.prog, name, u.strerr(u.errno(rc)) });
             fail(1);
@@ -1149,7 +1149,7 @@ fn processOne(cfg: *const Cfg, name: []const u8) void {
             return;
         }
         var out_fd: i32 = 1;
-        const dest = std.fmt.allocPrint(u.alloc, "{s}.bz2", .{name}) catch return;
+        const dest = u.allocPrint(u.alloc, "{s}.bz2", .{name}) catch return;
         if (!to_stdout) {
             if (u.stat(dest, false) != null) {
                 if (!cfg.force) {
@@ -1159,7 +1159,7 @@ fn processOne(cfg: *const Cfg, name: []const u8) void {
                 }
                 _ = linux.unlink(u.zstr(dest));
             }
-            const rc = linux.open(u.zstr(dest), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+            const rc = u.open(u.zstr(dest), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
             if (!u.ok(rc)) {
                 u.errf("{s}: Can't create output file {s}: {s}.\n", .{ cfg.prog, dest, u.strerr(u.errno(rc)) });
                 fail(1);
@@ -1204,13 +1204,13 @@ fn processOne(cfg: *const Cfg, name: []const u8) void {
         const maps = [_][2][]const u8{ .{ ".bz2", "" }, .{ ".bz", "" }, .{ ".tbz2", ".tar" }, .{ ".tbz", ".tar" } };
         var found = false;
         for (maps) |m| if (std.mem.endsWith(u8, name, m[0]) and name.len > m[0].len) {
-            dest = std.fmt.allocPrint(u.alloc, "{s}{s}", .{ name[0 .. name.len - m[0].len], m[1] }) catch return;
+            dest = u.allocPrint(u.alloc, "{s}{s}", .{ name[0 .. name.len - m[0].len], m[1] }) catch return;
             found = true;
             break;
         };
         if (!found) {
             if (!cfg.quiet) u.errf("{s}: Can't guess original name for {s} -- using {s}.out\n", .{ cfg.prog, name, name });
-            dest = std.fmt.allocPrint(u.alloc, "{s}.out", .{name}) catch return;
+            dest = u.allocPrint(u.alloc, "{s}.out", .{name}) catch return;
         }
     }
     if (st) |s0| if (!cfg.stdout and !cfg.force and !cfg.test_ and s0.nlink > 1) {
@@ -1229,7 +1229,7 @@ fn processOne(cfg: *const Cfg, name: []const u8) void {
             }
             _ = linux.unlink(u.zstr(d));
         }
-        const rc = linux.open(u.zstr(d), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        const rc = u.open(u.zstr(d), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
         if (!u.ok(rc)) {
             u.errf("{s}: Can't create output file {s}: {s}.\n", .{ cfg.prog, d, u.strerr(u.errno(rc)) });
             fail(1);

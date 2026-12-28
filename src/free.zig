@@ -61,14 +61,14 @@ fn cell(o: *u.Vec(u8), bytes: u64, f: Fmt) void {
         while (v >= base and e < 5) : (e += 1) v /= base;
         const unit = if (f.si) units_si[e] else units_bin[e];
         if (e == 0) {
-            s = std.fmt.bufPrint(&tmp, "{d}{s}", .{ bytes, unit }) catch "";
+            s = u.bufPrint(&tmp, "{d}{s}", .{ bytes, unit }) catch "";
         } else if (v < 10) {
-            s = std.fmt.bufPrint(&tmp, "{d:.1}{s}", .{ v, unit }) catch "";
+            s = u.bufPrint(&tmp, "{d:.1}{s}", .{ v, unit }) catch "";
         } else {
-            s = std.fmt.bufPrint(&tmp, "{d:.0}{s}", .{ v, unit }) catch "";
+            s = u.bufPrint(&tmp, "{d:.0}{s}", .{ v, unit }) catch "";
         }
     } else {
-        s = std.fmt.bufPrint(&tmp, "{d}", .{bytes / f.div}) catch "";
+        s = u.bufPrint(&tmp, "{d}", .{bytes / f.div}) catch "";
     }
     o.push(' ');
     var k: usize = s.len;

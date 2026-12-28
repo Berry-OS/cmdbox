@@ -15,7 +15,7 @@ fn readFile(path: []const u8) ?[]u8 {
 pub const parseIpv4 = inet.parseV4;
 
 pub fn fmtIp(a: [4]u8) []const u8 {
-    return std.fmt.allocPrint(u.alloc, "{d}.{d}.{d}.{d}", .{ a[0], a[1], a[2], a[3] }) catch "";
+    return u.allocPrint(u.alloc, "{d}.{d}.{d}.{d}", .{ a[0], a[1], a[2], a[3] }) catch "";
 }
 
 pub fn nowUs() i64 {
@@ -248,12 +248,12 @@ fn icmp6Error(typ: u8, code: u8, info: u32) []const u8 {
             2 => "Destination unreachable: Beyond scope of source address",
             3 => "Destination unreachable: Address unreachable",
             4 => "Destination unreachable: Port unreachable",
-            else => std.fmt.allocPrint(u.alloc, "Destination unreachable: Unknown code {d}", .{code}) catch "",
+            else => u.allocPrint(u.alloc, "Destination unreachable: Unknown code {d}", .{code}) catch "",
         },
-        2 => std.fmt.allocPrint(u.alloc, "Packet too big: mtu={d}", .{info}) catch "",
+        2 => u.allocPrint(u.alloc, "Packet too big: mtu={d}", .{info}) catch "",
         3 => if (code == 0) "Time exceeded: Hop limit" else "Time exceeded: Defragmentation failure",
         4 => "Parameter problem",
-        else => std.fmt.allocPrint(u.alloc, "Unknown error {d}/{d}", .{ typ, code }) catch "",
+        else => u.allocPrint(u.alloc, "Unknown error {d}/{d}", .{ typ, code }) catch "",
     };
 }
 
@@ -586,13 +586,13 @@ fn pingRun(args: []const []const u8, family: inet.Family) u8 {
         if (!quiet) {
             var srcname: []const u8 = from.text();
             if (!numeric) {
-                if (reverseName(from)) |rn| srcname = std.fmt.allocPrint(u.alloc, "{s} ({s})", .{ rn, srcname }) catch srcname;
+                if (reverseName(from)) |rn| srcname = u.allocPrint(u.alloc, "{s} ({s})", .{ rn, srcname }) catch srcname;
             }
             var prefix: []const u8 = "";
             if (timestamps) {
                 var rts: linux.timespec = undefined;
                 _ = linux.clock_gettime(.REALTIME, &rts);
-                prefix = std.fmt.allocPrint(u.alloc, "[{d}.{d:0>6}] ", .{ rts.sec, @divTrunc(rts.nsec, 1000) }) catch "";
+                prefix = u.allocPrint(u.alloc, "[{d}.{d:0>6}] ", .{ rts.sec, @divTrunc(rts.nsec, 1000) }) catch "";
             }
             u.outf("{s}{d} bytes from {s}: icmp_seq={d} ttl={d}", .{ prefix, data.len, srcname, rseq, rttl });
             if (timed) u.outf(" time={s} ms\n", .{rttText(trip)}) else u.out("\n");
@@ -620,10 +620,10 @@ fn pingRun(args: []const []const u8, family: inet.Family) u8 {
 
 fn rttText(us: i64) []const u8 {
     const t: u64 = if (us < 0) 0 else @intCast(us);
-    if (t >= 100000 - 50) return std.fmt.allocPrint(u.alloc, "{d}", .{(t + 500) / 1000}) catch "";
-    if (t >= 10000 - 5) return std.fmt.allocPrint(u.alloc, "{d}.{d}", .{ (t + 50) / 1000, ((t + 50) % 1000) / 100 }) catch "";
-    if (t >= 1000) return std.fmt.allocPrint(u.alloc, "{d}.{d:0>2}", .{ (t + 5) / 1000, ((t + 5) % 1000) / 10 }) catch "";
-    return std.fmt.allocPrint(u.alloc, "{d}.{d:0>3}", .{ t / 1000, t % 1000 }) catch "";
+    if (t >= 100000 - 50) return u.allocPrint(u.alloc, "{d}", .{(t + 500) / 1000}) catch "";
+    if (t >= 10000 - 5) return u.allocPrint(u.alloc, "{d}.{d}", .{ (t + 50) / 1000, ((t + 50) % 1000) / 100 }) catch "";
+    if (t >= 1000) return u.allocPrint(u.alloc, "{d}.{d:0>2}", .{ (t + 5) / 1000, ((t + 5) % 1000) / 10 }) catch "";
+    return u.allocPrint(u.alloc, "{d}.{d:0>3}", .{ t / 1000, t % 1000 }) catch "";
 }
 
 // ---------------------------------------------------------------- nslookup
@@ -642,12 +642,12 @@ fn printRr(o: *u.Vec(u8), rr: Rr, a_name_only: bool) void {
     _ = a_name_only;
     const nm = rr.name;
     switch (rr.rtype) {
-        1 => if (rr.data.len == 4) o.pushSlice(std.fmt.allocPrint(u.alloc, "Name:\t{s}\nAddress: {s}\n", .{ std.mem.trimEnd(u8, nm, "."), fmtIp(rr.data[0..4].*) }) catch ""),
-        28 => if (rr.data.len == 16) o.pushSlice(std.fmt.allocPrint(u.alloc, "Name:\t{s}\nAddress: {s}\n", .{ std.mem.trimEnd(u8, nm, "."), inet.fmtV6(rr.data[0..16].*) }) catch ""),
-        2 => o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\tnameserver = {s}\n", .{ std.mem.trimEnd(u8, nm, "."), nameAt(rr, rr.rdoff) }) catch ""),
-        5 => o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\tcanonical name = {s}\n", .{ std.mem.trimEnd(u8, nm, "."), nameAt(rr, rr.rdoff) }) catch ""),
-        12 => o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\tname = {s}\n", .{ std.mem.trimEnd(u8, nm, "."), nameAt(rr, rr.rdoff) }) catch ""),
-        15 => if (rr.data.len > 2) o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\tmail exchanger = {d} {s}\n", .{ std.mem.trimEnd(u8, nm, "."), std.mem.readInt(u16, rr.data[0..2], .big), nameAt(rr, rr.rdoff + 2) }) catch ""),
+        1 => if (rr.data.len == 4) o.pushSlice(u.allocPrint(u.alloc, "Name:\t{s}\nAddress: {s}\n", .{ std.mem.trimEnd(u8, nm, "."), fmtIp(rr.data[0..4].*) }) catch ""),
+        28 => if (rr.data.len == 16) o.pushSlice(u.allocPrint(u.alloc, "Name:\t{s}\nAddress: {s}\n", .{ std.mem.trimEnd(u8, nm, "."), inet.fmtV6(rr.data[0..16].*) }) catch ""),
+        2 => o.pushSlice(u.allocPrint(u.alloc, "{s}\tnameserver = {s}\n", .{ std.mem.trimEnd(u8, nm, "."), nameAt(rr, rr.rdoff) }) catch ""),
+        5 => o.pushSlice(u.allocPrint(u.alloc, "{s}\tcanonical name = {s}\n", .{ std.mem.trimEnd(u8, nm, "."), nameAt(rr, rr.rdoff) }) catch ""),
+        12 => o.pushSlice(u.allocPrint(u.alloc, "{s}\tname = {s}\n", .{ std.mem.trimEnd(u8, nm, "."), nameAt(rr, rr.rdoff) }) catch ""),
+        15 => if (rr.data.len > 2) o.pushSlice(u.allocPrint(u.alloc, "{s}\tmail exchanger = {d} {s}\n", .{ std.mem.trimEnd(u8, nm, "."), std.mem.readInt(u16, rr.data[0..2], .big), nameAt(rr, rr.rdoff + 2) }) catch ""),
         16 => {
             var txt = u.Vec(u8).init(u.alloc);
             var p: usize = 0;
@@ -658,7 +658,7 @@ fn printRr(o: *u.Vec(u8), rr: Rr, a_name_only: bool) void {
                 txt.pushSlice(rr.data[p + 1 .. p + 1 + l]);
                 p += 1 + l;
             }
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\ttext = \"{s}\"\n", .{ std.mem.trimEnd(u8, nm, "."), txt.items }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "{s}\ttext = \"{s}\"\n", .{ std.mem.trimEnd(u8, nm, "."), txt.items }) catch "");
         },
         6 => {
             var mn = u.Vec(u8).init(u.alloc);
@@ -667,9 +667,9 @@ fn printRr(o: *u.Vec(u8), rr: Rr, a_name_only: bool) void {
             const e2 = readName(rr.msg, e1, &rn) orelse return;
             if (e2 + 20 > rr.msg.len) return;
             const m = rr.msg;
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\n\torigin = {s}\n\tmail addr = {s}\n\tserial = {d}\n\trefresh = {d}\n\tretry = {d}\n\texpire = {d}\n\tminimum = {d}\n", .{ std.mem.trimEnd(u8, nm, "."), mn.items, rn.items, std.mem.readInt(u32, m[e2..][0..4], .big), std.mem.readInt(u32, m[e2 + 4 ..][0..4], .big), std.mem.readInt(u32, m[e2 + 8 ..][0..4], .big), std.mem.readInt(u32, m[e2 + 12 ..][0..4], .big), std.mem.readInt(u32, m[e2 + 16 ..][0..4], .big) }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "{s}\n\torigin = {s}\n\tmail addr = {s}\n\tserial = {d}\n\trefresh = {d}\n\tretry = {d}\n\texpire = {d}\n\tminimum = {d}\n", .{ std.mem.trimEnd(u8, nm, "."), mn.items, rn.items, std.mem.readInt(u32, m[e2..][0..4], .big), std.mem.readInt(u32, m[e2 + 4 ..][0..4], .big), std.mem.readInt(u32, m[e2 + 8 ..][0..4], .big), std.mem.readInt(u32, m[e2 + 12 ..][0..4], .big), std.mem.readInt(u32, m[e2 + 16 ..][0..4], .big) }) catch "");
         },
-        33 => if (rr.data.len > 6) o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\tservice = {d} {d} {d} {s}\n", .{ std.mem.trimEnd(u8, nm, "."), std.mem.readInt(u16, rr.data[0..2], .big), std.mem.readInt(u16, rr.data[2..4], .big), std.mem.readInt(u16, rr.data[4..6], .big), nameAt(rr, rr.rdoff + 6) }) catch ""),
+        33 => if (rr.data.len > 6) o.pushSlice(u.allocPrint(u.alloc, "{s}\tservice = {d} {d} {d} {s}\n", .{ std.mem.trimEnd(u8, nm, "."), std.mem.readInt(u16, rr.data[0..2], .big), std.mem.readInt(u16, rr.data[2..4], .big), std.mem.readInt(u16, rr.data[4..6], .big), nameAt(rr, rr.rdoff + 6) }) catch ""),
         else => {},
     }
 }
@@ -752,14 +752,14 @@ pub fn nslookup(args: []const []const u8) u8 {
             if (r.rcode == 3) nx = true;
         } else if (!answered) {
             if (!header_done) {
-                out.pushSlice(std.fmt.allocPrint(u.alloc, ";; communications error to {s}#{d}: timed out\n", .{ servers.items[0].text(), port }) catch "");
+                out.pushSlice(u.allocPrint(u.alloc, ";; communications error to {s}#{d}: timed out\n", .{ servers.items[0].text(), port }) catch "");
             }
             out.pushSlice(";; no servers could be reached\n\n");
             u.out(out.items);
             return 1;
         }
     }
-    out.pushSlice(std.fmt.allocPrint(u.alloc, "Server:\t\t{s}\nAddress:\t{s}#{d}\n\n", .{ used_server.text(), used_server.text(), port }) catch "");
+    out.pushSlice(u.allocPrint(u.alloc, "Server:\t\t{s}\nAddress:\t{s}#{d}\n\n", .{ used_server.text(), used_server.text(), port }) catch "");
     header_done = true;
     var all_aa = true;
     for (results.items) |r| {
@@ -771,7 +771,7 @@ pub fn nslookup(args: []const []const u8) u8 {
         for (results.items) |r| for (r.answers) |rr| printRr(&out, rr, false);
         out.push('\n');
     } else if (nx) {
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "** server can't find {s}: NXDOMAIN\n\n", .{qname}) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "** server can't find {s}: NXDOMAIN\n\n", .{qname}) catch "");
         rc = 1;
     } else {
         // no data: BIND still prints the authority section for SOA
@@ -780,7 +780,7 @@ pub fn nslookup(args: []const []const u8) u8 {
             if (!shown) out.pushSlice("*** Can't find ");
             shown = true;
         };
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "*** Can't find {s}: No answer\n\n", .{name}) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "*** Can't find {s}: No answer\n\n", .{name}) catch "");
         if (shown) {}
         rc = 1;
     }

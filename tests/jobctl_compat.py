@@ -68,13 +68,32 @@ try:
     check('jobs running', re.search(r'\[1\]\+  Running {20}sleep 30 &', out), out)
     out = sh.run('jobs -p')
     check('jobs -p', re.search(r'\n\d+\n', out), out)
-    sh.run('kill %1')
-    out = sh.run('wait %1; echo st=$?')
+    out = sh.run('kill %1; wait %1; echo st=$?')
     check('wait killed job', 'st=143' in out, out)
     # a signal sent before the new process has set itself up must not get lost
     for _ in range(20):
         out = sh.run('sleep 30 & kill %1; wait %1; echo st=$?')
         check('kill right after start', 'st=143' in out, out)
+
+    # a job that has ended stays known to the end of the line, and its status after that
+    # (the original forgets it earlier and fails here when the machine is slow)
+    out = sh.run('(exit 3) & read -t 0.3 x; wait %1; echo st=$?')
+    check('ended before the wait', 'st=3' in out, out)
+    out = sh.run('(exit 7) & command sleep 0.3; echo end')
+    check('reported before the prompt', re.search(r'end\n\[1\]\+ .*7.*\n', out), out)
+    out = sh.run('wait $!; echo st=$?')
+    check('status of a reported job', 'st=7' in out, out)
+    out = sh.run('(exit 4) & (command sleep 0.2; exit 5) & read -t 0.6 x; wait -n; echo a=$?; wait -n; echo b=$?')
+    check('wait -n', {'a=4', 'b=5'} <= set(out.split()) or {'a=5', 'b=4'} <= set(out.split()), out)
+
+    # part of a stopped pipeline has ended
+    for how, status in (('wait', 0), ('wait %1', 6), ('fg', 6)):
+        sh.send(b'command sleep 0.8 | (command sleep 1.6; exit 6)\n')
+        time.sleep(0.4)
+        sh.send(b'\x1a')
+        sh.expect(PROMPT)
+        out = sh.run(f'bg; command sleep 0.9; {how}; echo st=$?; jobs')
+        check(f'{how}, half of the job has ended', f'st={status}' in out and 'Running' not in out, out)
 
     # an expansion error costs the rest of the line, not the shell
     out = sh.run('echo $((1/0)); echo sa""me')

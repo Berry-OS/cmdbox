@@ -35,7 +35,7 @@ fn loadIds(path: ?[]const u8) void {
 fn vendorBlock(v: u16) ?[]const u8 {
     const d = ids_data orelse return null;
     var key: [8]u8 = undefined;
-    const k = std.fmt.bufPrint(&key, "\n{x:0>4}  ", .{v}) catch return null;
+    const k = u.bufPrint(&key, "\n{x:0>4}  ", .{v}) catch return null;
     var start: usize = 0;
     if (std.mem.startsWith(u8, d, k[1..])) start = 0 else {
         const at = std.mem.indexOf(u8, d, k) orelse return null;
@@ -68,7 +68,7 @@ fn vendorName(v: u16) ?[]const u8 {
 fn deviceName(v: u16, dv: u16) ?[]const u8 {
     const b = vendorBlock(v) orelse return null;
     var key: [8]u8 = undefined;
-    const k = std.fmt.bufPrint(&key, "\n\t{x:0>4}  ", .{dv}) catch return null;
+    const k = u.bufPrint(&key, "\n\t{x:0>4}  ", .{dv}) catch return null;
     const at = std.mem.indexOf(u8, b, k) orelse return null;
     const ls = at + 1;
     const nl = std.mem.indexOfScalarPos(u8, b, ls, '\n') orelse b.len;
@@ -78,12 +78,12 @@ fn deviceName(v: u16, dv: u16) ?[]const u8 {
 fn subsysName(v: u16, dv: u16, sv: u16, sd: u16) ?[]const u8 {
     const b = vendorBlock(v) orelse return null;
     var key: [8]u8 = undefined;
-    const k = std.fmt.bufPrint(&key, "\n\t{x:0>4}  ", .{dv}) catch return null;
+    const k = u.bufPrint(&key, "\n\t{x:0>4}  ", .{dv}) catch return null;
     const at = std.mem.indexOf(u8, b, k) orelse return null;
     var pos = std.mem.indexOfScalarPos(u8, b, at + 1, '\n') orelse return null;
     pos += 1;
     var skey: [16]u8 = undefined;
-    const sk = std.fmt.bufPrint(&skey, "\t\t{x:0>4} {x:0>4}  ", .{ sv, sd }) catch return null;
+    const sk = u.bufPrint(&skey, "\t\t{x:0>4} {x:0>4}  ", .{ sv, sd }) catch return null;
     while (pos < b.len) {
         const nl = std.mem.indexOfScalarPos(u8, b, pos, '\n') orelse b.len;
         const line = b[pos..nl];
@@ -100,7 +100,7 @@ fn subsysName(v: u16, dv: u16, sv: u16, sd: u16) ?[]const u8 {
 fn classBlock(cls: u8) ?[]const u8 {
     const d = ids_data orelse return null;
     var key: [8]u8 = undefined;
-    const k = std.fmt.bufPrint(&key, "\nC {x:0>2}  ", .{cls}) catch return null;
+    const k = u.bufPrint(&key, "\nC {x:0>2}  ", .{cls}) catch return null;
     const at = std.mem.indexOf(u8, d, k) orelse return null;
     const start = at + 1;
     var end = start;
@@ -118,7 +118,7 @@ fn classBlock(cls: u8) ?[]const u8 {
 fn className(cls: u8, sub: u8) ?[]const u8 {
     const b = classBlock(cls) orelse return null;
     var key: [8]u8 = undefined;
-    const k = std.fmt.bufPrint(&key, "\n\t{x:0>2}  ", .{sub}) catch return null;
+    const k = u.bufPrint(&key, "\n\t{x:0>2}  ", .{sub}) catch return null;
     if (std.mem.indexOf(u8, b, k)) |at| {
         const ls = at + 1;
         const nl = std.mem.indexOfScalarPos(u8, b, ls, '\n') orelse b.len;
@@ -131,12 +131,12 @@ fn className(cls: u8, sub: u8) ?[]const u8 {
 fn progifName(cls: u8, sub: u8, pi: u8) ?[]const u8 {
     const b = classBlock(cls) orelse return null;
     var key: [8]u8 = undefined;
-    const k = std.fmt.bufPrint(&key, "\n\t{x:0>2}  ", .{sub}) catch return null;
+    const k = u.bufPrint(&key, "\n\t{x:0>2}  ", .{sub}) catch return null;
     const at = std.mem.indexOf(u8, b, k) orelse return null;
     var pos = std.mem.indexOfScalarPos(u8, b, at + 1, '\n') orelse return null;
     pos += 1;
     var pk: [8]u8 = undefined;
-    const pks = std.fmt.bufPrint(&pk, "\t\t{x:0>2}  ", .{pi}) catch return null;
+    const pks = u.bufPrint(&pk, "\t\t{x:0>2}  ", .{pi}) catch return null;
     while (pos < b.len) {
         const nl = std.mem.indexOfScalarPos(u8, b, pos, '\n') orelse b.len;
         const line = b[pos..nl];
@@ -176,9 +176,9 @@ fn scanDevices() []Dev {
         const bus = std.fmt.parseInt(u8, n[5..7], 16) catch continue;
         const dv = std.fmt.parseInt(u8, n[8..10], 16) catch continue;
         const fn_ = std.fmt.parseInt(u8, n[11..12], 16) catch continue;
-        const base = std.fmt.allocPrint(u.alloc, "/sys/bus/pci/devices/{s}", .{n}) catch continue;
+        const base = u.allocPrint(u.alloc, "/sys/bus/pci/devices/{s}", .{n}) catch continue;
         var d = Dev{ .domain = dom, .bus = bus, .dev = dv, .func = fn_, .vendor = 0, .device = 0, .cls = 0, .rev = 0, .sv = 0, .sd = 0, .sysname = u.alloc.dupe(u8, n) catch n };
-        const cfg = mnt.readFile(std.fmt.allocPrint(u.alloc, "{s}/config", .{base}) catch continue) orelse continue;
+        const cfg = mnt.readFile(u.allocPrint(u.alloc, "{s}/config", .{base}) catch continue) orelse continue;
         d.config = u.alloc.alloc(u8, 4096) catch continue;
         @memset(d.config, 0);
         const m = @min(cfg.len, d.config.len);
@@ -236,34 +236,34 @@ const Cfg = struct {
 };
 
 fn fmtVendorDevice(a: std.mem.Allocator, cfg: *const Cfg, v: u16, d: u16) []const u8 {
-    if (cfg.numeric == 1) return std.fmt.allocPrint(a, "{x:0>4}:{x:0>4}", .{ v, d }) catch "";
+    if (cfg.numeric == 1) return u.allocPrint(a, "{x:0>4}:{x:0>4}", .{ v, d }) catch "";
     var o = u.Vec(u8).init(a);
     const vn = vendorName(v);
     const dn = deviceName(v, d);
     if (vn) |x| {
         o.pushSlice(x);
         o.push(' ');
-        if (dn) |y| o.pushSlice(y) else if (cfg.numeric == 2) o.pushSlice("Device") else o.pushSlice(std.fmt.allocPrint(a, "Device {x:0>4}", .{d}) catch "");
+        if (dn) |y| o.pushSlice(y) else if (cfg.numeric == 2) o.pushSlice("Device") else o.pushSlice(u.allocPrint(a, "Device {x:0>4}", .{d}) catch "");
     } else {
-        if (dn) |y| o.pushSlice(y) else if (cfg.numeric == 2) o.pushSlice("Device") else o.pushSlice(std.fmt.allocPrint(a, "Device {x:0>4}:{x:0>4}", .{ v, d }) catch "");
+        if (dn) |y| o.pushSlice(y) else if (cfg.numeric == 2) o.pushSlice("Device") else o.pushSlice(u.allocPrint(a, "Device {x:0>4}:{x:0>4}", .{ v, d }) catch "");
     }
-    if (cfg.numeric == 2) o.pushSlice(std.fmt.allocPrint(a, " [{x:0>4}:{x:0>4}]", .{ v, d }) catch "");
+    if (cfg.numeric == 2) o.pushSlice(u.allocPrint(a, " [{x:0>4}:{x:0>4}]", .{ v, d }) catch "");
     return o.items;
 }
 
 fn fmtClass(a: std.mem.Allocator, cfg: *const Cfg, cls: u32) []const u8 {
     const c16: u16 = @intCast(cls >> 8);
-    if (cfg.numeric == 1) return std.fmt.allocPrint(a, "{x:0>4}", .{c16}) catch "";
+    if (cfg.numeric == 1) return u.allocPrint(a, "{x:0>4}", .{c16}) catch "";
     const nm = className(@intCast(cls >> 16), @intCast((cls >> 8) & 0xff));
     if (nm) |x| {
-        if (cfg.numeric == 2) return std.fmt.allocPrint(a, "{s} [{x:0>4}]", .{ x, c16 }) catch "";
+        if (cfg.numeric == 2) return u.allocPrint(a, "{s} [{x:0>4}]", .{ x, c16 }) catch "";
         return x;
     }
-    return std.fmt.allocPrint(a, "Class {x:0>4}", .{c16}) catch "";
+    return u.allocPrint(a, "Class {x:0>4}", .{c16}) catch "";
 }
 
 fn fmtSubsystem(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) []const u8 {
-    if (cfg.numeric == 1) return std.fmt.allocPrint(a, "{x:0>4}:{x:0>4}", .{ d.sv, d.sd }) catch "";
+    if (cfg.numeric == 1) return u.allocPrint(a, "{x:0>4}:{x:0>4}", .{ d.sv, d.sd }) catch "";
     var o = u.Vec(u8).init(a);
     const sname = subsysName(d.vendor, d.device, d.sv, d.sd) orelse deviceName(d.sv, d.sd);
     if (sname) |nm| {
@@ -274,20 +274,20 @@ fn fmtSubsystem(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) []const u8 {
         o.pushSlice(nm);
     } else if (vendorName(d.sv)) |vn| {
         o.pushSlice(vn);
-        if (cfg.numeric == 2) o.pushSlice(" Device") else o.pushSlice(std.fmt.allocPrint(a, " Device {x:0>4}", .{d.sd}) catch "");
-    } else if (cfg.numeric == 2) o.pushSlice("Device") else o.pushSlice(std.fmt.allocPrint(a, "Device {x:0>4}:{x:0>4}", .{ d.sv, d.sd }) catch "");
-    if (cfg.numeric == 2) o.pushSlice(std.fmt.allocPrint(a, " [{x:0>4}:{x:0>4}]", .{ d.sv, d.sd }) catch "");
+        if (cfg.numeric == 2) o.pushSlice(" Device") else o.pushSlice(u.allocPrint(a, " Device {x:0>4}", .{d.sd}) catch "");
+    } else if (cfg.numeric == 2) o.pushSlice("Device") else o.pushSlice(u.allocPrint(a, "Device {x:0>4}:{x:0>4}", .{ d.sv, d.sd }) catch "");
+    if (cfg.numeric == 2) o.pushSlice(u.allocPrint(a, " [{x:0>4}:{x:0>4}]", .{ d.sv, d.sd }) catch "");
     return o.items;
 }
 
 fn slot(a: std.mem.Allocator, cfg: *const Cfg, d: Dev, show_dom: bool) []const u8 {
     _ = cfg;
-    if (show_dom) return std.fmt.allocPrint(a, "{x:0>4}:{x:0>2}:{x:0>2}.{x}", .{ d.domain, d.bus, d.dev, d.func }) catch "";
-    return std.fmt.allocPrint(a, "{x:0>2}:{x:0>2}.{x}", .{ d.bus, d.dev, d.func }) catch "";
+    if (show_dom) return u.allocPrint(a, "{x:0>4}:{x:0>2}:{x:0>2}.{x}", .{ d.domain, d.bus, d.dev, d.func }) catch "";
+    return u.allocPrint(a, "{x:0>2}:{x:0>2}.{x}", .{ d.bus, d.dev, d.func }) catch "";
 }
 
 fn driverOf(a: std.mem.Allocator, d: Dev) ?[]const u8 {
-    const p = std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/driver", .{d.sysname}) catch return null;
+    const p = u.allocPrint(a, "/sys/bus/pci/devices/{s}/driver", .{d.sysname}) catch return null;
     var buf: [256]u8 = undefined;
     const r = linux.readlink(u.zstr(p), &buf, buf.len);
     if (!u.ok(r)) return null;
@@ -295,7 +295,7 @@ fn driverOf(a: std.mem.Allocator, d: Dev) ?[]const u8 {
 }
 
 fn iommuGroup(a: std.mem.Allocator, d: Dev) ?[]const u8 {
-    const p = std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/iommu_group", .{d.sysname}) catch return null;
+    const p = u.allocPrint(a, "/sys/bus/pci/devices/{s}/iommu_group", .{d.sysname}) catch return null;
     var buf: [256]u8 = undefined;
     const r = linux.readlink(u.zstr(p), &buf, buf.len);
     if (!u.ok(r)) return null;
@@ -306,10 +306,10 @@ fn modulesOf(a: std.mem.Allocator, d: Dev) []const u8 {
     var uts: linux.utsname = undefined;
     _ = linux.uname(&uts);
     const rel = std.mem.sliceTo(&uts.release, 0);
-    const path = std.fmt.allocPrint(a, "/lib/modules/{s}/modules.alias", .{rel}) catch return "";
+    const path = u.allocPrint(a, "/lib/modules/{s}/modules.alias", .{rel}) catch return "";
     const data = mnt.readFile(path) orelse return "";
     const modalias = blk: {
-        const p = std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/modalias", .{d.sysname}) catch return "";
+        const p = u.allocPrint(a, "/sys/bus/pci/devices/{s}/modalias", .{d.sysname}) catch return "";
         const m = mnt.readFile(p) orelse return "";
         break :blk std.mem.trim(u8, m, " \n");
     };
@@ -431,15 +431,15 @@ fn showDefault(a: std.mem.Allocator, cfg: *const Cfg, d: Dev, show_dom: bool) vo
     o.pushSlice(fmtClass(a, cfg, d.cls));
     o.pushSlice(": ");
     o.pushSlice(fmtVendorDevice(a, cfg, d.vendor, d.device));
-    if (d.rev != 0) o.pushSlice(std.fmt.allocPrint(a, " (rev {x:0>2})", .{d.rev}) catch "");
+    if (d.rev != 0) o.pushSlice(u.allocPrint(a, " (rev {x:0>2})", .{d.rev}) catch "");
     if (cfg.verbose > 0) {
         const pi: u8 = @intCast(d.cls & 0xff);
         if (pi != 0) {
             if (progifName(@intCast(d.cls >> 16), @intCast((d.cls >> 8) & 0xff), pi)) |nm| {
-                o.pushSlice(std.fmt.allocPrint(a, " (prog-if {x:0>2} [{s}])", .{ pi, nm }) catch "");
-            } else o.pushSlice(std.fmt.allocPrint(a, " (prog-if {x:0>2})", .{pi}) catch "");
+                o.pushSlice(u.allocPrint(a, " (prog-if {x:0>2} [{s}])", .{ pi, nm }) catch "");
+            } else o.pushSlice(u.allocPrint(a, " (prog-if {x:0>2})", .{pi}) catch "");
         } else if (progifName(@intCast(d.cls >> 16), @intCast((d.cls >> 8) & 0xff), 0)) |nm| {
-            o.pushSlice(std.fmt.allocPrint(a, " (prog-if 00 [{s}])", .{nm}) catch "");
+            o.pushSlice(u.allocPrint(a, " (prog-if 00 [{s}])", .{nm}) catch "");
         }
     }
     o.push('\n');
@@ -448,8 +448,8 @@ fn showDefault(a: std.mem.Allocator, cfg: *const Cfg, d: Dev, show_dom: bool) vo
 
 fn hexLine(a: std.mem.Allocator, off: usize, bytes: []const u8) []const u8 {
     var o = u.Vec(u8).init(a);
-    o.pushSlice(std.fmt.allocPrint(a, "{x:0>2}:", .{off}) catch "");
-    for (bytes) |b| o.pushSlice(std.fmt.allocPrint(a, " {x:0>2}", .{b}) catch "");
+    o.pushSlice(u.allocPrint(a, "{x:0>2}:", .{off}) catch "");
+    for (bytes) |b| o.pushSlice(u.allocPrint(a, " {x:0>2}", .{b}) catch "");
     o.push('\n');
     return o.items;
 }
@@ -468,34 +468,34 @@ fn quoted(a: std.mem.Allocator, s: []const u8) []const u8 {
 fn showMachine(a: std.mem.Allocator, cfg: *const Cfg, d: Dev, show_dom: bool) void {
     const sl = slot(a, cfg, d, show_dom);
     const cls_s = blk: {
-        if (cfg.numeric == 1) break :blk std.fmt.allocPrint(a, "{x:0>4}", .{d.cls >> 8}) catch "";
+        if (cfg.numeric == 1) break :blk u.allocPrint(a, "{x:0>4}", .{d.cls >> 8}) catch "";
         break :blk fmtClass(a, cfg, d.cls);
     };
     const vend = blk: {
-        if (cfg.numeric == 1) break :blk std.fmt.allocPrint(a, "{x:0>4}", .{d.vendor}) catch "";
-        const nm = vendorName(d.vendor) orelse (if (cfg.numeric == 2) "Unknown vendor" else std.fmt.allocPrint(a, "Unknown vendor {x:0>4}", .{d.vendor}) catch "");
-        if (cfg.numeric == 2) break :blk std.fmt.allocPrint(a, "{s} [{x:0>4}]", .{ nm, d.vendor }) catch "";
+        if (cfg.numeric == 1) break :blk u.allocPrint(a, "{x:0>4}", .{d.vendor}) catch "";
+        const nm = vendorName(d.vendor) orelse (if (cfg.numeric == 2) "Unknown vendor" else u.allocPrint(a, "Unknown vendor {x:0>4}", .{d.vendor}) catch "");
+        if (cfg.numeric == 2) break :blk u.allocPrint(a, "{s} [{x:0>4}]", .{ nm, d.vendor }) catch "";
         break :blk nm;
     };
     const dev = blk: {
-        if (cfg.numeric == 1) break :blk std.fmt.allocPrint(a, "{x:0>4}", .{d.device}) catch "";
-        const nm = deviceName(d.vendor, d.device) orelse (if (cfg.numeric == 2) "Device" else std.fmt.allocPrint(a, "Device {x:0>4}", .{d.device}) catch "");
-        if (cfg.numeric == 2) break :blk std.fmt.allocPrint(a, "{s} [{x:0>4}]", .{ nm, d.device }) catch "";
+        if (cfg.numeric == 1) break :blk u.allocPrint(a, "{x:0>4}", .{d.device}) catch "";
+        const nm = deviceName(d.vendor, d.device) orelse (if (cfg.numeric == 2) "Device" else u.allocPrint(a, "Device {x:0>4}", .{d.device}) catch "");
+        if (cfg.numeric == 2) break :blk u.allocPrint(a, "{s} [{x:0>4}]", .{ nm, d.device }) catch "";
         break :blk nm;
     };
     const no_sub = d.sv == 0 and d.sd == 0;
     const svend = blk: {
         if (no_sub) break :blk "";
-        if (cfg.numeric == 1) break :blk std.fmt.allocPrint(a, "{x:0>4}", .{d.sv}) catch "";
-        const nm = vendorName(d.sv) orelse (if (cfg.numeric == 2) "Unknown vendor" else std.fmt.allocPrint(a, "Unknown vendor {x:0>4}", .{d.sv}) catch "");
-        if (cfg.numeric == 2) break :blk std.fmt.allocPrint(a, "{s} [{x:0>4}]", .{ nm, d.sv }) catch "";
+        if (cfg.numeric == 1) break :blk u.allocPrint(a, "{x:0>4}", .{d.sv}) catch "";
+        const nm = vendorName(d.sv) orelse (if (cfg.numeric == 2) "Unknown vendor" else u.allocPrint(a, "Unknown vendor {x:0>4}", .{d.sv}) catch "");
+        if (cfg.numeric == 2) break :blk u.allocPrint(a, "{s} [{x:0>4}]", .{ nm, d.sv }) catch "";
         break :blk nm;
     };
     const sdev = blk: {
         if (no_sub) break :blk "";
-        if (cfg.numeric == 1) break :blk std.fmt.allocPrint(a, "{x:0>4}", .{d.sd}) catch "";
-        const nm = subsysName(d.vendor, d.device, d.sv, d.sd) orelse deviceName(d.sv, d.sd) orelse (if (cfg.numeric == 2) "Device" else std.fmt.allocPrint(a, "Device {x:0>4}", .{d.sd}) catch "");
-        if (cfg.numeric == 2) break :blk std.fmt.allocPrint(a, "{s} [{x:0>4}]", .{ nm, d.sd }) catch "";
+        if (cfg.numeric == 1) break :blk u.allocPrint(a, "{x:0>4}", .{d.sd}) catch "";
+        const nm = subsysName(d.vendor, d.device, d.sv, d.sd) orelse deviceName(d.sv, d.sd) orelse (if (cfg.numeric == 2) "Device" else u.allocPrint(a, "Device {x:0>4}", .{d.sd}) catch "");
+        if (cfg.numeric == 2) break :blk u.allocPrint(a, "{s} [{x:0>4}]", .{ nm, d.sd }) catch "";
         break :blk nm;
     };
     if (cfg.verbose > 0 and cfg.machine == 2) {
@@ -521,8 +521,8 @@ fn showMachine(a: std.mem.Allocator, cfg: *const Cfg, d: Dev, show_dom: bool) vo
     o.pushSlice(quoted(a, vend));
     o.push(' ');
     o.pushSlice(quoted(a, dev));
-    if (d.rev != 0) o.pushSlice(std.fmt.allocPrint(a, " -r{x:0>2}", .{d.rev}) catch "");
-    o.pushSlice(std.fmt.allocPrint(a, " -p{x:0>2}", .{d.cls & 0xff}) catch "");
+    if (d.rev != 0) o.pushSlice(u.allocPrint(a, " -r{x:0>2}", .{d.rev}) catch "");
+    o.pushSlice(u.allocPrint(a, " -p{x:0>2}", .{d.cls & 0xff}) catch "");
     o.push(' ');
     o.pushSlice(quoted(a, svend));
     o.push(' ');
@@ -556,10 +556,10 @@ fn showDevice(a: std.mem.Allocator, cfg: *const Cfg, d: Dev, show_dom: bool) voi
         if (status & 0x40 != 0) fl.pushSlice("user-definable features, ");
         const devsel = (status >> 9) & 3;
         fl.pushSlice(if (devsel == 2) "slow devsel" else if (devsel == 1) "medium devsel" else "fast devsel");
-        if (cmd & 0x4 != 0) fl.pushSlice(std.fmt.allocPrint(a, ", latency {d}", .{d.config[0x0d]}) catch "");
+        if (cmd & 0x4 != 0) fl.pushSlice(u.allocPrint(a, ", latency {d}", .{d.config[0x0d]}) catch "");
         const irq = readHexIrq(a, d);
-        if (irq != 0) fl.pushSlice(std.fmt.allocPrint(a, ", IRQ {d}", .{irq}) catch "");
-        if (iommuGroup(a, d)) |ig| fl.pushSlice(std.fmt.allocPrint(a, ", IOMMU group {s}", .{ig}) catch "");
+        if (irq != 0) fl.pushSlice(u.allocPrint(a, ", IRQ {d}", .{irq}) catch "");
+        if (iommuGroup(a, d)) |ig| fl.pushSlice(u.allocPrint(a, ", IOMMU group {s}", .{ig}) catch "");
         u.outf("\tFlags: {s}\n", .{fl.items});
     }
     if (cfg.kernel or cfg.verbose > 0) {
@@ -593,7 +593,7 @@ fn fmtSizeK(a: std.mem.Allocator, size: u64) []const u8 {
         v /= 1024;
         i += 1;
     }
-    return std.fmt.allocPrint(a, "{d}{s}", .{ v, units[i] }) catch "";
+    return u.allocPrint(a, "{d}{s}", .{ v, units[i] }) catch "";
 }
 
 const Res = struct { start: u64, end: u64, flags: u64 };
@@ -605,7 +605,7 @@ fn hexVal(t: []const u8) u64 {
 
 fn readResources(a: std.mem.Allocator, d: Dev) []Res {
     var out = u.Vec(Res).init(a);
-    const path = std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/resource", .{d.sysname}) catch return out.items;
+    const path = u.allocPrint(a, "/sys/bus/pci/devices/{s}/resource", .{d.sysname}) catch return out.items;
     const data = mnt.readFile(path) orelse return out.items;
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |l| {
@@ -724,9 +724,9 @@ fn showCapabilities(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) void {
         const id = d.config[ptr];
         const nxt = d.config[ptr + 1] & 0xfc;
         var o = u.Vec(u8).init(a);
-        o.pushSlice(std.fmt.allocPrint(a, "\tCapabilities: [{x:0>2}] ", .{ptr}) catch "");
+        o.pushSlice(u.allocPrint(a, "\tCapabilities: [{x:0>2}] ", .{ptr}) catch "");
         switch (id) {
-            0x01 => o.pushSlice(std.fmt.allocPrint(a, "Power Management version {d}", .{rd16(d, ptr + 2) & 7}) catch ""),
+            0x01 => o.pushSlice(u.allocPrint(a, "Power Management version {d}", .{rd16(d, ptr + 2) & 7}) catch ""),
             0x02 => o.pushSlice("AGP"),
             0x03 => o.pushSlice("Vital Product Data"),
             0x04 => o.pushSlice("Slot Identification"),
@@ -737,7 +737,7 @@ fn showCapabilities(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) void {
                 const cnt_av = @as(u32, 1) << @intCast((ctl >> 1) & 7);
                 const mask: u8 = if (ctl & 0x100 != 0) '+' else '-';
                 const b64: u8 = if (ctl & 0x80 != 0) '+' else '-';
-                o.pushSlice(std.fmt.allocPrint(a, "MSI: Enable{c} Count={d}/{d} Maskable{c} 64bit{c}", .{ en, cnt_en, cnt_av, mask, b64 }) catch "");
+                o.pushSlice(u.allocPrint(a, "MSI: Enable{c} Count={d}/{d} Maskable{c} 64bit{c}", .{ en, cnt_en, cnt_av, mask, b64 }) catch "");
             },
             0x07 => o.pushSlice("PCI-X"),
             0x08 => o.pushSlice("HyperTransport"),
@@ -745,9 +745,9 @@ fn showCapabilities(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) void {
                 const len = d.config[ptr + 2];
                 if (d.vendor == 0x8086 and len == 0x0c and d.config[ptr + 3] == 0x10) {
                     o.pushSlice("Vendor Specific Information: Intel Feature Detection");
-                } else o.pushSlice(std.fmt.allocPrint(a, "Vendor Specific Information: Len={x:0>2} <?>", .{len}) catch "");
+                } else o.pushSlice(u.allocPrint(a, "Vendor Specific Information: Len={x:0>2} <?>", .{len}) catch "");
             },
-            0x0a => o.pushSlice(std.fmt.allocPrint(a, "Debug port: BAR={d} offset={x:0>4}", .{ rd16(d, ptr + 2) >> 13, rd16(d, ptr + 2) & 0x1fff }) catch ""),
+            0x0a => o.pushSlice(u.allocPrint(a, "Debug port: BAR={d} offset={x:0>4}", .{ rd16(d, ptr + 2) >> 13, rd16(d, ptr + 2) & 0x1fff }) catch ""),
             0x0d => {
                 const sv = rd16(d, ptr + 4);
                 const sd = rd16(d, ptr + 6);
@@ -764,15 +764,15 @@ fn showCapabilities(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) void {
                 o.pushSlice("Express ");
                 o.pushSlice(pcieTypeName(typ));
                 if (typ == 4 or typ == 6) o.pushSlice(if (fl & 0x100 != 0) " (Slot+)" else " (Slot-)");
-                o.pushSlice(std.fmt.allocPrint(a, ", IntMsgNum {d}", .{(fl >> 9) & 0x1f}) catch "");
+                o.pushSlice(u.allocPrint(a, ", IntMsgNum {d}", .{(fl >> 9) & 0x1f}) catch "");
             },
             0x11 => {
                 const ctl = rd16(d, ptr + 2);
-                o.pushSlice(std.fmt.allocPrint(a, "MSI-X: Enable{c} Count={d} Masked{c}", .{ @as(u8, if (ctl & 0x8000 != 0) '+' else '-'), (ctl & 0x7ff) + 1, @as(u8, if (ctl & 0x4000 != 0) '+' else '-') }) catch "");
+                o.pushSlice(u.allocPrint(a, "MSI-X: Enable{c} Count={d} Masked{c}", .{ @as(u8, if (ctl & 0x8000 != 0) '+' else '-'), (ctl & 0x7ff) + 1, @as(u8, if (ctl & 0x4000 != 0) '+' else '-') }) catch "");
             },
             0x12 => o.pushSlice("SATA HBA"),
             0x13 => o.pushSlice("PCI Advanced Features"),
-            else => o.pushSlice(std.fmt.allocPrint(a, "#{x:0>2} [{x:0>4}]", .{ id, rd16(d, ptr + 2) }) catch ""),
+            else => o.pushSlice(u.allocPrint(a, "#{x:0>2} [{x:0>4}]", .{ id, rd16(d, ptr + 2) }) catch ""),
         }
         o.push('\n');
         u.out(o.items);
@@ -790,8 +790,8 @@ fn showCapabilities(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) void {
         const ver: u8 = @intCast((hdr >> 16) & 0xf);
         const nxt: usize = (hdr >> 20) & 0xffc;
         var o = u.Vec(u8).init(a);
-        o.pushSlice(std.fmt.allocPrint(a, "\tCapabilities: [{x:0>3}", .{eptr}) catch "");
-        if (ver != 1 and false) o.pushSlice(std.fmt.allocPrint(a, " v{d}", .{ver}) catch "");
+        o.pushSlice(u.allocPrint(a, "\tCapabilities: [{x:0>3}", .{eptr}) catch "");
+        if (ver != 1 and false) o.pushSlice(u.allocPrint(a, " v{d}", .{ver}) catch "");
         o.pushSlice("] ");
         switch (id) {
             0x01 => o.pushSlice("Advanced Error Reporting"),
@@ -800,14 +800,14 @@ fn showCapabilities(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) void {
                 if (eptr + 12 <= d.cfg_len) {
                     const lo = rd32(d, eptr + 4);
                     const hi = rd32(d, eptr + 8);
-                    o.pushSlice(std.fmt.allocPrint(a, "Device Serial Number {x:0>2}-{x:0>2}-{x:0>2}-{x:0>2}-{x:0>2}-{x:0>2}-{x:0>2}-{x:0>2}", .{ hi >> 24, (hi >> 16) & 0xff, (hi >> 8) & 0xff, hi & 0xff, lo >> 24, (lo >> 16) & 0xff, (lo >> 8) & 0xff, lo & 0xff }) catch "");
+                    o.pushSlice(u.allocPrint(a, "Device Serial Number {x:0>2}-{x:0>2}-{x:0>2}-{x:0>2}-{x:0>2}-{x:0>2}-{x:0>2}-{x:0>2}", .{ hi >> 24, (hi >> 16) & 0xff, (hi >> 8) & 0xff, hi & 0xff, lo >> 24, (lo >> 16) & 0xff, (lo >> 8) & 0xff, lo & 0xff }) catch "");
                 }
             },
             0x04 => o.pushSlice("Power Budgeting <?>"),
             0x05 => o.pushSlice("Root Complex Link"),
             0x0b => {
                 const vh = rd32(d, eptr + 4);
-                o.pushSlice(std.fmt.allocPrint(a, "Vendor Specific Information: ID={x:0>4} Rev={d} Len={x:0>3} <?>", .{ vh & 0xffff, (vh >> 16) & 0xf, vh >> 20 }) catch "");
+                o.pushSlice(u.allocPrint(a, "Vendor Specific Information: ID={x:0>4} Rev={d} Len={x:0>3} <?>", .{ vh & 0xffff, (vh >> 16) & 0xf, vh >> 20 }) catch "");
             },
             0x0d => o.pushSlice("Access Control Services"),
             0x0f => o.pushSlice("Address Translation Service (ATS)"),
@@ -818,7 +818,7 @@ fn showCapabilities(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) void {
             0x18 => o.pushSlice("Latency Tolerance Reporting"),
             0x19 => o.pushSlice("Secondary PCI Express"),
             0x1b => o.pushSlice("Process Address Space ID (PASID)"),
-            else => o.pushSlice(std.fmt.allocPrint(a, "Extended Capability ID {x:0>2} <?>", .{id}) catch ""),
+            else => o.pushSlice(u.allocPrint(a, "Extended Capability ID {x:0>2} <?>", .{id}) catch ""),
         }
         o.push('\n');
         u.out(o.items);
@@ -839,17 +839,17 @@ fn verboseBody(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) void {
     if (status & 0x40 != 0) fl.pushSlice("user-definable features, ");
     const devsel = (status >> 9) & 3;
     fl.pushSlice(if (devsel == 2) "slow devsel" else if (devsel == 1) "medium devsel" else "fast devsel");
-    if (cmd & 0x4 != 0) fl.pushSlice(std.fmt.allocPrint(a, ", latency {d}", .{d.config[0x0d]}) catch "");
+    if (cmd & 0x4 != 0) fl.pushSlice(u.allocPrint(a, ", latency {d}", .{d.config[0x0d]}) catch "");
     const irq = readHexIrq(a, d);
-    if (irq != 0) fl.pushSlice(std.fmt.allocPrint(a, ", IRQ {d}", .{irq}) catch "");
+    if (irq != 0) fl.pushSlice(u.allocPrint(a, ", IRQ {d}", .{irq}) catch "");
     {
-        const np = std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/numa_node", .{d.sysname}) catch "";
+        const np = u.allocPrint(a, "/sys/bus/pci/devices/{s}/numa_node", .{d.sysname}) catch "";
         if (mnt.readFile(np)) |nd| {
             const nn = std.fmt.parseInt(i32, std.mem.trim(u8, nd, " \n"), 10) catch -1;
-            if (nn >= 0) fl.pushSlice(std.fmt.allocPrint(a, ", NUMA node {d}", .{nn}) catch "");
+            if (nn >= 0) fl.pushSlice(u.allocPrint(a, ", NUMA node {d}", .{nn}) catch "");
         }
     }
-    if (iommuGroup(a, d)) |ig| fl.pushSlice(std.fmt.allocPrint(a, ", IOMMU group {s}", .{ig}) catch "");
+    if (iommuGroup(a, d)) |ig| fl.pushSlice(u.allocPrint(a, ", IOMMU group {s}", .{ig}) catch "");
     u.outf("\tFlags: {s}\n", .{fl.items});
     const hdr = d.config[14] & 0x7f;
     if (hdr == 0) showRegions(a, d, 6) else if (hdr == 1) {
@@ -860,7 +860,7 @@ fn verboseBody(a: std.mem.Allocator, cfg: *const Cfg, d: Dev) void {
 }
 
 fn readHexIrq(a: std.mem.Allocator, d: Dev) u32 {
-    const p = std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/irq", .{d.sysname}) catch return 0;
+    const p = u.allocPrint(a, "/sys/bus/pci/devices/{s}/irq", .{d.sysname}) catch return 0;
     const data = mnt.readFile(p) orelse return 0;
     return std.fmt.parseInt(u32, std.mem.trim(u8, data, " \n"), 10) catch 0;
 }
@@ -895,7 +895,7 @@ fn spaces(a: std.mem.Allocator, n: usize) []const u8 {
 }
 
 fn cat(a: std.mem.Allocator, x: []const u8, y: []const u8) []const u8 {
-    return std.fmt.allocPrint(a, "{s}{s}", .{ x, y }) catch x;
+    return u.allocPrint(a, "{s}{s}", .{ x, y }) catch x;
 }
 
 fn kidsOf(ctx: *TreeCtx, dom: u16, bus: u8) []usize {
@@ -908,8 +908,8 @@ fn busLabel(ctx: *TreeCtx, t: TreeDev) []const u8 {
     const sec: u8 = @intCast(t.sec);
     const sub: u8 = @intCast(@max(t.sub, 0));
     const dom = "";
-    if (sec != sub and sub != 0) return std.fmt.allocPrint(ctx.a, "-[{s}{x:0>2}-{x:0>2}]", .{ dom, sec, sub }) catch "";
-    return std.fmt.allocPrint(ctx.a, "-[{s}{x:0>2}]", .{ dom, sec }) catch "";
+    if (sec != sub and sub != 0) return u.allocPrint(ctx.a, "-[{s}{x:0>2}-{x:0>2}]", .{ dom, sec, sub }) catch "";
+    return u.allocPrint(ctx.a, "-[{s}{x:0>2}]", .{ dom, sec }) catch "";
 }
 
 fn printKids(ctx: *TreeCtx, dom: u16, bus: u8, cur: []const u8, cont: []const u8) void {
@@ -933,7 +933,7 @@ fn printKids(ctx: *TreeCtx, dom: u16, bus: u8, cur: []const u8, cont: []const u8
 fn printDev(ctx: *TreeCtx, idx: usize, cur: []const u8, cont: []const u8) void {
     const t = ctx.devs[idx];
     const a = ctx.a;
-    const name = std.fmt.allocPrint(a, "{x:0>2}.{x}", .{ t.d.dev, t.d.func }) catch "";
+    const name = u.allocPrint(a, "{x:0>2}.{x}", .{ t.d.dev, t.d.func }) catch "";
     var cur2 = cat(a, cur, name);
     var cont2 = cat(a, cont, spaces(a, name.len));
     if (t.sec >= 0) {
@@ -999,7 +999,7 @@ fn showTree(ctx: *TreeCtx) void {
             const last = n + 1 == roots.items.len;
             const lead: []const u8 = if (!multi) "-" else if (n == 0) "-+-" else if (last) " \\-" else " +-";
             const contlead: []const u8 = if (!multi) " " else if (last) "   " else " | ";
-            const lbl = std.fmt.allocPrint(ctx.a, "[{x:0>4}:{x:0>2}]", .{ dom, rb }) catch "";
+            const lbl = u.allocPrint(ctx.a, "[{x:0>4}:{x:0>2}]", .{ dom, rb }) catch "";
             const cur = cat(ctx.a, cat(ctx.a, lead, lbl), "-");
             const cont = cat(ctx.a, contlead, spaces(ctx.a, lbl.len + 1));
             const kids = kidsOf(ctx, dom, rb);
@@ -1129,11 +1129,11 @@ fn scanUsb(a: std.mem.Allocator) []UsbDev {
     if (!u.listDir("/sys/bus/usb/devices", &ents)) return out.items;
     for (ents.items) |e| {
         if (std.mem.indexOfScalar(u8, e.name, ':') != null) continue;
-        const base = std.fmt.allocPrint(a, "/sys/bus/usb/devices/{s}", .{e.name}) catch continue;
-        const vid = readNum(a, std.fmt.allocPrint(a, "{s}/idVendor", .{base}) catch continue, 16) orelse continue;
-        const pid = readNum(a, std.fmt.allocPrint(a, "{s}/idProduct", .{base}) catch continue, 16) orelse continue;
-        const bus = readNum(a, std.fmt.allocPrint(a, "{s}/busnum", .{base}) catch continue, 10) orelse continue;
-        const num = readNum(a, std.fmt.allocPrint(a, "{s}/devnum", .{base}) catch continue, 10) orelse continue;
+        const base = u.allocPrint(a, "/sys/bus/usb/devices/{s}", .{e.name}) catch continue;
+        const vid = readNum(a, u.allocPrint(a, "{s}/idVendor", .{base}) catch continue, 16) orelse continue;
+        const pid = readNum(a, u.allocPrint(a, "{s}/idProduct", .{base}) catch continue, 16) orelse continue;
+        const bus = readNum(a, u.allocPrint(a, "{s}/busnum", .{base}) catch continue, 10) orelse continue;
+        const num = readNum(a, u.allocPrint(a, "{s}/devnum", .{base}) catch continue, 10) orelse continue;
         var parent: []const u8 = "";
         var port: u32 = 1;
         if (std.mem.startsWith(u8, e.name, "usb")) {
@@ -1145,7 +1145,7 @@ fn scanUsb(a: std.mem.Allocator) []UsbDev {
                 parent = a.dupe(u8, e.name[0..dot]) catch "";
                 port = std.fmt.parseInt(u32, e.name[dot + 1 ..], 10) catch 0;
             } else {
-                parent = std.fmt.allocPrint(a, "usb{s}", .{e.name[0..dash]}) catch "";
+                parent = u.allocPrint(a, "usb{s}", .{e.name[0..dash]}) catch "";
                 port = std.fmt.parseInt(u32, e.name[dash + 1 ..], 10) catch 0;
             }
         }
@@ -1157,9 +1157,9 @@ fn scanUsb(a: std.mem.Allocator) []UsbDev {
             .product = @intCast(pid),
             .parent = parent,
             .port = port,
-            .cls = @intCast(readNum(a, std.fmt.allocPrint(a, "{s}/bDeviceClass", .{base}) catch continue, 16) orelse 0),
-            .speed = readStr(a, std.fmt.allocPrint(a, "{s}/speed", .{base}) catch continue) orelse "",
-            .maxchild = readNum(a, std.fmt.allocPrint(a, "{s}/maxchild", .{base}) catch continue, 10) orelse 0,
+            .cls = @intCast(readNum(a, u.allocPrint(a, "{s}/bDeviceClass", .{base}) catch continue, 16) orelse 0),
+            .speed = readStr(a, u.allocPrint(a, "{s}/speed", .{base}) catch continue) orelse "",
+            .maxchild = readNum(a, u.allocPrint(a, "{s}/maxchild", .{base}) catch continue, 10) orelse 0,
         });
     }
     u.sort(UsbDev, out.items, {}, struct {
@@ -1178,21 +1178,21 @@ fn usbClassName(cls: u8) []const u8 {
 }
 
 fn usbNames(a: std.mem.Allocator, d: UsbDev) []const u8 {
-    const base = std.fmt.allocPrint(a, "/sys/bus/usb/devices/{s}", .{d.sysname}) catch return "";
-    const vn = vendorName(d.vendor) orelse readStr(a, std.fmt.allocPrint(a, "{s}/manufacturer", .{base}) catch return "");
-    const pn = deviceName(d.vendor, d.product) orelse readStr(a, std.fmt.allocPrint(a, "{s}/product", .{base}) catch return "");
-    if (vn != null and pn != null) return std.fmt.allocPrint(a, "{s} {s}", .{ vn.?, pn.? }) catch "";
-    if (vn) |x| return std.fmt.allocPrint(a, "{s}", .{x}) catch "";
-    if (pn) |x| return std.fmt.allocPrint(a, "{s}", .{x}) catch "";
+    const base = u.allocPrint(a, "/sys/bus/usb/devices/{s}", .{d.sysname}) catch return "";
+    const vn = vendorName(d.vendor) orelse readStr(a, u.allocPrint(a, "{s}/manufacturer", .{base}) catch return "");
+    const pn = deviceName(d.vendor, d.product) orelse readStr(a, u.allocPrint(a, "{s}/product", .{base}) catch return "");
+    if (vn != null and pn != null) return u.allocPrint(a, "{s} {s}", .{ vn.?, pn.? }) catch "";
+    if (vn) |x| return u.allocPrint(a, "{s}", .{x}) catch "";
+    if (pn) |x| return u.allocPrint(a, "{s}", .{x}) catch "";
     return "";
 }
 
 fn speedText(a: std.mem.Allocator, s: []const u8) []const u8 {
-    return std.fmt.allocPrint(a, "{s}M", .{s}) catch "";
+    return u.allocPrint(a, "{s}M", .{s}) catch "";
 }
 
 fn usbDriver(a: std.mem.Allocator, path: []const u8) []const u8 {
-    const p = std.fmt.allocPrint(a, "{s}/driver", .{path}) catch return "[none]";
+    const p = u.allocPrint(a, "{s}/driver", .{path}) catch return "[none]";
     var buf: [256]u8 = undefined;
     const r = linux.readlink(u.zstr(p), &buf, buf.len);
     if (!u.ok(r)) return "[none]";
@@ -1200,12 +1200,12 @@ fn usbDriver(a: std.mem.Allocator, path: []const u8) []const u8 {
 }
 
 fn usbTreeDev(a: std.mem.Allocator, devs: []const UsbDev, d: UsbDev, depth: usize) void {
-    const base = std.fmt.allocPrint(a, "/sys/bus/usb/devices/{s}", .{d.sysname}) catch return;
+    const base = u.allocPrint(a, "/sys/bus/usb/devices/{s}", .{d.sysname}) catch return;
     // interfaces of the active configuration
     var ents = u.Vec(u.DirEnt).init(a);
     _ = u.listDir("/sys/bus/usb/devices", &ents);
     var ifaces = u.Vec([]const u8).init(a);
-    const prefix = std.fmt.allocPrint(a, "{s}:", .{d.sysname}) catch return;
+    const prefix = u.allocPrint(a, "{s}:", .{d.sysname}) catch return;
     for (ents.items) |e| if (std.mem.startsWith(u8, e.name, prefix)) ifaces.push(a.dupe(u8, e.name) catch e.name);
     u.sort([]const u8, ifaces.items, {}, u.lessText);
     const indent = spaces(a, 4 * depth);
@@ -1213,11 +1213,11 @@ fn usbTreeDev(a: std.mem.Allocator, devs: []const UsbDev, d: UsbDev, depth: usiz
         u.outf("{s}|__ Port {d:0>3}: Dev {d:0>3}, If 0, Class={s}, Driver=[none], {s}\n", .{ indent, d.port, d.num, usbClassName(d.cls), speedText(a, d.speed) });
     }
     for (ifaces.items) |iname| {
-        const ip = std.fmt.allocPrint(a, "/sys/bus/usb/devices/{s}", .{iname}) catch continue;
-        const icls: u8 = @intCast(readNum(a, std.fmt.allocPrint(a, "{s}/bInterfaceClass", .{ip}) catch continue, 16) orelse 0);
-        const inum = readNum(a, std.fmt.allocPrint(a, "{s}/bInterfaceNumber", .{ip}) catch continue, 16) orelse 0;
+        const ip = u.allocPrint(a, "/sys/bus/usb/devices/{s}", .{iname}) catch continue;
+        const icls: u8 = @intCast(readNum(a, u.allocPrint(a, "{s}/bInterfaceClass", .{ip}) catch continue, 16) orelse 0);
+        const inum = readNum(a, u.allocPrint(a, "{s}/bInterfaceNumber", .{ip}) catch continue, 16) orelse 0;
         var drv = usbDriver(a, ip);
-        if (icls == 9 and d.maxchild > 0 and std.mem.eql(u8, drv, "hub")) drv = std.fmt.allocPrint(a, "hub/{d}p", .{d.maxchild}) catch drv;
+        if (icls == 9 and d.maxchild > 0 and std.mem.eql(u8, drv, "hub")) drv = u.allocPrint(a, "hub/{d}p", .{d.maxchild}) catch drv;
         u.outf("{s}|__ Port {d:0>3}: Dev {d:0>3}, If {d}, Class={s}, Driver={s}, {s}\n", .{ indent, d.port, d.num, inum, usbClassName(icls), drv, speedText(a, d.speed) });
     }
     _ = base;
@@ -1311,7 +1311,7 @@ pub fn lsusb(args: []const []const u8) u8 {
             if (d.parent.len != 0) continue;
             if (d.bus == last_bus) continue;
             last_bus = d.bus;
-            const drv = usbDriver(a, std.fmt.allocPrint(a, "/sys/bus/usb/devices/{s}/..", .{d.sysname}) catch "");
+            const drv = usbDriver(a, u.allocPrint(a, "/sys/bus/usb/devices/{s}/..", .{d.sysname}) catch "");
             u.outf("/:  Bus {d:0>3}.Port 001: Dev {d:0>3}, Class=root_hub, Driver={s}/{d}p, {s}\n", .{ d.bus, d.num, drv, d.maxchild, speedText(a, d.speed) });
             var kids = u.Vec(UsbDev).init(a);
             for (devs) |cd| if (std.mem.eql(u8, cd.parent, d.sysname)) kids.push(cd);

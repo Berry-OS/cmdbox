@@ -5,26 +5,25 @@
 const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
-const input = @import("input.zig");
+const bulk = @import("bulk.zig");
 
-fn headerEnd(d: []const u8, off: usize) ?usize {
-    if (off + 16 > d.len) return null;
-    if (d[off] != 0x8e or d[off + 1] != 0xad or d[off + 2] != 0xe8) return null;
-    const n: usize = std.mem.readInt(u32, d[off + 8 ..][0..4], .big);
-    const hs: usize = std.mem.readInt(u32, d[off + 12 ..][0..4], .big);
-    const end = off + 16 + n * 16 + hs;
-    if (end > d.len) return null;
-    return end;
+fn headerEnd(t: *bulk.Text, off: u64) ?u64 {
+    if (off + 16 > t.size) return null;
+    const d = t.slice(off, 16);
+    if (d[0] != 0x8e or d[1] != 0xad or d[2] != 0xe8) return null;
+    const end = off + 16 + @as(u64, std.mem.readInt(u32, d[8..12], .big)) * 16 + std.mem.readInt(u32, d[12..16], .big);
+    return if (end > t.size) null else end;
 }
 
-fn execDecoder(applet: []const u8, payload: []const u8) u8 {
+fn execDecoder(applet: []const u8, t: *bulk.Text, off: u64) u8 {
     var fds: [2]i32 = undefined;
     if (!u.ok(linux.pipe(&fds))) return 1;
     const pid = linux.fork();
     if (!u.ok(pid)) return 1;
     if (pid == 0) {
         _ = linux.close(fds[0]);
-        _ = (u.File{ .fd = fds[1] }).write(payload);
+        _ = linux.dup2(fds[1], 1);
+        t.copy(off, t.size - off);
         linux.exit_group(0);
     }
     _ = linux.close(fds[1]);
@@ -36,29 +35,31 @@ fn execDecoder(applet: []const u8, payload: []const u8) u8 {
     return 1;
 }
 
-fn zstdPayload(payload: []const u8) u8 {
-    const window: u32 = 1 << 26;
-    const buf = u.alloc.alloc(u8, window + std.compress.zstd.block_size_max) catch {
-        u.err("rpm2cpio: out of memory\n");
+fn zstdPayload(t: *bulk.Text, off: u64) u8 {
+    const z = @import("zstdcodec.zig");
+    var fds: [2]i32 = undefined;
+    if (!u.ok(linux.pipe(&fds))) return 1;
+    const pid = linux.fork();
+    if (!u.ok(pid)) return 1;
+    if (pid == 0) {
+        _ = linux.close(fds[0]);
+        _ = linux.dup2(fds[1], 1);
+        t.copy(off, t.size - off);
+        linux.exit_group(0);
+    }
+    _ = linux.close(fds[1]);
+    var src = z.Source.file(fds[0]);
+    var broken = false;
+    const d = z.Decoder.create(&src, .{ .ctx = &broken, .put = struct {
+        fn f(_: *anyopaque, data: []const u8) z.Error!void {
+            if (!(u.File{ .fd = 1 }).write(data)) return error.Io;
+        }
+    }.f });
+    defer d.destroy();
+    d.run() catch |e| {
+        if (e != error.Io) u.err("rpm2cpio: skipping bad zstd payload\n");
         return 1;
     };
-    var in = std.Io.Reader.fixed(payload);
-    var d = std.compress.zstd.Decompress.init(&in, buf, .{ .window_len = window });
-    var out: [1 << 16]u8 = undefined;
-    while (true) {
-        const n = d.reader.readSliceShort(&out) catch {
-            u.err("rpm2cpio: skipping bad zstd payload\n");
-            return 1;
-        };
-        if (n == 0) break;
-        if (!(u.File{ .fd = 1 }).write(out[0..n])) return 1;
-        if (n < out.len) {
-            // a short read means the end of the stream
-            const more = d.reader.readSliceShort(out[0..1]) catch return 1;
-            if (more == 0) break;
-            if (!(u.File{ .fd = 1 }).write(out[0..more])) return 1;
-        }
-    }
     return 0;
 }
 
@@ -73,7 +74,7 @@ pub fn run(args: []const []const u8) u8 {
     }
     var fd: i32 = 0;
     if (!std.mem.eql(u8, name, "-")) {
-        const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
+        const rc = u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
         if (!u.ok(rc)) {
             u.errf("rpm2cpio: {s}: {s}\n", .{ name, u.strerr(u.errno(rc)) });
             return 1;
@@ -85,29 +86,26 @@ pub fn run(args: []const []const u8) u8 {
             return 1;
         }
     }
-    const d = input.readFd(fd) orelse {
-        u.err("rpm2cpio: read error\n");
-        return 1;
-    };
-    if (d.len < 96 or !std.mem.eql(u8, d[0..4], "\xed\xab\xee\xdb")) {
+    var t = bulk.Text.open(fd, 1 << 20);
+    if (t.size < 96 or !std.mem.eql(u8, t.slice(0, 4), "\xed\xab\xee\xdb")) {
         u.errf("rpm2cpio: {s}: not an rpm package (or package manifest)\n", .{if (std.mem.eql(u8, name, "-")) "(stdin)" else name});
         return 1;
     }
-    var off = headerEnd(d, 96) orelse {
+    var off = headerEnd(&t, 96) orelse {
         u.errf("rpm2cpio: {s}: bad signature header\n", .{name});
         return 1;
     };
-    off = (off + 7) & ~@as(usize, 7);
-    off = headerEnd(d, off) orelse {
+    off = (off + 7) & ~@as(u64, 7);
+    off = headerEnd(&t, off) orelse {
         u.errf("rpm2cpio: {s}: bad header\n", .{name});
         return 1;
     };
-    const p = d[off..];
-    if (p.len >= 2 and p[0] == 0x1f and p[1] == 0x8b) return execDecoder("zcat", p);
-    if (p.len >= 6 and std.mem.eql(u8, p[0..6], "\xFD7zXZ\x00")) return execDecoder("xzcat", p);
-    if (p.len >= 3 and std.mem.eql(u8, p[0..3], "BZh")) return execDecoder("bzcat", p);
-    if (p.len >= 4 and std.mem.eql(u8, p[0..4], "\x28\xb5\x2f\xfd")) return zstdPayload(p);
-    if (p.len >= 3 and p[0] == 0x5d and p[1] == 0 and p[2] == 0) return execDecoder("lzcat", p);
-    if (!(u.File{ .fd = 1 }).write(p)) return 1;
+    const p = t.get(off, 8);
+    if (p.len >= 2 and p[0] == 0x1f and p[1] == 0x8b) return execDecoder("zcat", &t, off);
+    if (p.len >= 6 and std.mem.eql(u8, p[0..6], "\xFD7zXZ\x00")) return execDecoder("xzcat", &t, off);
+    if (p.len >= 3 and std.mem.eql(u8, p[0..3], "BZh")) return execDecoder("bzcat", &t, off);
+    if (p.len >= 4 and std.mem.eql(u8, p[0..4], "\x28\xb5\x2f\xfd")) return zstdPayload(&t, off);
+    if (p.len >= 3 and p[0] == 0x5d and p[1] == 0 and p[2] == 0) return execDecoder("lzcat", &t, off);
+    t.copy(off, t.size - off);
     return 0;
 }

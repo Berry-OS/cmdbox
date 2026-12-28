@@ -178,7 +178,7 @@ pub fn run(args: []const []const u8) u8 {
             const pid = std.fmt.parseInt(i64, e.name, 10) catch continue;
             if (pid == self) continue;
             var pb: [64]u8 = undefined;
-            const stat_text = readFile(std.fmt.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch continue) orelse continue;
+            const stat_text = readFile(u.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch continue) orelse continue;
             const lp = std.mem.indexOfScalar(u8, stat_text, '(') orelse continue;
             const rp = std.mem.lastIndexOfScalar(u8, stat_text, ')') orelse continue;
             const comm = stat_text[lp + 1 .. rp];
@@ -188,7 +188,7 @@ pub fn run(args: []const []const u8) u8 {
                 // comm is truncated; use the executable's basename
                 var eb: [64]u8 = undefined;
                 var lb: [u.PATH_MAX]u8 = undefined;
-                const ep = std.fmt.bufPrint(&eb, "/proc/{d}/exe", .{pid}) catch continue;
+                const ep = u.bufPrint(&eb, "/proc/{d}/exe", .{pid}) catch continue;
                 const rl = linux.readlink(u.zstr(ep), &lb, lb.len);
                 if (u.ok(rl)) cand = u.basename(lb[0..rl]);
             }
@@ -203,7 +203,7 @@ pub fn run(args: []const []const u8) u8 {
             }
             if (!matched) continue;
             var dp: [64]u8 = undefined;
-            const st = u.stat(std.fmt.bufPrint(&dp, "/proc/{d}", .{pid}) catch continue, true) orelse continue;
+            const st = u.stat(u.bufPrint(&dp, "/proc/{d}", .{pid}) catch continue, true) orelse continue;
             if (uid_filter) |uf| if (st.uid != uf) continue;
             if (younger != null or older != null) {
                 var it = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, stat_text[rp + 1 ..], "\n"), ' ');

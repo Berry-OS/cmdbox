@@ -39,7 +39,7 @@ const Proc = struct {
 const CpuTimes = struct { us: u64 = 0, ni: u64 = 0, sy: u64 = 0, id: u64 = 0, wa: u64 = 0, hi: u64 = 0, si: u64 = 0, st: u64 = 0 };
 
 fn readSmall(path: []const u8) ?[]u8 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
+    const rc = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(rc)) return null;
     defer _ = linux.close(@intCast(rc));
     var data = u.Vec(u8).init(u.alloc);
@@ -76,7 +76,7 @@ const Opts = struct {
 
 fn userName(uid: u32, buf: *[16]u8) []const u8 {
     var name: []const u8 = "";
-    if (c.getpwuid(uid)) |p| name = std.mem.sliceTo(p.*.pw_name, 0) else name = std.fmt.bufPrint(buf, "{d}", .{uid}) catch "?";
+    if (c.getpwuid(uid)) |p| name = std.mem.sliceTo(p.*.pw_name, 0) else name = u.bufPrint(buf, "{d}", .{uid}) catch "?";
     if (name.len > 8) {
         const out = u.alloc.alloc(u8, 8) catch return name;
         @memcpy(out[0..7], name[0..7]);
@@ -87,16 +87,16 @@ fn userName(uid: u32, buf: *[16]u8) []const u8 {
 }
 
 fn scaleMem(kb: u64, width: usize) []const u8 {
-    const plain = std.fmt.allocPrint(u.alloc, "{d}", .{kb}) catch return "";
+    const plain = u.allocPrint(u.alloc, "{d}", .{kb}) catch return "";
     if (plain.len <= width) return plain;
     const units = "mgtpe";
     var v: f64 = @floatFromInt(kb);
     var k: usize = 0;
     while (k < units.len) : (k += 1) {
         v /= 1024.0;
-        const a = std.fmt.allocPrint(u.alloc, "{d:.1}{c}", .{ v, units[k] }) catch return plain;
+        const a = u.allocPrint(u.alloc, "{d:.1}{c}", .{ v, units[k] }) catch return plain;
         if (a.len <= width) return a;
-        const b = std.fmt.allocPrint(u.alloc, "{d:.0}{c}", .{ v, units[k] }) catch return plain;
+        const b = u.allocPrint(u.alloc, "{d:.0}{c}", .{ v, units[k] }) catch return plain;
         if (b.len <= width) return b;
     }
     return plain;
@@ -145,24 +145,24 @@ fn loadProcs(o: *const Opts) []Proc {
         var tids = u.Vec(i64).init(u.alloc);
         if (o.threads) {
             var te = u.Vec(u.DirEnt).init(u.alloc);
-            if (u.listDir(std.fmt.bufPrint(&pb, "/proc/{d}/task", .{pid}) catch continue, &te)) for (te.items) |t| {
+            if (u.listDir(u.bufPrint(&pb, "/proc/{d}/task", .{pid}) catch continue, &te)) for (te.items) |t| {
                 tids.push(std.fmt.parseInt(i64, t.name, 10) catch continue);
             };
         } else tids.push(pid);
         for (tids.items) |tid| {
-            const path = if (o.threads) std.fmt.bufPrint(&pb, "/proc/{d}/task/{d}/stat", .{ pid, tid }) catch continue else std.fmt.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch continue;
+            const path = if (o.threads) u.bufPrint(&pb, "/proc/{d}/task/{d}/stat", .{ pid, tid }) catch continue else u.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch continue;
             const st = readSmall(path) orelse continue;
             var p = Proc{ .pid = tid, .uid = 0, .comm = "", .cmdline = "", .state = '?', .prio = 0, .nice = 0, .virt_kb = 0, .res_kb = 0, .shr_kb = 0, .ticks = 0 };
             if (!parseStat(st, &p, o)) continue;
-            if (u.stat(std.fmt.bufPrint(&pb, "/proc/{d}", .{pid}) catch "", true)) |ps| p.uid = ps.uid;
-            if (readSmall(std.fmt.bufPrint(&pb, "/proc/{d}/statm", .{pid}) catch "")) |sm| {
+            if (u.stat(u.bufPrint(&pb, "/proc/{d}", .{pid}) catch "", true)) |ps| p.uid = ps.uid;
+            if (readSmall(u.bufPrint(&pb, "/proc/{d}/statm", .{pid}) catch "")) |sm| {
                 var it = std.mem.tokenizeScalar(u8, sm, ' ');
                 _ = it.next();
                 _ = it.next();
                 if (it.next()) |sh| p.shr_kb = (std.fmt.parseInt(u64, std.mem.trim(u8, sh, "\n"), 10) catch 0) * o.page_kb;
             }
             if (o.cmdline) {
-                if (readSmall(std.fmt.bufPrint(&pb, "/proc/{d}/cmdline", .{pid}) catch "")) |cl| {
+                if (readSmall(u.bufPrint(&pb, "/proc/{d}/cmdline", .{pid}) catch "")) |cl| {
                     var b = u.Vec(u8).init(u.alloc);
                     for (std.mem.trimEnd(u8, cl, "\x00")) |ch| b.push(if (ch == 0) ' ' else ch);
                     p.cmdline = b.items;
@@ -211,7 +211,7 @@ fn cpuLine(label: []const u8, a: CpuTimes, b: CpuTimes, o: *u.Vec(u8)) void {
             return @as(f64, @floatFromInt(x)) * 100.0 / t;
         }
     }.p;
-    o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}{d: >5.1} us,{d: >5.1} sy,{d: >5.1} ni,{d: >5.1} id,{d: >5.1} wa,{d: >5.1} hi,{d: >5.1} si,{d: >5.1} st \n", .{ label, f(d.us, total), f(d.sy, total), f(d.ni, total), f(d.id, total), f(d.wa, total), f(d.hi, total), f(d.si, total), f(d.st, total) }) catch "");
+    o.pushSlice(u.allocPrint(u.alloc, "{s}{d: >5.1} us,{d: >5.1} sy,{d: >5.1} ni,{d: >5.1} id,{d: >5.1} wa,{d: >5.1} hi,{d: >5.1} si,{d: >5.1} st \n", .{ label, f(d.us, total), f(d.sy, total), f(d.ni, total), f(d.id, total), f(d.wa, total), f(d.hi, total), f(d.si, total), f(d.st, total) }) catch "");
 }
 
 fn meminfoKb(d: []const u8, key: []const u8) u64 {
@@ -254,7 +254,7 @@ fn logindUsers() u32 {
     var seen = u.Vec([]const u8).init(u.alloc);
     for (ents.items) |e| {
         const name: []const u8 = e.name;
-        const d = readSmall(std.fmt.allocPrint(u.alloc, "/run/systemd/sessions/{s}", .{name}) catch continue) orelse continue;
+        const d = readSmall(u.allocPrint(u.alloc, "/run/systemd/sessions/{s}", .{name}) catch continue) orelse continue;
         var ls = std.mem.splitScalar(u8, d, '\n');
         while (ls.next()) |l| if (std.mem.startsWith(u8, l, "UID=")) {
             var dup = false;
@@ -282,7 +282,7 @@ fn header(o: *const Opts, procs: []const Proc, a: CpuTimes, b: CpuTimes, per_a: 
     const hours = (up_secs / 3600) % 24;
     const mins = (up_secs / 60) % 60;
     var up = u.Vec(u8).init(u.alloc);
-    if (days > 0) up.pushSlice(std.fmt.allocPrint(u.alloc, "{d} day{s}, {d: >2}:{d:0>2}", .{ days, if (days > 1) "s" else "", hours, mins }) catch "") else if (hours > 0) up.pushSlice(std.fmt.allocPrint(u.alloc, "{d: >2}:{d:0>2}", .{ hours, mins }) catch "") else up.pushSlice(std.fmt.allocPrint(u.alloc, "{d} min", .{mins}) catch "");
+    if (days > 0) up.pushSlice(u.allocPrint(u.alloc, "{d} day{s}, {d: >2}:{d:0>2}", .{ days, if (days > 1) "s" else "", hours, mins }) catch "") else if (hours > 0) up.pushSlice(u.allocPrint(u.alloc, "{d: >2}:{d:0>2}", .{ hours, mins }) catch "") else up.pushSlice(u.allocPrint(u.alloc, "{d} min", .{mins}) catch "");
     var l1: f64 = 0;
     var l5: f64 = 0;
     var l15: f64 = 0;
@@ -293,7 +293,7 @@ fn header(o: *const Opts, procs: []const Proc, a: CpuTimes, b: CpuTimes, per_a: 
         l15 = std.fmt.parseFloat(f64, it.next() orelse "0") catch 0;
     }
     const nu = userCount();
-    out.pushSlice(std.fmt.allocPrint(u.alloc, "top - {s} up {s}, {d: >2} user{s},  load average: {d:.2}, {d:.2}, {d:.2}\n", .{ tb.items, up.items, nu, if (nu == 1) "" else "s", l1, l5, l15 }) catch "");
+    out.pushSlice(u.allocPrint(u.alloc, "top - {s} up {s}, {d: >2} user{s},  load average: {d:.2}, {d:.2}, {d:.2}\n", .{ tb.items, up.items, nu, if (nu == 1) "" else "s", l1, l5, l15 }) catch "");
     // tasks
     var nrun: usize = 0;
     var sleep: usize = 0;
@@ -308,12 +308,12 @@ fn header(o: *const Opts, procs: []const Proc, a: CpuTimes, b: CpuTimes, per_a: 
         'Z' => zombie += 1,
         else => {},
     };
-    out.pushSlice(std.fmt.allocPrint(u.alloc, "{s}: {d} total, {d} running, {d} sleep, {d} d-sleep, {d} stopped, {d} zombie\n", .{ if (o.threads) "Threads" else "Tasks", procs.len, nrun, sleep, dsleep, stopped, zombie }) catch "");
+    out.pushSlice(u.allocPrint(u.alloc, "{s}: {d} total, {d} running, {d} sleep, {d} d-sleep, {d} stopped, {d} zombie\n", .{ if (o.threads) "Threads" else "Tasks", procs.len, nrun, sleep, dsleep, stopped, zombie }) catch "");
     // cpu
     if (o.per_cpu) {
         for (per_b, 0..) |pb, i| {
             const pa = if (i < per_a.len) per_a[i] else CpuTimes{};
-            const lab = std.fmt.allocPrint(u.alloc, "%Cpu{d: <3}:", .{i}) catch "";
+            const lab = u.allocPrint(u.alloc, "%Cpu{d: <3}:", .{i}) catch "";
             cpuLine(lab, pa, pb, out);
         }
     } else cpuLine("%Cpu(s):", a, b, out);
@@ -331,13 +331,13 @@ fn header(o: *const Opts, procs: []const Proc, a: CpuTimes, b: CpuTimes, per_a: 
             return @as(f64, @floatFromInt(x)) / div;
         }
     }.f;
-    out.pushSlice(std.fmt.allocPrint(u.alloc, "{s} Mem : {d: >8.1} total,{d: >9.1} free,{d: >9.1} used,{d: >9.1} buff/cache     \n", .{ sc.name, kb(total, sc.div), kb(free, sc.div), kb(total -| avail, sc.div), kb(buffcache, sc.div) }) catch "");
-    out.pushSlice(std.fmt.allocPrint(u.alloc, "{s} Swap: {d: >8.1} total,{d: >9.1} free,{d: >9.1} used.{d: >9.1} avail Mem \n", .{ sc.name, kb(swt, sc.div), kb(swf, sc.div), kb(swt -| swf, sc.div), kb(avail, sc.div) }) catch "");
+    out.pushSlice(u.allocPrint(u.alloc, "{s} Mem : {d: >8.1} total,{d: >9.1} free,{d: >9.1} used,{d: >9.1} buff/cache     \n", .{ sc.name, kb(total, sc.div), kb(free, sc.div), kb(total -| avail, sc.div), kb(buffcache, sc.div) }) catch "");
+    out.pushSlice(u.allocPrint(u.alloc, "{s} Swap: {d: >8.1} total,{d: >9.1} free,{d: >9.1} used.{d: >9.1} avail Mem \n", .{ sc.name, kb(swt, sc.div), kb(swf, sc.div), kb(swt -| swf, sc.div), kb(avail, sc.div) }) catch "");
     out.push('\n');
 }
 
 fn numStr(n: i64) []const u8 {
-    return std.fmt.allocPrint(u.alloc, "{d}", .{n}) catch "";
+    return u.allocPrint(u.alloc, "{d}", .{n}) catch "";
 }
 
 fn timeStr(ticks: u64, hertz: f64) []const u8 {
@@ -345,8 +345,8 @@ fn timeStr(ticks: u64, hertz: f64) []const u8 {
     const mins = cs / 6000;
     const secs = (cs / 100) % 60;
     const hund = cs % 100;
-    if (mins >= 6000) return std.fmt.allocPrint(u.alloc, "{d},{d:0>2}", .{ mins / 60, mins % 60 }) catch "";
-    return std.fmt.allocPrint(u.alloc, "{d}:{d:0>2}.{d:0>2}", .{ mins, secs, hund }) catch "";
+    if (mins >= 6000) return u.allocPrint(u.alloc, "{d},{d:0>2}", .{ mins / 60, mins % 60 }) catch "";
+    return u.allocPrint(u.alloc, "{d}:{d:0>2}.{d:0>2}", .{ mins, secs, hund }) catch "";
 }
 
 const SortCtx = struct { f: Field, rev: bool };
@@ -412,11 +412,11 @@ fn renderFrame(o: *const Opts, procs_in: []Proc, a: CpuTimes, b: CpuTimes, per_a
         rows += 1;
         var nb: [16]u8 = undefined;
         var pr_buf: [16]u8 = undefined;
-        const pr: []const u8 = if (p.prio < -99) "rt" else std.fmt.bufPrint(&pr_buf, "{d}", .{p.prio}) catch "?";
-        const row = std.fmt.allocPrint(u.alloc, "{s: >7} {s: <8} {s: >3} {s: >3} {s: >7} {s: >6} {s: >6} {c} {d: >5.1} {d: >5.1} {s: >9} ", .{ numStr(p.pid), userName(p.uid, &nb), pr, numStr(p.nice), scaleMem(p.virt_kb, 7), scaleMem(p.res_kb, 6), scaleMem(p.shr_kb, 6), p.state, p.cpu, p.mem, timeStr(p.ticks, o.hertz) }) catch continue;
+        const pr: []const u8 = if (p.prio < -99) "rt" else u.bufPrint(&pr_buf, "{d}", .{p.prio}) catch "?";
+        const row = u.allocPrint(u.alloc, "{s: >7} {s: <8} {s: >3} {s: >3} {s: >7} {s: >6} {s: >6} {c} {d: >5.1} {d: >5.1} {s: >9} ", .{ numStr(p.pid), userName(p.uid, &nb), pr, numStr(p.nice), scaleMem(p.virt_kb, 7), scaleMem(p.res_kb, 6), scaleMem(p.shr_kb, 6), p.state, p.cpu, p.mem, timeStr(p.ticks, o.hertz) }) catch continue;
         var line = u.Vec(u8).init(u.alloc);
         line.pushSlice(row);
-        const cmd = if (o.cmdline and p.cmdline.len > 0) p.cmdline else if (o.cmdline) (std.fmt.allocPrint(u.alloc, "[{s}]", .{p.comm}) catch p.comm) else p.comm;
+        const cmd = if (o.cmdline and p.cmdline.len > 0) p.cmdline else if (o.cmdline) (u.allocPrint(u.alloc, "[{s}]", .{p.comm}) catch p.comm) else p.comm;
         const room: usize = if (o.width > 0) (if (o.width - o.row_cut > row.len) o.width - o.row_cut - row.len else 0) else cmd.len;
         if (cmd.len > room and room > 0) {
             line.pushSlice(cmd[0 .. room - 1]);

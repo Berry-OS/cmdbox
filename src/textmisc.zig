@@ -8,31 +8,12 @@ const u = @import("util.zig");
 const g = @import("getopt.zig");
 const input = @import("input.zig");
 const mem = @import("memops.zig");
+const bulk = @import("bulk.zig");
 
-
-/// read a whole operand ("-" = stdin); prints the GNU diagnostic on failure
-fn slurp(prog: []const u8, name: []const u8) ?[]u8 {
-    if (std.mem.eql(u8, name, "-")) return input.readFd(0) orelse {
-        u.errf("{s}: standard input: read error\n", .{prog});
-        return null;
-    };
-    const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
-    if (!u.ok(rc)) {
-        u.errf("{s}: {s}: {s}\n", .{ prog, name, u.strerr(u.errno(rc)) });
-        return null;
-    }
-    const d = input.readFd(@intCast(rc));
-    _ = linux.close(@intCast(rc));
-    return d orelse {
-        u.errf("{s}: {s}: read error\n", .{ prog, name });
-        return null;
-    };
-}
-
-/// streaming counterpart of slurp(), with the same diagnostics
+/// a reader for an operand ("-" = stdin); prints the GNU diagnostic on failure
 fn openText(prog: []const u8, name: []const u8, delim: u8) ?input.Reader {
     return input.Reader.open(name, true, delim) orelse {
-        const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
+        const rc = u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
         u.errf("{s}: {s}: {s}\n", .{ prog, name, u.strerr(u.errno(rc)) });
         return null;
     };
@@ -64,60 +45,35 @@ const common = g.common;
 const hv = g.help_version;
 
 // ===================== tac =====================
-/// tac for regular files with a one-byte separator: read the file backwards in chunks,
-/// so memory stays bounded by the largest record instead of the whole file.
-/// Returns null when the file is not suitable (caller falls back), else success.
-fn tacBackward(name: []const u8, sep: u8, before: bool) ?bool {
-    var f = u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse return null;
-    defer f.close();
-    const st = u.statFd(f.fd) orelse return null;
-    if (st.mode & linux.S.IFMT != linux.S.IFREG) return null;
-    const chunk: usize = 256 * 1024;
-    var cap: usize = chunk * 2;
-    var buf = u.alloc.alloc(u8, cap) catch return null;
-    defer u.alloc.free(buf);
-    var lo: u64 = st.size; // file offset of buf[ws]
-    var ws: usize = cap; // window [ws, e) holds not-yet-emitted data
-    var e: usize = cap;
-    while (true) {
-        var found: ?usize = null; // index in buf where the record starts
-        if (before) {
-            if (std.mem.lastIndexOfScalar(u8, buf[ws..e], sep)) |k| found = ws + k;
-        } else if (e > ws) {
-            const r = if (buf[e - 1] == sep) e - 1 else e;
-            if (std.mem.lastIndexOfScalar(u8, buf[ws..r], sep)) |k| found = ws + k + 1;
+fn lastSep(d: []const u8, sep: []const u8) ?usize {
+    var end = (d.len + 1) -| sep.len;
+    while (std.mem.lastIndexOfScalar(u8, d[0..end], sep[0])) |k| {
+        if (std.mem.eql(u8, d[k..][0..sep.len], sep)) return k;
+        end = k;
+    }
+    return null;
+}
+/// From the end to the beginning; memory is bounded by the window.
+fn tacBackward(t: *bulk.Text, sep: []const u8, before: bool) void {
+    var end = t.size;
+    while (end > 0) {
+        var from = end; // where the last record begins
+        var to = end;
+        if (!before and end >= sep.len and std.mem.eql(u8, t.slice(end - sep.len, sep.len), sep)) to -= sep.len;
+        while (true) {
+            const at = to -| 64 * 1024;
+            // up to the end of the record, so that it is in the window for the copy
+            const d = t.slice(at, @intCast(@min(end - at, 65 * 1024 + sep.len)))[0..@intCast(to - at)];
+            if (lastSep(d, sep)) |k| {
+                from = at + k + if (before) 0 else sep.len;
+                break;
+            }
+            from = at;
+            if (at == 0) break;
+            to = at + sep.len - 1;
         }
-        if (found) |p| {
-            u.out(buf[p..e]);
-            e = p;
-            continue;
-        }
-        if (lo == 0) {
-            if (e > ws) u.out(buf[ws..e]);
-            return true;
-        }
-        // need earlier data: move the live window to the end of the buffer, then prepend a chunk
-        const live = e - ws;
-        const want: usize = @intCast(@min(lo, chunk));
-        if (live + want > cap) {
-            const ncap = @max(cap * 2, live + want);
-            const nb = u.alloc.alloc(u8, ncap) catch return false;
-            @memcpy(nb[ncap - live ..], buf[ws..e]);
-            u.alloc.free(buf);
-            buf = nb;
-            cap = ncap;
-        } else std.mem.copyBackwards(u8, buf[cap - live .. cap], buf[ws..e]);
-        ws = cap - live;
-        e = cap;
-        var got: usize = 0;
-        while (got < want) {
-            const rc = linux.pread(f.fd, buf.ptr + ws - want + got, want - got, @intCast(lo - want + got));
-            if (u.errno(rc) == .INTR) continue;
-            if (!u.ok(rc) or rc == 0) return false;
-            got += rc;
-        }
-        ws -= want;
-        lo -= want;
+        t.copy(from, end - from);
+        end = from;
     }
 }
 
@@ -146,43 +102,21 @@ pub fn tac(args: []const []const u8) u8 {
     if (files.items.len == 0) files.push("-");
     var rc: u8 = 0;
     for (files.items) |name| {
-        if (sep.len == 1 and !std.mem.eql(u8, name, "-")) if (tacBackward(name, sep[0], before)) |ok| {
-            if (!ok) {
-                u.errf("tac: {s}: read error\n", .{name});
-                rc = 1;
-            }
-            continue;
-        };
-        const data = slurp("tac", name) orelse {
+        const stdin = u.same(name, "-");
+        const f = if (stdin) u.File{ .fd = 0 } else u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse {
+            u.errf("tac: failed to open '{s}' for reading: {s}\n", .{ name, u.strerr(u.errno(u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0))) });
             rc = 1;
             continue;
         };
-        // split into records (slices into data); emitted in reverse straight to the
-        // buffered writer, so no second copy of the input is built
-        var recs = u.Vec([]const u8).init(u.alloc);
-        var start: usize = 0;
-        if (!before) {
-            while (std.mem.indexOfPos(u8, data, start, sep)) |at| {
-                recs.push(data[start .. at + sep.len]);
-                start = at + sep.len;
-            }
-            if (start < data.len) recs.push(data[start..]);
-        } else {
-            var i: usize = 0;
-            while (std.mem.indexOfPos(u8, data, i, sep)) |at| {
-                if (at > start) recs.push(data[start..at]);
-                start = at;
-                i = at + sep.len;
-            }
-            if (start < data.len) recs.push(data[start..]);
-        }
-        var k = recs.items.len;
-        while (k > 0) {
-            k -= 1;
-            u.out(recs.items[k]);
-        }
-        if (recs.cap > 0) u.alloc.free(recs.items.ptr[0..recs.cap]);
-        u.alloc.free(data.ptr[0..data.len]);
+        defer if (!stdin) f.close();
+        if (u.statFd(f.fd)) |st| if (st.mode & linux.S.IFMT == linux.S.IFDIR) {
+            u.errf("tac: {s}: read error: Is a directory\n", .{name});
+            rc = 1;
+            continue;
+        };
+        var t = bulk.Text.open(f.fd, 1 << 20);
+        defer t.deinit();
+        tacBackward(&t, sep, before);
     }
     return rc;
 }
@@ -369,7 +303,7 @@ pub fn nl(args: []const []const u8) u8 {
                 n += inc;
             } else if (number_it) {
                 var tmp: [64]u8 = undefined;
-                const digits = std.fmt.bufPrint(&tmp, "{d}", .{n}) catch "";
+                const digits = u.bufPrint(&tmp, "{d}", .{n}) catch "";
                 if (std.mem.eql(u8, fmt, "rz")) {
                     var neg = false;
                     var body: []const u8 = digits;
@@ -494,7 +428,7 @@ pub fn fold(args: []const []const u8) u8 {
                             o.pushSlice(line.items[0 .. sp + 1]);
                             o.push('\n');
                             const rest = line.items[0 .. line.items.len - sp - 1];
-                            std.mem.copyForwards(u8, rest, line.items[sp + 1 ..]);
+                            u.move(u8, rest, line.items[sp + 1 ..]);
                             line.items = rest;
                             col = 0;
                             for (rest) |rc2| col += if (rc2 == '\t') 8 - (col % 8) else if (bytes or ((rc2 & 0xc0) != 0x80)) @as(usize, 1) else 0;
@@ -696,7 +630,7 @@ pub fn comm(args: []const []const u8) u8 {
         };
     }
     for (&in) |*rd| if (!closeText("comm", rd)) return 1;
-    if (total) o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}{s}{d}{s}{d}{s}total\n", .{ counts[0], delim, counts[1], delim, counts[2], delim }) catch "");
+    if (total) o.pushSlice(u.allocPrint(u.alloc, "{d}{s}{d}{s}{d}{s}total\n", .{ counts[0], delim, counts[1], delim, counts[2], delim }) catch "");
     u.out(o.items);
     return if (disorder) 1 else 0;
 }

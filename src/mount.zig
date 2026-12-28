@@ -55,7 +55,7 @@ fn bout(comptime fmt: []const u8, args: anytype) void {
         ob = u.Vec(u8).init(u.alloc);
         ob_ready = true;
     }
-    ob.pushSlice(std.fmt.allocPrint(u.alloc, fmt, args) catch return);
+    ob.pushSlice(u.allocPrint(u.alloc, fmt, args) catch return);
 }
 
 fn flushOut() void {
@@ -86,11 +86,11 @@ fn unescapeOct(s: []const u8) []const u8 {
 }
 
 pub fn realpath(path: []const u8) ?[]const u8 {
-    const fd = linux.open(u.zstr(path), .{ .PATH = true }, 0);
+    const fd = u.open(u.zstr(path), .{ .PATH = true }, 0);
     if (!u.ok(fd)) return null;
     defer _ = linux.close(@intCast(fd));
     var lp: [48]u8 = undefined;
-    const link = std.fmt.bufPrint(&lp, "/proc/self/fd/{d}", .{fd}) catch return null;
+    const link = u.bufPrint(&lp, "/proc/self/fd/{d}", .{fd}) catch return null;
     var buf: [u.PATH_MAX]u8 = undefined;
     const r = linux.readlink(u.zstr(link), &buf, buf.len);
     if (!u.ok(r)) return null;
@@ -149,11 +149,11 @@ pub fn readMountinfo() []MI {
 
 pub fn deviceName(m: MI) []const u8 {
     if (!std.mem.eql(u8, m.source, "/dev/root")) return m.source;
-    const p = std.fmt.allocPrint(u.alloc, "/sys/dev/block/{d}:{d}/uevent", .{ m.maj, m.min }) catch return m.source;
+    const p = u.allocPrint(u.alloc, "/sys/dev/block/{d}:{d}/uevent", .{ m.maj, m.min }) catch return m.source;
     const d = readFile(p) orelse return m.source;
     var lines = std.mem.splitScalar(u8, d, '\n');
     while (lines.next()) |l| if (std.mem.startsWith(u8, l, "DEVNAME=")) {
-        return std.fmt.allocPrint(u.alloc, "/dev/{s}", .{l[8..]}) catch m.source;
+        return u.allocPrint(u.alloc, "/dev/{s}", .{l[8..]}) catch m.source;
     };
     return m.source;
 }
@@ -237,9 +237,9 @@ pub fn byLink(dir: []const u8, name: []const u8) ?[]const u8 {
     // udev escapes unusual characters as \xNN
     var esc = u.Vec(u8).init(u.alloc);
     for (name) |ch| {
-        if (std.ascii.isAlphanumeric(ch) or ch == '#' or ch == '+' or ch == '-' or ch == '.' or ch == ':' or ch == '=' or ch == '@' or ch == '_') esc.push(ch) else esc.pushSlice(std.fmt.allocPrint(u.alloc, "\\x{x:0>2}", .{ch}) catch "");
+        if (std.ascii.isAlphanumeric(ch) or ch == '#' or ch == '+' or ch == '-' or ch == '.' or ch == ':' or ch == '=' or ch == '@' or ch == '_') esc.push(ch) else esc.pushSlice(u.allocPrint(u.alloc, "\\x{x:0>2}", .{ch}) catch "");
     }
-    const p = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ dir, esc.items }) catch return null;
+    const p = u.allocPrint(u.alloc, "{s}/{s}", .{ dir, esc.items }) catch return null;
     return realpath(p);
 }
 
@@ -279,7 +279,7 @@ fn labelOf(dev: []const u8) ?[]const u8 {
     if (!u.listDir("/dev/disk/by-label", &ents)) return null;
     const rp = realpath(dev) orelse return null;
     for (ents.items) |e| {
-        const lp = std.fmt.allocPrint(u.alloc, "/dev/disk/by-label/{s}", .{e.name}) catch continue;
+        const lp = u.allocPrint(u.alloc, "/dev/disk/by-label/{s}", .{e.name}) catch continue;
         const t = realpath(lp) orelse continue;
         if (std.mem.eql(u8, t, rp)) return unescapeX(e.name);
     }
@@ -479,7 +479,7 @@ fn parseOpts(o: *Opts, s: []const u8) void {
 
 // ---------------------------------------------------------------- filesystem detection
 pub fn detectFs(dev: []const u8) ?[]const u8 {
-    const fd = linux.open(u.zstr(dev), .{ .ACCMODE = .RDONLY }, 0);
+    const fd = u.open(u.zstr(dev), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(fd)) return null;
     defer _ = linux.close(@intCast(fd));
     var buf: [0x11000]u8 = undefined;
@@ -554,21 +554,21 @@ const LoopConfig = extern struct { fd: u32, block_size: u32, info: LoopInfo64, r
 var loop_fd: i32 = -1;
 
 fn setupLoop(file: []const u8, ro: bool, offset: u64, sizelimit: u64) ?[]const u8 {
-    const cfd = linux.open("/dev/loop-control", .{ .ACCMODE = .RDWR }, 0);
+    const cfd = u.open("/dev/loop-control", .{ .ACCMODE = .RDWR }, 0);
     if (!u.ok(cfd)) return null;
     const nr = linux.ioctl(@intCast(cfd), 0x4C82, 0);
     _ = linux.close(@intCast(cfd));
     if (@as(isize, @bitCast(nr)) < 0) return null;
-    const dev = std.fmt.allocPrint(u.alloc, "/dev/loop{d}", .{@as(u32, @intCast(nr))}) catch return null;
+    const dev = u.allocPrint(u.alloc, "/dev/loop{d}", .{@as(u32, @intCast(nr))}) catch return null;
     var rdonly = ro;
-    var bfd = linux.open(u.zstr(file), .{ .ACCMODE = if (ro) .RDONLY else .RDWR }, 0);
+    var bfd = u.open(u.zstr(file), .{ .ACCMODE = if (ro) .RDONLY else .RDWR }, 0);
     if (!u.ok(bfd)) {
-        bfd = linux.open(u.zstr(file), .{ .ACCMODE = .RDONLY }, 0);
+        bfd = u.open(u.zstr(file), .{ .ACCMODE = .RDONLY }, 0);
         if (!u.ok(bfd)) return null;
         rdonly = true;
     }
     defer _ = linux.close(@intCast(bfd));
-    const lfd = linux.open(u.zstr(dev), .{ .ACCMODE = if (rdonly) .RDONLY else .RDWR }, 0);
+    const lfd = u.open(u.zstr(dev), .{ .ACCMODE = if (rdonly) .RDONLY else .RDWR }, 0);
     if (!u.ok(lfd)) return null;
     // autoclear detaches the device when the last descriptor goes away: keep this one until the mount is done
     loop_fd = @intCast(lfd);
@@ -666,8 +666,8 @@ fn listMounts(cfg: *const Cfg) u8 {
         if (cfg.types) |t| if (!typeMatches(t, m.fstype)) continue;
         const opts = mergedOpts(m);
         const src = deviceName(m);
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "{s} on {s} type {s} ({s})", .{ src, m.target, m.fstype, opts }) catch "");
-        if (cfg.labels) if (labelOf(src)) |lb| out.pushSlice(std.fmt.allocPrint(u.alloc, " [{s}]", .{lb}) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "{s} on {s} type {s} ({s})", .{ src, m.target, m.fstype, opts }) catch "");
+        if (cfg.labels) if (labelOf(src)) |lb| out.pushSlice(u.allocPrint(u.alloc, " [{s}]", .{lb}) catch "");
         out.push('\n');
     }
     bout("{s}", .{out.items});
@@ -678,16 +678,16 @@ fn listMounts(cfg: *const Cfg) u8 {
 fn errText(e: linux.E, remount: bool, src: []const u8, target: []const u8, fstype: ?[]const u8, src_exists: bool, tgt_exists: bool) []const u8 {
     _ = target;
     return switch (e) {
-        .NOENT => if (!src_exists and src.len > 0 and src[0] == '/') std.fmt.allocPrint(u.alloc, "special device {s} does not exist.", .{src}) catch "" else if (!tgt_exists) "mount point does not exist." else std.fmt.allocPrint(u.alloc, "special device {s} does not exist.", .{src}) catch "",
+        .NOENT => if (!src_exists and src.len > 0 and src[0] == '/') u.allocPrint(u.alloc, "special device {s} does not exist.", .{src}) catch "" else if (!tgt_exists) "mount point does not exist." else u.allocPrint(u.alloc, "special device {s} does not exist.", .{src}) catch "",
         .NOTDIR => if (tgt_exists) "mount point is not a directory." else "mount point does not exist.",
-        .BUSY => std.fmt.allocPrint(u.alloc, "{s} already mounted or mount point busy.", .{src}) catch "",
+        .BUSY => u.allocPrint(u.alloc, "{s} already mounted or mount point busy.", .{src}) catch "",
         .PERM => "must be superuser to use mount.",
-        .ACCES => std.fmt.allocPrint(u.alloc, "{s}: permission denied.", .{src}) catch "",
-        .NODEV => if (fstype) |t| std.fmt.allocPrint(u.alloc, "unknown filesystem type '{s}'.", .{t}) catch "" else "wrong fs type, bad option, bad superblock on x, missing codepage or helper program, or other error.",
-        .NOTBLK => std.fmt.allocPrint(u.alloc, "{s} is not a block device.", .{src}) catch "",
-        .ROFS => std.fmt.allocPrint(u.alloc, "{s} is write-protected but explicit -w flag given.", .{src}) catch "",
-        .INVAL => if (remount) "mount point not mounted or bad option." else std.fmt.allocPrint(u.alloc, "wrong fs type, bad option, bad superblock on {s}, missing codepage or helper program, or other error.", .{src}) catch "",
-        else => std.fmt.allocPrint(u.alloc, "{s}.", .{u.strerr(e)}) catch "",
+        .ACCES => u.allocPrint(u.alloc, "{s}: permission denied.", .{src}) catch "",
+        .NODEV => if (fstype) |t| u.allocPrint(u.alloc, "unknown filesystem type '{s}'.", .{t}) catch "" else "wrong fs type, bad option, bad superblock on x, missing codepage or helper program, or other error.",
+        .NOTBLK => u.allocPrint(u.alloc, "{s} is not a block device.", .{src}) catch "",
+        .ROFS => u.allocPrint(u.alloc, "{s} is write-protected but explicit -w flag given.", .{src}) catch "",
+        .INVAL => if (remount) "mount point not mounted or bad option." else u.allocPrint(u.alloc, "wrong fs type, bad option, bad superblock on {s}, missing codepage or helper program, or other error.", .{src}) catch "",
+        else => u.allocPrint(u.alloc, "{s}.", .{u.strerr(e)}) catch "",
     };
 }
 
@@ -760,7 +760,7 @@ fn mountOnce(o: *const Opts, src: []const u8, target: []const u8, fstype: []cons
         if (std.mem.indexOfScalar(u8, opt, '=')) |eq| rc = cfg.str(fd, opt[0..eq], opt[eq + 1 ..]) else rc = cfg.flag(fd, opt);
         if (!u.ok(rc)) {
             const klog = kernelLog(fd);
-            const msg = if (klog) |k| std.fmt.allocPrint(u.alloc, "fsconfig() failed: {s}.", .{k}) catch "" else errText(u.errno(rc), false, src, target, fstype, src_exists, tgt_exists);
+            const msg = if (klog) |k| u.allocPrint(u.alloc, "fsconfig() failed: {s}.", .{k}) catch "" else errText(u.errno(rc), false, src, target, fstype, src_exists, tgt_exists);
             return .{ .err = fail(target, msg) };
         }
     }
@@ -769,13 +769,13 @@ fn mountOnce(o: *const Opts, src: []const u8, target: []const u8, fstype: []cons
         const e = u.errno(cr);
         if (silent_enodev and (e == .INVAL or e == .NODEV)) return .retry_other_type;
         const klog = kernelLog(fd);
-        const msg = if (klog) |k| std.fmt.allocPrint(u.alloc, "fsconfig() failed: {s}.", .{k}) catch "" else errText(e, false, src, target, fstype, src_exists, tgt_exists);
+        const msg = if (klog) |k| u.allocPrint(u.alloc, "fsconfig() failed: {s}.", .{k}) catch "" else errText(e, false, src, target, fstype, src_exists, tgt_exists);
         return .{ .err = fail(target, msg) };
     }
     const mfd = linux.syscall3(.fsmount, @intCast(fd), 1, attrFlags(o.flags));
     if (!u.ok(mfd)) {
         const klog = kernelLog(fd);
-        const msg = if (klog) |k| std.fmt.allocPrint(u.alloc, "fsmount() failed: {s}.", .{k}) catch "" else errText(u.errno(mfd), false, src, target, fstype, src_exists, tgt_exists);
+        const msg = if (klog) |k| u.allocPrint(u.alloc, "fsmount() failed: {s}.", .{k}) catch "" else errText(u.errno(mfd), false, src, target, fstype, src_exists, tgt_exists);
         return .{ .err = fail(target, msg) };
     }
     defer _ = linux.close(@intCast(mfd));
@@ -828,14 +828,14 @@ fn remountApi(o: *const Opts, src: []const u8, target: []const u8, src_exists: b
             } else rc = flag(fd, opt);
             if (!u.ok(rc)) {
                 const klog = kernelLog(fd);
-                const msg = if (klog) |k| std.fmt.allocPrint(u.alloc, "fsconfig() failed: {s}.", .{k}) catch "" else errText(u.errno(rc), true, src, target, null, src_exists, tgt_exists);
+                const msg = if (klog) |k| u.allocPrint(u.alloc, "fsconfig() failed: {s}.", .{k}) catch "" else errText(u.errno(rc), true, src, target, null, src_exists, tgt_exists);
                 return fail(target, msg);
             }
         }
         const rr = linux.syscall5(.fsconfig, @intCast(fd), 7, 0, 0, 0);
         if (!u.ok(rr)) {
             const klog = kernelLog(fd);
-            const msg = if (klog) |k| std.fmt.allocPrint(u.alloc, "fsconfig() failed: {s}.", .{k}) catch "" else errText(u.errno(rr), true, src, target, null, src_exists, tgt_exists);
+            const msg = if (klog) |k| u.allocPrint(u.alloc, "fsconfig() failed: {s}.", .{k}) catch "" else errText(u.errno(rr), true, src, target, null, src_exists, tgt_exists);
             return fail(target, msg);
         }
     }
@@ -895,7 +895,7 @@ fn findHelper(fstype: []const u8) ?[]const u8 {
     var base = fstype;
     if (std.mem.indexOfScalar(u8, fstype, '.')) |i| base = fstype[0..i];
     for ([_][]const u8{ "/sbin", "/usr/sbin", "/bin", "/usr/bin" }) |d| {
-        const p = std.fmt.allocPrint(u.alloc, "{s}/mount.{s}", .{ d, base }) catch continue;
+        const p = u.allocPrint(u.alloc, "{s}/mount.{s}", .{ d, base }) catch continue;
         if (u.ok(linux.access(u.zstr(p), 1))) return p;
     }
     return null;
@@ -1051,7 +1051,7 @@ fn doMount(cfg: *const Cfg, req0: Request) u8 {
             }
             if (done) break;
         }
-        if (!done) return fail(target, std.fmt.allocPrint(u.alloc, "wrong fs type, bad option, bad superblock on {s}, missing codepage or helper program, or other error.", .{source}) catch "");
+        if (!done) return fail(target, u.allocPrint(u.alloc, "wrong fs type, bad option, bad superblock on {s}, missing codepage or helper program, or other error.", .{source}) catch "");
     } else if (fstype != null) {
         switch (mountOnce(&o, source, target, fstype.?, true, src_exists, false)) {
             .ok => {},
@@ -1061,7 +1061,7 @@ fn doMount(cfg: *const Cfg, req0: Request) u8 {
     } else {
         if (source.len > 0 and source[0] == '/') {
             if (detectFs(source)) |t| {
-                if (std.mem.eql(u8, t, "swap")) return fail(target, std.fmt.allocPrint(u.alloc, "unknown filesystem type 'swap'.", .{}) catch "");
+                if (std.mem.eql(u8, t, "swap")) return fail(target, u.allocPrint(u.alloc, "unknown filesystem type 'swap'.", .{}) catch "");
                 switch (mountOnce(&o, source, target, t, true, src_exists, false)) {
                     .ok => {},
                     .err => |e| return e,
@@ -1073,7 +1073,7 @@ fn doMount(cfg: *const Cfg, req0: Request) u8 {
         }
         var done = false;
         for (kernelFilesystems()) |t| {
-            if (excluded.len > 0 and typeMatches(std.fmt.allocPrint(u.alloc, "no{s}", .{excluded}) catch "", t) == false) continue;
+            if (excluded.len > 0 and typeMatches(u.allocPrint(u.alloc, "no{s}", .{excluded}) catch "", t) == false) continue;
             switch (mountOnce(&o, source, target, t, true, src_exists, true)) {
                 .ok => {
                     done = true;
@@ -1083,7 +1083,7 @@ fn doMount(cfg: *const Cfg, req0: Request) u8 {
             }
             if (done) break;
         }
-        if (!done) return fail(target, std.fmt.allocPrint(u.alloc, "wrong fs type, bad option, bad superblock on {s}, missing codepage or helper program, or other error.", .{source}) catch "");
+        if (!done) return fail(target, u.allocPrint(u.alloc, "wrong fs type, bad option, bad superblock on {s}, missing codepage or helper program, or other error.", .{source}) catch "");
     }
     if (o.prop != 0) _ = linux.mount(null, u.zstr(target), null, @intCast(o.prop), 0);
     if (cfg.verbose > 0) mountedMsg(if (source.len > 0) source else "none", target);
@@ -1101,7 +1101,7 @@ fn quoteTag(tag: []const u8) []const u8 {
     const eq = std.mem.indexOfScalar(u8, tag, '=') orelse return tag;
     var v = tag[eq + 1 ..];
     if (v.len >= 2 and (v[0] == '"' or v[0] == '\'')) v = v[1 .. v.len - 1];
-    return std.fmt.allocPrint(u.alloc, "{s}=\"{s}\"", .{ tag[0..eq], v }) catch tag;
+    return u.allocPrint(u.alloc, "{s}=\"{s}\"", .{ tag[0..eq], v }) catch tag;
 }
 
 fn alreadyMounted(f: Fstab) bool {
@@ -1119,7 +1119,7 @@ fn alreadyMounted(f: Fstab) bool {
 fn combineOpts(a: []const u8, b: []const u8) []const u8 {
     if (a.len == 0) return b;
     if (b.len == 0) return a;
-    return std.fmt.allocPrint(u.alloc, "{s},{s}", .{ a, b }) catch a;
+    return u.allocPrint(u.alloc, "{s},{s}", .{ a, b }) catch a;
 }
 
 const mount_usage =
@@ -1248,8 +1248,8 @@ fn mountMain(args: []const []const u8) u8 {
     const ops = p.operands.items;
     var src_arg: ?[]const u8 = cfg.source_flag;
     var tgt_arg: ?[]const u8 = cfg.target_flag;
-    if (cfg.label) |l| src_arg = std.fmt.allocPrint(u.alloc, "LABEL={s}", .{l}) catch null;
-    if (cfg.uuid) |l| src_arg = std.fmt.allocPrint(u.alloc, "UUID={s}", .{l}) catch null;
+    if (cfg.label) |l| src_arg = u.allocPrint(u.alloc, "LABEL={s}", .{l}) catch null;
+    if (cfg.uuid) |l| src_arg = u.allocPrint(u.alloc, "UUID={s}", .{l}) catch null;
     var n_pos = ops.len;
     // -L/-U plus one operand: the operand is the mount point
     if ((cfg.label != null or cfg.uuid != null) and n_pos == 1 and tgt_arg == null) {
@@ -1527,7 +1527,7 @@ fn doUmount(m: MI, fake: bool, flags: u32, verbose: bool, rdonly_fallback: bool,
             return false;
         }
         if (detach_loop and std.mem.startsWith(u8, m.source, "/dev/loop")) {
-            const fd = linux.open(u.zstr(m.source), .{ .ACCMODE = .RDONLY }, 0);
+            const fd = u.open(u.zstr(m.source), .{ .ACCMODE = .RDONLY }, 0);
             if (u.ok(fd)) {
                 _ = linux.ioctl(@intCast(fd), 0x4C01, 0);
                 _ = linux.close(@intCast(fd));

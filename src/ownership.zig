@@ -55,11 +55,11 @@ fn numId(s: []const u8) ?u32 {
 
 fn nameOfUser(id: u32) []const u8 {
     if (c.getpwuid(id)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
-    return std.fmt.allocPrint(u.alloc, "{d}", .{id}) catch "?";
+    return u.allocPrint(u.alloc, "{d}", .{id}) catch "?";
 }
 fn nameOfGroup(id: u32) []const u8 {
     if (c.getgrgid(id)) |p| return std.mem.sliceTo(p.*.gr_name, 0);
-    return std.fmt.allocPrint(u.alloc, "{d}", .{id}) catch "?";
+    return u.allocPrint(u.alloc, "{d}", .{id}) catch "?";
 }
 
 /// parse [OWNER][:[GROUP]] (also OWNER.GROUP). Returns false on error (message printed).
@@ -141,10 +141,10 @@ fn report(cfg: *Cfg, path: []const u8, st: u.Stat, changed: bool, ok: bool) void
             from.pushSlice(nameOfGroup(st.gid));
         }
         describe(cfg, &o, new_u, new_g, have_u, have_g);
-        line = std.fmt.allocPrint(u.alloc, "changed {s} of '{s}' from {s} to {s}\n", .{ what, path, from.items, o.items }) catch return;
+        line = u.allocPrint(u.alloc, "changed {s} of '{s}' from {s} to {s}\n", .{ what, path, from.items, o.items }) catch return;
     } else {
         describe(cfg, &o, new_u, new_g, have_u, have_g);
-        line = std.fmt.allocPrint(u.alloc, "{s} of '{s}' retained as {s}\n", .{ what, path, o.items }) catch return;
+        line = u.allocPrint(u.alloc, "{s} of '{s}' retained as {s}\n", .{ what, path, o.items }) catch return;
     }
     u.out(line);
 }
@@ -188,7 +188,7 @@ fn visit(cfg: *Cfg, path: []const u8, cmdline: bool) void {
             return;
         }
         for (ents.items) |e| {
-            const child = if (std.mem.endsWith(u8, path, "/")) std.fmt.allocPrint(u.alloc, "{s}{s}", .{ path, e.name }) else std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ path, e.name });
+            const child = if (std.mem.endsWith(u8, path, "/")) u.allocPrint(u.alloc, "{s}{s}", .{ path, e.name }) else u.allocPrint(u.alloc, "{s}/{s}", .{ path, e.name });
             visit(cfg, child catch continue, false);
         }
     }

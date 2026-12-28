@@ -41,7 +41,7 @@ const Hit = struct { pid: i64, access: [5]u8, comm: []const u8, uid: u32 };
 const userName = @import("ps.zig").userName;
 
 fn readSmall(path: []const u8) ?[]u8 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
+    const rc = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(rc)) return null;
     defer _ = linux.close(@intCast(rc));
     var data = u.Vec(u8).init(u.alloc);
@@ -73,22 +73,22 @@ fn scan(target: u.Stat, mount: bool, me: i64) []Hit {
         // cwd / root / exe
         const specials = [_]struct { n: []const u8, idx: usize, ch: u8 }{ .{ .n = "root", .idx = 1, .ch = 'r' }, .{ .n = "cwd", .idx = 2, .ch = 'c' }, .{ .n = "exe", .idx = 3, .ch = 'e' } };
         for (specials) |sp| {
-            const path = std.fmt.bufPrint(&pb, "/proc/{d}/{s}", .{ pid, sp.n }) catch continue;
+            const path = u.bufPrint(&pb, "/proc/{d}/{s}", .{ pid, sp.n }) catch continue;
             if (u.stat(path, true)) |st| if (matches(st, target, mount)) {
                 acc[sp.idx] = sp.ch;
                 any = true;
             };
         }
         // open files
-        const fdd = std.fmt.bufPrint(&pb, "/proc/{d}/fd", .{pid}) catch continue;
+        const fdd = u.bufPrint(&pb, "/proc/{d}/fd", .{pid}) catch continue;
         var fds = u.Vec(u.DirEnt).init(u.alloc);
         if (u.listDir(fdd, &fds)) for (fds.items) |fe| {
-            const fp = std.fmt.allocPrint(u.alloc, "/proc/{d}/fd/{s}", .{ pid, fe.name }) catch continue;
+            const fp = u.allocPrint(u.alloc, "/proc/{d}/fd/{s}", .{ pid, fe.name }) catch continue;
             const st = u.stat(fp, true) orelse continue;
             if (!matches(st, target, mount)) continue;
             any = true;
             var write = false;
-            if (readSmall(std.fmt.allocPrint(u.alloc, "/proc/{d}/fdinfo/{s}", .{ pid, fe.name }) catch "")) |info| {
+            if (readSmall(u.allocPrint(u.alloc, "/proc/{d}/fdinfo/{s}", .{ pid, fe.name }) catch "")) |info| {
                 var ls = std.mem.splitScalar(u8, info, '\n');
                 while (ls.next()) |l| if (std.mem.startsWith(u8, l, "flags:")) {
                     const fl = std.fmt.parseInt(u32, std.mem.trim(u8, l[6..], " \t"), 8) catch 0;
@@ -98,7 +98,7 @@ fn scan(target: u.Stat, mount: bool, me: i64) []Hit {
             if (write) acc[0] = 'F' else if (acc[0] != 'F') acc[0] = 'f';
         };
         // memory maps
-        if (readSmall(std.fmt.bufPrint(&pb, "/proc/{d}/maps", .{pid}) catch "")) |maps| {
+        if (readSmall(u.bufPrint(&pb, "/proc/{d}/maps", .{pid}) catch "")) |maps| {
             var ls = std.mem.splitScalar(u8, maps, '\n');
             while (ls.next()) |l| {
                 var it = std.mem.tokenizeScalar(u8, l, ' ');
@@ -122,9 +122,9 @@ fn scan(target: u.Stat, mount: bool, me: i64) []Hit {
         }
         if (!any) continue;
         var comm: []const u8 = "";
-        if (readSmall(std.fmt.bufPrint(&pb, "/proc/{d}/comm", .{pid}) catch "")) |cm| comm = std.mem.trimEnd(u8, cm, "\n");
+        if (readSmall(u.bufPrint(&pb, "/proc/{d}/comm", .{pid}) catch "")) |cm| comm = std.mem.trimEnd(u8, cm, "\n");
         var uid: u32 = 0;
-        if (u.stat(std.fmt.bufPrint(&pb, "/proc/{d}", .{pid}) catch "", true)) |ps| uid = ps.uid;
+        if (u.stat(u.bufPrint(&pb, "/proc/{d}", .{pid}) catch "", true)) |ps| uid = ps.uid;
         hits.push(.{ .pid = pid, .access = acc, .comm = comm, .uid = uid });
     }
     return hits.items;
@@ -243,7 +243,7 @@ pub fn run(args: []const []const u8) u8 {
                         if (!first) row.pushN(' ', pad);
                     } else row.pushN(' ', pad);
                     first = false;
-                    row.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <8}{s} {s} {s}\n", .{ userName(h.uid), padNum(h.pid, 7), &h.access, h.comm }) catch "");
+                    row.pushSlice(u.allocPrint(u.alloc, "{s: <8}{s} {s} {s}\n", .{ userName(h.uid), padNum(h.pid, 7), &h.access, h.comm }) catch "");
                     u.err(row.items);
                 }
                 if (hits.len == 0) u.err("\n");
@@ -255,7 +255,7 @@ pub fn run(args: []const []const u8) u8 {
                     u.out(piece.items);
                     var letters = u.Vec(u8).init(u.alloc);
                     for (h.access[1..]) |ch| if (ch != '.') letters.push(ch);
-                    if (show_user) letters.pushSlice(std.fmt.allocPrint(u.alloc, "({s})", .{userName(h.uid)}) catch "");
+                    if (show_user) letters.pushSlice(u.allocPrint(u.alloc, "({s})", .{userName(h.uid)}) catch "");
                     if (letters.items.len > 0) u.err(letters.items);
                 }
                 u.err("\n");
@@ -272,7 +272,7 @@ pub fn run(args: []const []const u8) u8 {
 }
 
 fn padNum(n: i64, w: usize) []const u8 {
-    const t = std.fmt.allocPrint(u.alloc, "{d}", .{@as(u64, @intCast(@max(n, 0)))}) catch return "";
+    const t = u.allocPrint(u.alloc, "{d}", .{@as(u64, @intCast(@max(n, 0)))}) catch return "";
     if (t.len >= w) return t;
     var o = u.Vec(u8).init(u.alloc);
     o.pushN(' ', w - t.len);
@@ -286,7 +286,7 @@ fn absName(name: []const u8) []const u8 {
     if (name.len == 0 or name[0] != '/') {
         const r = linux.getcwd(&buf, buf.len);
         const cwd = if (u.ok(r)) std.mem.sliceTo(&buf, 0) else "/";
-        full = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ cwd, name }) catch name;
+        full = u.allocPrint(u.alloc, "{s}/{s}", .{ cwd, name }) catch name;
     }
     var parts = u.Vec([]const u8).init(u.alloc);
     var it = std.mem.splitScalar(u8, full, '/');

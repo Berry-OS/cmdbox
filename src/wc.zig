@@ -250,7 +250,7 @@ fn print(value: Counts, flags: Flags, width: usize, name: ?[]const u8) void {
         if (!first) u.out(" ");
         first = false;
         var buffer: [32]u8 = undefined;
-        const text = std.fmt.bufPrint(&buffer, "{d}", .{number}) catch return;
+        const text = u.bufPrint(&buffer, "{d}", .{number}) catch return;
         if (width > text.len) for (0..width - text.len) |_| u.out(" ");
         u.out(text);
     };

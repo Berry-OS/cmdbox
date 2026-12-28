@@ -9,6 +9,8 @@
 const std = @import("std");
 const u = @import("util.zig");
 const input = @import("input.zig");
+const bulk = @import("bulk.zig");
+const mem = @import("memops.zig");
 const g = @import("getopt.zig");
 const color = @import("color.zig");
 const regex = @import("regex.zig");
@@ -100,23 +102,34 @@ const Hunk = struct { l0: usize, d: usize, l1: usize, n: usize };
 const File = struct {
     epoch: bool = false,
     name: []const u8,
-    data: []const u8,
-    lines: []const []const u8 = &.{},
-    cls: []u32 = &.{},
+    lines: bulk.Lines = .{},
+    cls: []u32 = &.{}, // of the lines that are compared, from `pre` on
     missing: bool = false,
     st: ?u.Stat = null,
+
+    /// Valid until the next call for the same file.
+    fn line(self: *File, i: usize) []const u8 {
+        return self.lines.get(i);
+    }
 };
 
-fn splitLines(data: []const u8) []const []const u8 {
-    var result = u.Vec([]const u8).init(u.alloc);
-    result.reserveExact(std.mem.count(u8, data, "\n") + 1);
-    var start: usize = 0;
-    while (start < data.len) {
-        const end = if (std.mem.indexOfScalarPos(u8, data, start, '\n')) |p| p + 1 else data.len;
-        result.push(data[start..end]);
-        start = end;
-    }
-    return result.items;
+// memory for one pair of files
+var grabbed: u.Vec([]align(16) u8) = .init(u.alloc);
+/// Large pieces come from the system: malloc rounds them up to a power of two.
+fn source(len: usize) std.mem.Allocator {
+    return if (len >= 1 << 18) std.heap.page_allocator else u.alloc;
+}
+fn grab(comptime T: type, n: usize) []T {
+    const len = @max(n *| @sizeOf(T), 16);
+    const p = source(len).alignedAlloc(u8, .@"16", len) catch bulk.exhausted();
+    grabbed.push(p);
+    const all: []T = @ptrCast(p[0 .. len / @sizeOf(T) * @sizeOf(T)]);
+    return all[0..n];
+}
+/// Give back what was taken after there were `keep` pieces.
+fn release(keep: usize) void {
+    for (grabbed.items[keep..]) |p| source(p.len).free(p);
+    grabbed.items.len = keep;
 }
 
 fn isSpaceByte(b: u8) bool {
@@ -165,24 +178,43 @@ fn anyNorm() bool {
     return o.icase or o.ignore_all_space or o.ignore_space_change or o.ignore_trailing_space or o.ignore_tab_expansion or o.strip_cr or o.style == .ed;
 }
 
-fn classify(f0: *File, f1: *File) void {
-    var map = std.StringHashMapUnmanaged(u32){};
-    defer map.deinit(u.alloc);
+const Sip = std.crypto.auth.siphash.SipHash128(1, 3);
+
+/// Number the lines from `pre` on so that equal lines have equal numbers. They are told apart
+/// by 96 bits of a hash with a random key: their text need not be in memory.
+fn classify(files: [2]*File, pre: usize, counts: [2]usize) u32 {
+    const Ctx = struct {
+        pub fn hash(_: @This(), k: [3]u32) u64 {
+            return @as(u64, k[1]) << 32 | k[0];
+        }
+        pub fn eql(_: @This(), a: [3]u32, b: [3]u32) bool {
+            return a[0] == b[0] and a[1] == b[1] and a[2] == b[2];
+        }
+    };
+    var map = std.HashMapUnmanaged([3]u32, u32, Ctx, 80){};
+    const from = source(32 * @max(counts[0], counts[1]));
+    defer map.deinit(from);
+    map.ensureTotalCapacity(from, @intCast(@max(counts[0], counts[1]))) catch bulk.exhausted();
+    var key: [Sip.key_length]u8 = undefined;
+    _ = std.os.linux.getrandom(&key, key.len, 0);
     var next: u32 = 0;
     var tmp = u.Vec(u8).init(u.alloc);
-    const files = [2]*File{ f0, f1 };
-    for (files) |f| {
-        f.cls = u.alloc.alloc(u32, f.lines.len) catch @panic("oom");
-        for (f.lines, 0..) |line, i| {
-            const key: []const u8 = if (anyNorm()) u.alloc.dupe(u8, normKey(line, &tmp)) catch @panic("oom") else line;
-            const gop = map.getOrPut(u.alloc, key) catch @panic("oom");
+    defer tmp.deinit();
+    const norm = anyNorm();
+    for (files, counts) |f, n| {
+        f.cls = grab(u32, n);
+        for (f.cls, pre..) |*x, i| {
+            const line = f.line(i);
+            const h: [4]u32 = @bitCast(Sip.toInt(if (norm) normKey(line, &tmp) else line, &key));
+            const gop = map.getOrPut(from, h[0..3].*) catch bulk.exhausted();
             if (!gop.found_existing) {
                 gop.value_ptr.* = next;
                 next += 1;
             }
-            f.cls[i] = gop.value_ptr.*;
+            x.* = gop.value_ptr.*;
         }
     }
+    return next;
 }
 
 // ---------------------------------------------------------------- compareseq (Myers, linear space)
@@ -453,7 +485,7 @@ fn shiftBoundaries(cls: []const u32, changed: []bool, other: []bool) void {
 /// Port of the per-file part of GNU diff's discard_confusing_lines().
 fn discardLines(cls: []const u32, other_counts: []const u32) []u8 {
     const end = cls.len;
-    const discards = u.alloc.alloc(u8, end) catch @panic("oom");
+    const discards = grab(u8, end);
     @memset(discards, 0);
     var many: usize = 5;
     var tem: usize = end / 64;
@@ -541,16 +573,62 @@ fn discardLines(cls: []const u32, other_counts: []const u32) []u8 {
     return discards;
 }
 
+/// What the files have in common at the beginning, in whole lines.
+const Start = struct { bytes: u64 = 0, lines: usize = 0, identical: bool = false };
+fn commonStart(t0: *bulk.Text, t1: *bulk.Text) Start {
+    var r = Start{};
+    const min = @min(t0.size, t1.size);
+    var at: u64 = 0;
+    while (at < min) {
+        const n: usize = @intCast(@min(min - at, 16 * 1024));
+        const a = t0.slice(at, n);
+        const b = t1.slice(at, n);
+        const k = if (same(a, b)) n else std.mem.indexOfDiff(u8, a, b).?;
+        r.lines += mem.count(a[0..k], '\n');
+        if (std.mem.lastIndexOfScalar(u8, a[0..k], '\n')) |x| r.bytes = at + x + 1;
+        at += k;
+        if (k < n) return r;
+    }
+    r.identical = t0.size == t1.size;
+    return r;
+}
+/// The number of lines in common at the end, `from` not included.
+fn commonEnd(f0: *File, f1: *File, from: u64) usize {
+    const t0 = &f0.lines.text;
+    const t1 = &f1.lines.text;
+    const max = @min(t0.size, t1.size) - from;
+    var len: u64 = 0;
+    while (len < max) {
+        const n: usize = @intCast(@min(max - len, 16 * 1024));
+        const a = t0.slice(t0.size - len - n, n);
+        const b = t1.slice(t1.size - len - n, n);
+        if (!same(a, b)) {
+            var k = n;
+            while (a[k - 1] == b[k - 1]) k -= 1;
+            len += n - k;
+            break;
+        }
+        len += n;
+    }
+    if (len == 0) return 0;
+    // the first line that begins at the same place in both
+    var at = t0.size - len;
+    const both = for ([_]*bulk.Text{ t0, t1 }) |t| {
+        const x = t.size - len;
+        if (x > from and t.slice(x - 1, 1)[0] != '\n') break false;
+    } else true;
+    if (!both) at += f0.lines.lineAt(at).len;
+    return f0.lines.count - f0.lines.number(at);
+}
+
 /// Compute the list of change hunks (GNU "script") between two classified files.
 /// Like GNU diff, identical leading/trailing lines are stripped first (find_identical_ends) and only
 /// the remaining middle part is discarded, compared and shifted.
-fn computeHunks(f0: *File, f1: *File) []const Hunk {
-    const n0 = f0.lines.len;
-    const n1 = f1.lines.len;
-    var pre: usize = 0;
-    while (pre < n0 and pre < n1 and same(f0.lines[pre], f1.lines[pre])) pre += 1;
-    var suf: usize = 0;
-    while (suf < n0 - pre and suf < n1 - pre and same(f0.lines[n0 - 1 - suf], f1.lines[n1 - 1 - suf])) suf += 1;
+fn computeHunks(f0: *File, f1: *File, start: Start) u.Vec(Hunk) {
+    const n0 = f0.lines.count;
+    const n1 = f1.lines.count;
+    var pre = start.lines;
+    var suf = commonEnd(f0, f1, start.bytes);
     // context styles keep that many identical lines at both ends in the compared part
     const keep: usize = switch (o.style) {
         .context, .unified => o.context,
@@ -560,57 +638,60 @@ fn computeHunks(f0: *File, f1: *File) []const Hunk {
     suf = suf -| keep;
     const m0 = n0 - pre - suf;
     const m1 = n1 - pre - suf;
-    const cls0 = f0.cls[pre .. pre + m0];
-    const cls1 = f1.cls[pre .. pre + m1];
-    const ch0 = u.alloc.alloc(bool, m0 + 2) catch @panic("oom");
-    const ch1 = u.alloc.alloc(bool, m1 + 2) catch @panic("oom");
+    const classes = classify(.{ f0, f1 }, pre, .{ m0, m1 });
+    const cls0 = f0.cls;
+    const cls1 = f1.cls;
+    const ch0 = grab(bool, m0 + 2);
+    const ch1 = grab(bool, m1 + 2);
     @memset(ch0, false);
     @memset(ch1, false);
     // GNU discard_confusing_lines: lines without a counterpart (and, inside runs of such lines, very
     // frequent lines) are certainly changed and are left out of the search
-    var max_cls: u32 = 0;
-    for (cls0) |k| max_cls = @max(max_cls, k);
-    for (cls1) |k| max_cls = @max(max_cls, k);
-    const cnt0 = u.alloc.alloc(u32, max_cls + 1) catch @panic("oom");
-    const cnt1 = u.alloc.alloc(u32, max_cls + 1) catch @panic("oom");
+    // what is left of either side: the line numbers and classes
+    const l0 = grab(u32, m0);
+    const l1 = grab(u32, m1);
+    const x0 = grab(u32, m0);
+    const x1 = grab(u32, m1);
+    const have = grabbed.items.len;
+    const cnt0 = grab(u32, classes);
+    const cnt1 = grab(u32, classes);
     @memset(cnt0, 0);
     @memset(cnt1, 0);
     for (cls0) |k| cnt0[k] += 1;
     for (cls1) |k| cnt1[k] += 1;
-    const disc0 = if (o.minimal) u.alloc.alloc(u8, cls0.len) catch @panic("oom") else discardLines(cls0, cnt1);
-    const disc1 = if (o.minimal) u.alloc.alloc(u8, cls1.len) catch @panic("oom") else discardLines(cls1, cnt0);
+    const disc0 = if (o.minimal) grab(u8, cls0.len) else discardLines(cls0, cnt1);
+    const disc1 = if (o.minimal) grab(u8, cls1.len) else discardLines(cls1, cnt0);
     if (o.minimal) {
         @memset(disc0, 0);
         @memset(disc1, 0);
     }
-    var r0 = u.Vec(usize).init(u.alloc);
-    var r1 = u.Vec(usize).init(u.alloc);
-    var x0 = u.Vec(u32).init(u.alloc);
-    var x1 = u.Vec(u32).init(u.alloc);
+    var rx: usize = 0;
+    var ry: usize = 0;
     for (cls0, 0..) |k, i| {
         if (disc0[i] != 0) chAt(ch0, @intCast(i)).* = true else {
-            r0.push(i);
-            x0.push(k);
+            l0[rx] = @intCast(i);
+            x0[rx] = k;
+            rx += 1;
         }
     }
     for (cls1, 0..) |k, i| {
         if (disc1[i] != 0) chAt(ch1, @intCast(i)).* = true else {
-            r1.push(i);
-            x1.push(k);
+            l1[ry] = @intCast(i);
+            x1[ry] = k;
+            ry += 1;
         }
     }
-    const rx = x0.items.len;
-    const ry = x1.items.len;
-    const chx = u.alloc.alloc(bool, rx + 1) catch @panic("oom");
-    const chy = u.alloc.alloc(bool, ry + 1) catch @panic("oom");
+    release(have);
+    const chx = grab(bool, rx + 1);
+    const chy = grab(bool, ry + 1);
     @memset(chx, false);
     @memset(chy, false);
     const diag_len = rx + ry + 3;
     var seq = Seq{
-        .xs = x0.items,
-        .ys = x1.items,
-        .fd = u.alloc.alloc(i32, diag_len) catch @panic("oom"),
-        .bd = u.alloc.alloc(i32, diag_len) catch @panic("oom"),
+        .xs = x0[0..rx],
+        .ys = x1[0..ry],
+        .fd = grab(i32, diag_len),
+        .bd = grab(i32, diag_len),
         .off = @intCast(ry + 1),
         .chx = chx,
         .chy = chy,
@@ -621,10 +702,10 @@ fn computeHunks(f0: *File, f1: *File) []const Hunk {
     while (diags > 0) : (diags >>= 2) te <<= 1;
     seq.too_expensive = @max(4096, te);
     compareseq(&seq, 0, @intCast(rx), 0, @intCast(ry), o.minimal);
-    for (r0.items, 0..) |orig, k| if (chx[k]) {
+    for (l0[0..rx], 0..) |orig, k| if (chx[k]) {
         chAt(ch0, @intCast(orig)).* = true;
     };
-    for (r1.items, 0..) |orig, k| if (chy[k]) {
+    for (l1[0..ry], 0..) |orig, k| if (chy[k]) {
         chAt(ch1, @intCast(orig)).* = true;
     };
     shiftBoundaries(cls0, ch0, ch1);
@@ -646,7 +727,7 @@ fn computeHunks(f0: *File, f1: *File) []const Hunk {
         while (ib < m1 and chAt(ch1, @intCast(ib)).*) ib += 1;
         hunks.push(.{ .l0 = pre + s0, .d = ia - s0, .l1 = pre + s1, .n = ib - s1 });
     }
-    return hunks.items;
+    return hunks;
 }
 
 // ---------------------------------------------------------------- hunk filtering (-B, -I) and grouping
@@ -662,15 +743,15 @@ fn lineMatchesIgnore(line: []const u8) bool {
     for (ignore_res.items) |*re| if (re.find(t, 0) != null) return true;
     return false;
 }
-fn hunkIgnorable(h: Hunk, f0: *const File, f1: *const File) bool {
+fn hunkIgnorable(h: Hunk, f0: *File, f1: *File) bool {
     if (!o.ignore_blank_lines and ignore_res.items.len == 0) return false;
     if (o.ignore_blank_lines) {
         var all = true;
-        for (f0.lines[h.l0 .. h.l0 + h.d]) |l| if (!lineIsBlank(l)) {
+        for (h.l0..h.l0 + h.d) |i| if (!lineIsBlank(f0.line(i))) {
             all = false;
             break;
         };
-        if (all) for (f1.lines[h.l1 .. h.l1 + h.n]) |l| if (!lineIsBlank(l)) {
+        if (all) for (h.l1..h.l1 + h.n) |i| if (!lineIsBlank(f1.line(i))) {
             all = false;
             break;
         };
@@ -678,11 +759,11 @@ fn hunkIgnorable(h: Hunk, f0: *const File, f1: *const File) bool {
     }
     if (ignore_res.items.len > 0) {
         var all = true;
-        for (f0.lines[h.l0 .. h.l0 + h.d]) |l| if (!lineMatchesIgnore(l)) {
+        for (h.l0..h.l0 + h.d) |i| if (!lineMatchesIgnore(f0.line(i))) {
             all = false;
             break;
         };
-        if (all) for (f1.lines[h.l1 .. h.l1 + h.n]) |l| if (!lineMatchesIgnore(l)) {
+        if (all) for (h.l1..h.l1 + h.n) |i| if (!lineMatchesIgnore(f1.line(i))) {
             all = false;
             break;
         };
@@ -693,7 +774,7 @@ fn hunkIgnorable(h: Hunk, f0: *const File, f1: *const File) bool {
 
 const Group = struct { s: usize, e: usize }; // inclusive range of hunk indices
 
-fn groupHunks(hunks: []const Hunk, f0: *const File, f1: *const File, ctx: usize) []const Group {
+fn groupHunks(hunks: []const Hunk, f0: *File, f1: *File, ctx: usize) []const Group {
     var groups = u.Vec(Group).init(u.alloc);
     var i: usize = 0;
     while (i < hunks.len) {
@@ -779,7 +860,7 @@ fn cLocale() bool {
     const l = u.getEnv("LC_ALL") orelse u.getEnv("LC_TIME") orelse u.getEnv("LANG") orelse "";
     return l.len == 0 or same(l, "C") or same(l, "POSIX");
 }
-fn fmtTime(f: *const File, style_ctx: bool) void {
+fn fmtTime(f: *File, style_ctx: bool) void {
     if (f.missing or f.epoch) {
         u.out("\t1970-01-01 00:00:00.000000000 +0000");
         return;
@@ -802,7 +883,7 @@ fn fmtTime(f: *const File, style_ctx: bool) void {
         u.outf("\t{s}.{d:0>9} {s}", .{ date[0..n], @as(u64, st.mtime_nsec), zone[0..z] });
     }
 }
-fn header(prefix: []const u8, f: *const File, label: ?[]const u8) void {
+fn header(prefix: []const u8, f: *File, label: ?[]const u8) void {
     const active = begin("hd", "1");
     if (label) |value| {
         u.outf("{s} {s}", .{ prefix, value });
@@ -838,7 +919,8 @@ fn uniRange(first: isize, last: isize) void {
 // function-name header (-p / -F)
 var func_last_search: isize = 0;
 var func_last_match: ?[]const u8 = null;
-fn findFunction(f: *const File, linenum: isize) ?[]const u8 {
+var func_text: [40]u8 = undefined;
+fn findFunction(f: *File, linenum: isize) ?[]const u8 {
     const re = func_re orelse return null;
     var i = linenum;
     const last = func_last_search;
@@ -846,12 +928,13 @@ fn findFunction(f: *const File, linenum: isize) ?[]const u8 {
     while (true) {
         i -= 1;
         if (i < last or i < 0) break;
-        var line = f.lines[@intCast(i)];
+        var line = f.line(@intCast(i));
         if (line.len > 0 and line[line.len - 1] == '\n') line = line[0 .. line.len - 1];
         if (re.find(line, 0) != null) {
             var len = @min(line.len, 40);
             while (len > 0 and isSpaceByte(line[len - 1])) len -= 1;
-            func_last_match = line[0..len];
+            @memcpy(func_text[0..len], line[0..len]);
+            func_last_match = func_text[0..len];
             return func_last_match;
         }
     }
@@ -859,7 +942,7 @@ fn findFunction(f: *const File, linenum: isize) ?[]const u8 {
 }
 
 // ---------------------------------------------------------------- styles
-fn printNormal(hunks: []const Hunk, groups: []const Group, f0: *const File, f1: *const File) void {
+fn printNormal(hunks: []const Hunk, groups: []const Group, f0: *File, f1: *File) void {
     for (groups) |gr| {
         var k = gr.s;
         while (k <= gr.e) : (k += 1) {
@@ -870,14 +953,14 @@ fn printNormal(hunks: []const Hunk, groups: []const Group, f0: *const File, f1: 
             numRange(h.l1, h.n);
             endColor(active);
             u.out("\n");
-            for (f0.lines[h.l0 .. h.l0 + h.d]) |l| printLine("< ", l, "de", "31");
+            for (h.l0..h.l0 + h.d) |i| printLine("< ", f0.line(i), "de", "31");
             if (h.d > 0 and h.n > 0) u.out("---\n");
-            for (f1.lines[h.l1 .. h.l1 + h.n]) |l| printLine("> ", l, "ad", "32");
+            for (h.l1..h.l1 + h.n) |i| printLine("> ", f1.line(i), "ad", "32");
         }
     }
 }
 
-fn printEd(hunks: []const Hunk, groups: []const Group, f1: *const File) void {
+fn printEd(hunks: []const Hunk, groups: []const Group, f1: *File) void {
     var gi = groups.len;
     while (gi > 0) {
         gi -= 1;
@@ -890,7 +973,8 @@ fn printEd(hunks: []const Hunk, groups: []const Group, f1: *const File) void {
             u.out("\n");
             if (h.n > 0) {
                 var insert_mode = true;
-                for (f1.lines[h.l1 .. h.l1 + h.n]) |l| {
+                for (h.l1..h.l1 + h.n) |i| {
+                    const l = f1.line(i);
                     if (!insert_mode) {
                         u.out("a\n");
                         insert_mode = true;
@@ -906,7 +990,7 @@ fn printEd(hunks: []const Hunk, groups: []const Group, f1: *const File) void {
     }
 }
 
-fn printRcs(hunks: []const Hunk, groups: []const Group, f1: *const File) void {
+fn printRcs(hunks: []const Hunk, groups: []const Group, f1: *File) void {
     for (groups) |gr| {
         var k = gr.s;
         while (k <= gr.e) : (k += 1) {
@@ -914,19 +998,19 @@ fn printRcs(hunks: []const Hunk, groups: []const Group, f1: *const File) void {
             if (h.d > 0) u.outf("d{d} {d}\n", .{ h.l0 + 1, h.d });
             if (h.n > 0) {
                 u.outf("a{d} {d}\n", .{ h.l0 + h.d, h.n });
-                for (f1.lines[h.l1 .. h.l1 + h.n]) |l| u.out(l);
+                for (h.l1..h.l1 + h.n) |i| u.out(f1.line(i));
             }
         }
     }
 }
 
-fn groupBounds(hunks: []const Hunk, gr: Group, f0: *const File, f1: *const File, ctx: usize) struct { first0: isize, last0: isize, first1: isize, last1: isize } {
+fn groupBounds(hunks: []const Hunk, gr: Group, f0: *File, f1: *File, ctx: usize) struct { first0: isize, last0: isize, first1: isize, last1: isize } {
     const hs = hunks[gr.s];
     const he = hunks[gr.e];
     const c_: isize = @intCast(ctx);
     const first0 = @max(0, @as(isize, @intCast(hs.l0)) - c_);
     const end0: isize = @as(isize, @intCast(he.l0 + he.d)) - 1; // last changed line in file 0
-    const last0 = @min(@as(isize, @intCast(f0.lines.len)) - 1, end0 + c_);
+    const last0 = @min(@as(isize, @intCast(f0.lines.count)) - 1, end0 + c_);
     const first1 = @as(isize, @intCast(hs.l1)) - (@as(isize, @intCast(hs.l0)) - first0);
     const end1: isize = @as(isize, @intCast(he.l1 + he.n)) - 1;
     const last1 = end1 + (last0 - end0);
@@ -934,7 +1018,7 @@ fn groupBounds(hunks: []const Hunk, gr: Group, f0: *const File, f1: *const File,
     return .{ .first0 = first0, .last0 = last0, .first1 = first1, .last1 = last1 };
 }
 
-fn printUnified(hunks: []const Hunk, groups: []const Group, f0: *const File, f1: *const File) void {
+fn printUnified(hunks: []const Hunk, groups: []const Group, f0: *File, f1: *File) void {
     header("---", f0, labels[0]);
     header("+++", f1, labels[1]);
     for (groups) |gr| {
@@ -955,16 +1039,16 @@ fn printUnified(hunks: []const Hunk, groups: []const Group, f0: *const File, f1:
         var k = gr.s;
         while (k <= gr.e) : (k += 1) {
             const h = hunks[k];
-            while (ia < @as(isize, @intCast(h.l0))) : (ia += 1) printLine(" ", f0.lines[@intCast(ia)], "", "");
-            for (f0.lines[h.l0 .. h.l0 + h.d]) |l| printLine("-", l, "de", "31");
-            for (f1.lines[h.l1 .. h.l1 + h.n]) |l| printLine("+", l, "ad", "32");
+            while (ia < @as(isize, @intCast(h.l0))) : (ia += 1) printLine(" ", f0.line(@intCast(ia)), "", "");
+            for (h.l0..h.l0 + h.d) |i| printLine("-", f0.line(i), "de", "31");
+            for (h.l1..h.l1 + h.n) |i| printLine("+", f1.line(i), "ad", "32");
             ia = @intCast(h.l0 + h.d);
         }
-        while (ia <= b.last0) : (ia += 1) printLine(" ", f0.lines[@intCast(ia)], "", "");
+        while (ia <= b.last0) : (ia += 1) printLine(" ", f0.line(@intCast(ia)), "", "");
     }
 }
 
-fn printContext(hunks: []const Hunk, groups: []const Group, f0: *const File, f1: *const File) void {
+fn printContext(hunks: []const Hunk, groups: []const Group, f0: *File, f1: *File) void {
     header("***", f0, labels[0]);
     header("---", f1, labels[1]);
     for (groups) |gr| {
@@ -997,7 +1081,7 @@ fn printContext(hunks: []const Hunk, groups: []const Group, f0: *const File, f1:
                 const iu: usize = @intCast(i);
                 const in_change = iu >= h.l0 and iu < h.l0 + h.d;
                 const pre: []const u8 = if (in_change) (if (h.n > 0) "! " else "- ") else "  ";
-                printLine(pre, f0.lines[iu], "de", "31");
+                printLine(pre, f0.line(iu), "de", "31");
             }
         }
         active = begin("ln", "36");
@@ -1015,7 +1099,7 @@ fn printContext(hunks: []const Hunk, groups: []const Group, f0: *const File, f1:
                 const iu: usize = @intCast(i);
                 const in_change = iu >= h.l1 and iu < h.l1 + h.n;
                 const pre: []const u8 = if (in_change) (if (h.d > 0) "! " else "+ ") else "  ";
-                printLine(pre, f1.lines[iu], "ad", "32");
+                printLine(pre, f1.line(iu), "ad", "32");
             }
         }
     }
@@ -1051,7 +1135,10 @@ fn halfLine(buf: *u.Vec(u8), text: []const u8, indent: usize, out_bound: usize) 
     while (i < text.len) {
         const b = text[i];
         if (b == '\t') {
+            const at = in_pos;
             in_pos += o.tabsize - in_pos % o.tabsize;
+            // written at once if it fits, whether or not something follows
+            if (at == out_pos and (o.expand_tabs or in_pos < out_bound)) out_pos = tabFromTo(buf, at, @min(in_pos, @max(at, out_bound)));
             i += 1;
         } else if (b == '\r') {
             buf.push('\r');
@@ -1122,18 +1209,15 @@ fn sdiffLine(left: ?[]const u8, sep_in: u8, right: ?[]const u8, ckey: []const u8
 
 fn sdiffSetup() void {
     const w = o.width;
-    if (o.expand_tabs) {
-        sd_half = if (w >= 3) (w - 3) / 2 else 0;
-        sd_col2 = w - sd_half;
-    } else {
-        sd_col2 = o.tabsize * ((w + o.tabsize * 3 / 2 - 1) / (o.tabsize * 2));
-        const a = w -| sd_col2;
-        const b = sd_col2 -| 3;
-        sd_half = @min(a, b);
-    }
+    // the right half begins at a tab stop near the middle, three columns or more after the left one
+    const stop = if (o.expand_tabs) 1 else o.tabsize;
+    const middle = w / 2 + (stop + 3) / 2 + (w & (stop + 3) & 1);
+    sd_col2 = middle - middle % stop;
+    sd_half = @min(w -| sd_col2, sd_col2 -| 3);
+    if (sd_half == 0) sd_col2 = w;
 }
 
-fn printSdiff(hunks: []const Hunk, f0: *const File, f1: *const File) void {
+fn printSdiff(hunks: []const Hunk, f0: *File, f1: *File) void {
     sdiffSetup();
     var ia: usize = 0;
     var ib: usize = 0;
@@ -1141,13 +1225,13 @@ fn printSdiff(hunks: []const Hunk, f0: *const File, f1: *const File) void {
     // hunks that are ignorable (-B / -I) are shown as common lines
     const total = hunks.len;
     while (true) {
-        var next_l0 = f0.lines.len;
+        var next_l0 = f0.lines.count;
         while (k < total and hunkIgnorable(hunks[k], f0, f1)) k += 1;
         if (k < total) next_l0 = hunks[k].l0;
         // common lines
         while (ia < next_l0) : (ia += 1) {
             if (!o.suppress_common) {
-                if (o.left_column) sdiffLine(f0.lines[ia], '(', null, "", "") else sdiffLine(f0.lines[ia], ' ', f1.lines[ib], "", "");
+                if (o.left_column) sdiffLine(f0.line(ia), '(', null, "", "") else sdiffLine(f0.line(ia), ' ', if (ib < f1.lines.count) f1.line(ib) else null, "", "");
             }
             ib += 1;
         }
@@ -1155,10 +1239,10 @@ fn printSdiff(hunks: []const Hunk, f0: *const File, f1: *const File) void {
         const h = hunks[k];
         const common = @min(h.d, h.n);
         var j: usize = 0;
-        while (j < common) : (j += 1) sdiffLine(f0.lines[h.l0 + j], '|', f1.lines[h.l1 + j], "", "");
-        while (j < h.d) : (j += 1) sdiffLine(f0.lines[h.l0 + j], '<', null, "de", "31");
+        while (j < common) : (j += 1) sdiffLine(f0.line(h.l0 + j), '|', f1.line(h.l1 + j), "", "");
+        while (j < h.d) : (j += 1) sdiffLine(f0.line(h.l0 + j), '<', null, "de", "31");
         j = common;
-        while (j < h.n) : (j += 1) sdiffLine(null, '>', f1.lines[h.l1 + j], "ad", "32");
+        while (j < h.n) : (j += 1) sdiffLine(null, '>', f1.line(h.l1 + j), "ad", "32");
         ia = h.l0 + h.d;
         ib = h.l1 + h.n;
         k += 1;
@@ -1166,52 +1250,44 @@ fn printSdiff(hunks: []const Hunk, f0: *const File, f1: *const File) void {
 }
 
 // ---------------------------------------------------------------- comparing two buffers
-fn readAll(name: []const u8) ?[]const u8 {
-    var fd: i32 = 0;
-    if (!same(name, "-")) {
-        const rc = std.os.linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
-        if (!u.ok(rc)) {
-            u.errf("diff: {s}: {s}\n", .{ name, u.strerr(u.errno(rc)) });
-            return null;
-        }
-        fd = @intCast(rc);
-    }
-    defer if (fd != 0) {
-        _ = std.os.linux.close(fd);
-    };
-    return input.slurpFd(fd) catch {
-        u.errf("diff: {s}: {s}\n", .{ name, u.strerr(input.read_errno) });
-        return null;
-    };
+var in_memory: usize = 0; // the size of a file that is held as a whole
+fn looksBinary(t: *bulk.Text) bool {
+    return std.mem.indexOfScalar(u8, t.slice(0, @intCast(@min(t.size, 8192))), 0) != null;
+}
+fn unfinished(t: *bulk.Text) bool {
+    return t.size > 0 and t.slice(t.size - 1, 1)[0] != '\n';
 }
 
-fn looksBinary(data: []const u8) bool {
-    return std.mem.indexOfScalar(u8, data[0..@min(data.len, 8192)], 0) != null;
-}
-
-/// Compares two loaded files, printing the result. Returns 0 (same), 1 (differ).
+/// Compares two opened files, printing the result. Returns 0 (same), 1 (differ).
 fn compareBuffers(f0: *File, f1: *File, in_dir: bool) u8 {
     const nm0 = labels[0] orelse f0.name;
     const nm1 = labels[1] orelse f1.name;
-    const identical_bytes = same(f0.data, f1.data);
+    defer release(0);
+    const start = commonStart(&f0.lines.text, &f1.lines.text);
+    const identical_bytes = start.identical;
     if (identical_bytes and o.style != .sdiff) {
         if (o.report_same) u.outf("Files {s} and {s} are identical\n", .{ nm0, nm1 });
         return 0;
     }
-    if (!o.text and !identical_bytes and (looksBinary(f0.data) or looksBinary(f1.data))) {
+    if (!o.text and !identical_bytes and (looksBinary(&f0.lines.text) or looksBinary(&f1.lines.text))) {
         if (o.brief) u.outf("Files {s} and {s} differ\n", .{ nm0, nm1 }) else u.outf("Binary files {s} and {s} differ\n", .{ nm0, nm1 });
         return 1;
     }
-    f0.lines = splitLines(f0.data);
-    f1.lines = splitLines(f1.data);
-    classify(f0, f1);
+    if (o.brief and !identical_bytes and !anyNorm() and !o.ignore_blank_lines and ignore_res.items.len == 0) {
+        u.outf("Files {s} and {s} differ\n", .{ nm0, nm1 });
+        return 1;
+    }
+    f0.lines.index();
+    f1.lines.index();
     if (identical_bytes) {
         // -y prints every line even when the files are the same
         if (in_dir) u.outf("diff{s} {s} {s}\n", .{ switches, nm0, nm1 });
         printSdiff(&.{}, f0, f1);
         return 0;
     }
-    const hunks = computeHunks(f0, f1);
+    var list = computeHunks(f0, f1, start);
+    defer list.deinit();
+    const hunks = list.items;
     const ctx: usize = switch (o.style) {
         .context, .unified => o.context,
         else => 0,
@@ -1222,7 +1298,7 @@ fn compareBuffers(f0: *File, f1: *File, in_dir: bool) u8 {
         if (o.style == .ed and !o.brief) {
             var trouble = false;
             for ([2]*File{ f0, f1 }) |f| {
-                if (f.data.len > 0 and f.data[f.data.len - 1] != '\n') {
+                if (unfinished(&f.lines.text)) {
                     u.errf("diff: {s}: No newline at end of file\n\n", .{f.name});
                     trouble = true;
                 }
@@ -1243,7 +1319,7 @@ fn compareBuffers(f0: *File, f1: *File, in_dir: bool) u8 {
     var ed_trouble = false;
     if (o.style == .ed) {
         for ([2]*File{ f0, f1 }) |f| {
-            if (f.data.len > 0 and f.data[f.data.len - 1] != '\n') {
+            if (unfinished(&f.lines.text)) {
                 u.errf("diff: {s}: No newline at end of file\n\n", .{f.name});
                 ed_trouble = true;
             }
@@ -1287,7 +1363,7 @@ fn typeName(mode: u32) []const u8 {
 fn joinPath(dir: []const u8, name: []const u8) []const u8 {
     var d = dir;
     while (d.len > 0 and d[d.len - 1] == '/') d = d[0 .. d.len - 1];
-    return std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ d, name }) catch @panic("oom");
+    return u.allocPrint(u.alloc, "{s}/{s}", .{ d, name }) catch @panic("oom");
 }
 
 fn excluded(name: []const u8) bool {
@@ -1298,8 +1374,8 @@ fn excluded(name: []const u8) bool {
 /// Compares two named paths that are not both directories. `s0`/`s1` are their stat results (null: missing).
 fn compareFilePair(n0: []const u8, n1: []const u8, s0: ?u.Stat, s1: ?u.Stat, in_dir: bool) u8 {
     const both_epoch = !in_dir and (s0 == null or s1 == null);
-    var f0 = File{ .name = n0, .data = "", .st = s0, .missing = s0 == null, .epoch = both_epoch };
-    var f1 = File{ .name = n1, .data = "", .st = s1, .missing = s1 == null, .epoch = both_epoch };
+    var f0 = File{ .name = n0, .st = s0, .missing = s0 == null, .epoch = both_epoch };
+    var f1 = File{ .name = n1, .st = s1, .missing = s1 == null, .epoch = both_epoch };
     if (s0 == null and !(o.new_file or o.unidir)) {
         u.errf("diff: {s}: No such file or directory\n", .{n0});
         return 2;
@@ -1322,8 +1398,12 @@ fn compareFilePair(n0: []const u8, n1: []const u8, s0: ?u.Stat, s1: ?u.Stat, in_
         u.outf("File {s} is a directory while file {s} is a {s}\n", .{ n0, n1, "missing" });
         return 1;
     }
-    if (s0 != null) f0.data = readAll(n0) orelse return 2;
-    if (s1 != null) f1.data = readAll(n1) orelse return 2;
+    // the rest is for what belongs to each line
+    if (in_memory == 0) in_memory = bulk.budget() / 4;
+    defer f0.lines.deinit();
+    defer f1.lines.deinit();
+    if (s0 != null) f0.lines.text = bulk.Text.openNamed(n0, in_memory) orelse return 2;
+    if (s1 != null) f1.lines.text = bulk.Text.openNamed(n1, in_memory) orelse return 2;
     return compareBuffers(&f0, &f1, in_dir);
 }
 
@@ -1444,6 +1524,7 @@ const K_NOFOLLOW: u8 = 153;
 const K_IGNFN: u8 = 154;
 
 pub fn run(args: []const []const u8) u8 {
+    bulk.trouble = 2;
     o = Opts{};
     style_set = false;
     style_conflict = false;
@@ -1528,7 +1609,7 @@ pub fn run(args: []const []const u8) u8 {
             'C', K_CONTEXT => {
                 setStyle(.context);
                 if (it.val) |v| o.context = std.fmt.parseInt(usize, v, 10) catch {
-                    return usageErr(std.fmt.allocPrint(u.alloc, "invalid context length '{s}'", .{v}) catch "invalid context length");
+                    return usageErr(u.allocPrint(u.alloc, "invalid context length '{s}'", .{v}) catch "invalid context length");
                 };
             },
             'd' => o.minimal = true,
@@ -1558,7 +1639,7 @@ pub fn run(args: []const []const u8) u8 {
             'U', K_UNIFIED => {
                 setStyle(.unified);
                 if (it.val) |v| o.context = std.fmt.parseInt(usize, v, 10) catch {
-                    return usageErr(std.fmt.allocPrint(u.alloc, "invalid context length '{s}'", .{v}) catch "invalid context length");
+                    return usageErr(u.allocPrint(u.alloc, "invalid context length '{s}'", .{v}) catch "invalid context length");
                 };
             },
             'v' => {
@@ -1567,11 +1648,11 @@ pub fn run(args: []const []const u8) u8 {
             },
             'w' => o.ignore_all_space = true,
             'W' => o.width = std.fmt.parseInt(usize, it.val.?, 10) catch {
-                return usageErr(std.fmt.allocPrint(u.alloc, "invalid width '{s}'", .{it.val.?}) catch "invalid width");
+                return usageErr(u.allocPrint(u.alloc, "invalid width '{s}'", .{it.val.?}) catch "invalid width");
             },
             'x' => excludes.push(it.val.?),
             'X' => {
-                const data = readAll(it.val.?) orelse return 2;
+                const data = input.read(it.val.?, false) orelse return 2;
                 var ls = std.mem.splitScalar(u8, data, '\n');
                 while (ls.next()) |l| if (l.len > 0) excludes.push(l);
             },
@@ -1585,14 +1666,14 @@ pub fn run(args: []const []const u8) u8 {
             K_TO => to_file = it.val,
             K_TABSIZE => {
                 o.tabsize = std.fmt.parseInt(usize, it.val.?, 10) catch {
-                    return usageErr(std.fmt.allocPrint(u.alloc, "invalid tabsize '{s}'", .{it.val.?}) catch "invalid tabsize");
+                    return usageErr(u.allocPrint(u.alloc, "invalid tabsize '{s}'", .{it.val.?}) catch "invalid tabsize");
                 };
                 if (o.tabsize == 0) {
                     return usageErr("invalid tabsize '0'");
                 }
             },
             K_COLOR => color_mode = if (it.val) |v| (color.parse(v) orelse {
-                return usageErr(std.fmt.allocPrint(u.alloc, "invalid color '{s}'", .{v}) catch "invalid color");
+                return usageErr(u.allocPrint(u.alloc, "invalid color '{s}'", .{v}) catch "invalid color");
             }) else .auto,
             K_PALETTE => palette = it.val.?,
             K_HELP => {
@@ -1617,30 +1698,30 @@ pub fn run(args: []const []const u8) u8 {
     var ops = u.Vec([]const u8).init(u.alloc);
     ops.pushSlice(p.operands.items);
     if (from_file) |ff| {
-        if (ops.items.len == 0) return usageErr(std.fmt.allocPrint(u.alloc, "missing operand after '{s}'", .{if (args.len > 0) args[args.len - 1] else "diff"}) catch "missing operand");
+        if (ops.items.len == 0) return usageErr(u.allocPrint(u.alloc, "missing operand after '{s}'", .{if (args.len > 0) args[args.len - 1] else "diff"}) catch "missing operand");
         // diff --from-file=F operand...: compare F with every operand
         var status: u8 = 0;
         for (ops.items) |x| status = @max(status, compareTop(ff, x));
         return status;
     }
     if (to_file) |tf| {
-        if (ops.items.len == 0) return usageErr(std.fmt.allocPrint(u.alloc, "missing operand after '{s}'", .{if (args.len > 0) args[args.len - 1] else "diff"}) catch "missing operand");
+        if (ops.items.len == 0) return usageErr(u.allocPrint(u.alloc, "missing operand after '{s}'", .{if (args.len > 0) args[args.len - 1] else "diff"}) catch "missing operand");
         var status: u8 = 0;
         for (ops.items) |x| status = @max(status, compareTop(x, tf));
         return status;
     }
     if (ops.items.len < 2) {
         const last: []const u8 = if (ops.items.len == 1) ops.items[0] else if (args.len > 0 and p.operands.items.len == 0 and false) args[args.len - 1] else "diff";
-        return usageErr(std.fmt.allocPrint(u.alloc, "missing operand after '{s}'", .{last}) catch "missing operand");
+        return usageErr(u.allocPrint(u.alloc, "missing operand after '{s}'", .{last}) catch "missing operand");
     }
-    if (ops.items.len > 2) return usageErr(std.fmt.allocPrint(u.alloc, "extra operand '{s}'", .{ops.items[2]}) catch "extra operand");
+    if (ops.items.len > 2) return usageErr(u.allocPrint(u.alloc, "extra operand '{s}'", .{ops.items[2]}) catch "extra operand");
 
     // the "diff <switches> a b" header line echoes the command line without the two operands
     var sw = u.Vec(u8).init(u.alloc);
     var skip0 = true;
     var skip1 = true;
     var idx = args.len;
-    var keep = u.alloc.alloc(bool, args.len) catch @panic("oom");
+    var keep = u.alloc.alloc(bool, args.len) catch bulk.exhausted();
     @memset(keep, true);
     while (idx > 0) {
         idx -= 1;

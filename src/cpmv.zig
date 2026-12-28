@@ -79,8 +79,8 @@ fn confirm(ctx: *Ctx, comptime what: []const u8, path: []const u8) bool {
 
 fn joinPath(dir: []const u8, name: []const u8) []const u8 {
     if (dir.len == 0) return name;
-    if (std.mem.endsWith(u8, dir, "/")) return std.fmt.allocPrint(u.alloc, "{s}{s}", .{ dir, name }) catch name;
-    return std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ dir, name }) catch name;
+    if (std.mem.endsWith(u8, dir, "/")) return u.allocPrint(u.alloc, "{s}{s}", .{ dir, name }) catch name;
+    return u.allocPrint(u.alloc, "{s}/{s}", .{ dir, name }) catch name;
 }
 
 const baseName = @import("fileutil.zig").baseName;
@@ -110,7 +110,7 @@ fn parseBackup(v: []const u8) ?Backup {
 }
 
 fn numberedName(path: []const u8, n: u64) []const u8 {
-    return std.fmt.allocPrint(u.alloc, "{s}.~{d}~", .{ path, n }) catch path;
+    return u.allocPrint(u.alloc, "{s}.~{d}~", .{ path, n }) catch path;
 }
 
 fn backupPath(ctx: *Ctx, path: []const u8) ?[]const u8 {
@@ -123,7 +123,7 @@ fn backupPath(ctx: *Ctx, path: []const u8) ?[]const u8 {
     if (kind == .numbered or kind == .existing) {
         var ents = u.Vec(u.DirEnt).init(u.alloc);
         if (u.listDir(dir, &ents)) {
-            const prefix = std.fmt.allocPrint(u.alloc, "{s}.~", .{base}) catch return null;
+            const prefix = u.allocPrint(u.alloc, "{s}.~", .{base}) catch return null;
             for (ents.items) |e| {
                 const nm: []const u8 = e.name;
                 if (std.mem.startsWith(u8, nm, prefix) and std.mem.endsWith(u8, nm, "~") and nm.len > prefix.len + 1) {
@@ -138,7 +138,7 @@ fn backupPath(ctx: *Ctx, path: []const u8) ?[]const u8 {
         if (kind == .existing) kind = if (have_numbered) .numbered else .simple;
     }
     if (kind == .numbered) return numberedName(path, maxn + 1);
-    return std.fmt.allocPrint(u.alloc, "{s}{s}", .{ path, ctx.suffix }) catch null;
+    return u.allocPrint(u.alloc, "{s}{s}", .{ path, ctx.suffix }) catch null;
 }
 
 // ---------- file data ----------
@@ -173,7 +173,7 @@ fn copyData(ctx: *Ctx, src_fd: i32, dst_fd: i32, st: u.Stat, dst_regular: bool) 
                     pending_hole += n;
                 } else {
                     if (pending_hole > 0) {
-                        _ = linux.syscall3(.lseek, @as(usize, @intCast(dst_fd)), @intCast(pending_hole), 1);
+                        _ = u.seek(dst_fd, @intCast(pending_hole), 1);
                         pending_hole = 0;
                     }
                     if (!(u.File{ .fd = dst_fd }).write(blk)) return false;
@@ -184,8 +184,8 @@ fn copyData(ctx: *Ctx, src_fd: i32, dst_fd: i32, st: u.Stat, dst_regular: bool) 
         total += r;
     }
     if (sparse and pending_hole > 0) {
-        _ = linux.syscall3(.lseek, @as(usize, @intCast(dst_fd)), @intCast(pending_hole), 1);
-        _ = linux.syscall2(.ftruncate, @as(usize, @intCast(dst_fd)), @intCast(total));
+        _ = u.seek(dst_fd, @intCast(pending_hole), 1);
+        _ = u.truncate(dst_fd, total);
     }
     return true;
 }
@@ -391,7 +391,7 @@ fn copyTop(ctx: *Ctx, src: []const u8, dst: []const u8, top: bool, from_dir_dev:
     }
 
     // regular file (or special file copied by contents)
-    const sfd_rc = linux.open(u.zstr(src), .{ .ACCMODE = .RDONLY, .NOCTTY = true }, 0);
+    const sfd_rc = u.open(u.zstr(src), .{ .ACCMODE = .RDONLY, .NOCTTY = true }, 0);
     if (!u.ok(sfd_rc)) {
         err(ctx, "cannot open '{s}' for reading: {s}", .{ src, esc(u.errno(sfd_rc)) });
         return false;
@@ -403,16 +403,16 @@ fn copyTop(ctx: *Ctx, src: []const u8, dst: []const u8, top: bool, from_dir_dev:
 
     const mode_bits: u32 = (st.mode & 0o777) & ~ctx.umask_v;
     var created = false;
-    var dfd_rc = linux.open(u.zstr(dst), .{ .ACCMODE = .WRONLY, .TRUNC = true, .NOCTTY = true }, 0);
+    var dfd_rc = u.open(u.zstr(dst), .{ .ACCMODE = .WRONLY, .TRUNC = true, .NOCTTY = true }, 0);
     if (!u.ok(dfd_rc)) {
         const en = u.errno(dfd_rc);
         if (en == .NOENT) {
             const cmode: u32 = if (ctx.p_mode) (st.mode & 0o777) & ~@as(u32, 0) else mode_bits;
-            dfd_rc = linux.open(u.zstr(dst), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOCTTY = true }, cmode);
+            dfd_rc = u.open(u.zstr(dst), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOCTTY = true }, cmode);
             created = true;
         } else if (ctx.force and (en == .ACCES or en == .PERM or en == .TXTBSY or en == .ISDIR)) {
             if (!removeDestFile(ctx, dst)) return false;
-            dfd_rc = linux.open(u.zstr(dst), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOCTTY = true }, mode_bits);
+            dfd_rc = u.open(u.zstr(dst), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOCTTY = true }, mode_bits);
             created = true;
         }
     }
@@ -1046,7 +1046,7 @@ fn absPath(a: std.mem.Allocator, p: []const u8) []const u8 {
     if (p.len == 0 or p[0] != '/') {
         const rc = linux.getcwd(&buf, buf.len);
         const cwd = if (u.ok(rc)) std.mem.sliceTo(&buf, 0) else "/";
-        full = std.fmt.allocPrint(a, "{s}/{s}", .{ cwd, p }) catch p;
+        full = u.allocPrint(a, "{s}/{s}", .{ cwd, p }) catch p;
     }
     var parts = u.Vec([]const u8).init(a);
     var it = std.mem.splitScalar(u8, full, '/');

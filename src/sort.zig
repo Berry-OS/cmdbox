@@ -8,6 +8,7 @@ const u = @import("util.zig");
 const g = @import("getopt.zig");
 const input = @import("input.zig");
 const mem = @import("memops.zig");
+const bulk = @import("bulk.zig");
 const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
     @cInclude("stdlib.h");
@@ -136,7 +137,7 @@ var scratch: [2][]u8 = .{ &.{}, &.{} };
 fn scratchFor(slot: usize, n: usize) []u8 {
     if (scratch[slot].len < n) {
         if (scratch[slot].len > 0) u.alloc.free(scratch[slot]);
-        scratch[slot] = u.alloc.alloc(u8, @max(n, 256, scratch[slot].len * 2)) catch @panic("oom");
+        scratch[slot] = u.alloc.alloc(u8, @max(n, 256, scratch[slot].len *| 2)) catch @panic("oom");
     }
     return scratch[slot];
 }
@@ -439,6 +440,313 @@ fn compareFrom(ctx: Context, skip: usize, a: []const u8, b: []const u8, fallback
     return if (ctx.flags.reverse) order.invert() else order;
 }
 
+// ---------- input that does not fit into memory: sorted runs in a temporary file, then merged ----------
+/// Memory per line besides its text: a Line, and half of one while sorting.
+const line_cost = 3 * @sizeOf(Line) / 2;
+
+fn openInput(name: []const u8) i32 {
+    if (u.same(name, "-")) return 0;
+    const rc = u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
+    if (!u.ok(rc)) bulk.fatal("cannot read: {s}: {s}", .{ name, u.strerr(u.errno(rc)) });
+    return @intCast(rc);
+}
+fn failedRead(name: []const u8, e: linux.E) noreturn {
+    bulk.fatal("read failed: {s}: {s}", .{ name, u.strerr(e) });
+}
+
+/// Where sorted lines go.
+const Out = struct {
+    fd: i32,
+    name: ?[]const u8 = null, // for messages; null: temporary
+    unique: bool,
+    ctx: Context,
+    buf: u.Vec(u8),
+    total: u64 = 0,
+    any: bool = false,
+    previous: u.Vec(u8),
+
+    fn init(fd: i32, name: ?[]const u8, ctx: Context) Out {
+        var o = Out{ .fd = fd, .name = name, .unique = ctx.unique, .ctx = ctx, .buf = .init(u.alloc), .previous = .init(u.alloc) };
+        o.buf.reserve(1 << 16);
+        return o;
+    }
+    fn put(self: *Out, line: []const u8) void {
+        if (self.unique) {
+            if (self.any and compare(self.ctx, self.previous.items, line, false) == .eq) return;
+            self.any = true;
+            self.previous.items.len = 0;
+            self.previous.pushSlice(line);
+        }
+        if (self.buf.items.len + line.len >= 1 << 16) {
+            self.flush();
+            if (line.len >= 1 << 16) self.write(line) else self.buf.pushSlice(line);
+        } else self.buf.pushSlice(line);
+        self.buf.push(Line.delim);
+    }
+    fn write(self: *Out, data: []const u8) void {
+        var n: usize = 0;
+        while (n < data.len) {
+            const rc = linux.write(self.fd, data.ptr + n, data.len - n);
+            if (u.errno(rc) == .INTR) continue;
+            if (!u.ok(rc)) bulk.fatal("write failed: {s}: {s}", .{ self.name orelse "temporary file", u.strerr(u.errno(rc)) });
+            n += rc;
+        }
+        self.total += data.len;
+    }
+    fn flush(self: *Out) void {
+        self.write(self.buf.items);
+        self.buf.items.len = 0;
+    }
+};
+
+const Run = struct { at: u64, end: u64 };
+/// Temporary storage for runs; the file appears with the first one.
+const Runs = struct {
+    dir: ?[]const u8,
+    ctx: Context,
+    limit: usize,
+    fan: usize, // how many are merged at a time
+    out: ?Out = null,
+    list: u.Vec(Run),
+
+    fn begin(self: *Runs) *Out {
+        if (self.out == null) self.out = .init(bulk.tempFile(self.dir), null, self.ctx);
+        self.list.push(.{ .at = self.out.?.total, .end = 0 });
+        self.out.?.any = false;
+        return &self.out.?;
+    }
+    fn end(self: *Runs) void {
+        self.out.?.flush();
+        self.list.items[self.list.items.len - 1].end = self.out.?.total;
+    }
+    fn merge(self: *Runs, dest: *Out) void {
+        var from: usize = 0;
+        while (self.list.items.len - from > self.fan) {
+            // one round, in groups of neighbours: equal lines stay in order
+            const n = self.list.items.len;
+            while (from < n) {
+                const k = @min(self.fan, n - from);
+                const to = self.begin();
+                self.mergeSome(self.list.items[from..][0..k], to);
+                self.end();
+                from += k;
+            }
+        }
+        self.mergeSome(self.list.items[from..], dest);
+    }
+    fn mergeSome(self: *Runs, runs: []const Run, dest: *Out) void {
+        const streams = u.alloc.alloc(Stream, runs.len) catch bulk.exhausted();
+        defer u.alloc.free(streams);
+        for (streams, runs) |*st, x| st.* = .{ .fd = self.out.?.fd, .name = "temporary file", .at = x.at, .left = x.end - x.at };
+        mergeStreams(self.ctx, streams, dest, self.limit);
+    }
+};
+
+/// The lines of one sorted input.
+const Stream = struct {
+    fd: i32,
+    name: []const u8,
+    at: u64 = 0,
+    left: ?u64 = null, // of a run in the temporary file; null: a file of its own, to be closed
+    buf: []u8 = &.{},
+    lo: usize = 0,
+    hi: usize = 0,
+    eof: bool = false,
+    line: []const u8 = "",
+    head: Line = undefined,
+
+    /// `line` and `head` are valid until the next call.
+    fn next(self: *Stream, ctx: Context) bool {
+        var from = self.lo;
+        while (true) {
+            if (std.mem.indexOfScalarPos(u8, self.buf[0..self.hi], from, Line.delim)) |k| {
+                self.line = self.buf[self.lo..k];
+                self.head = .init(self.line, ctx);
+                self.lo = k + 1;
+                return true;
+            }
+            if (self.eof) {
+                u.alloc.free(self.buf);
+                self.buf = &.{};
+                return false;
+            }
+            const have = self.hi - self.lo;
+            u.move(u8, self.buf, self.buf[self.lo..self.hi]);
+            self.lo = 0;
+            self.hi = have;
+            from = have;
+            if (have + 1 >= self.buf.len) self.buf = u.alloc.realloc(self.buf, self.buf.len *| 2) catch bulk.exhausted();
+            var room = self.buf[have .. self.buf.len - 1];
+            if (self.left) |x| room = room[0..@intCast(@min(room.len, x))];
+            const rc = if (self.left == null) linux.read(self.fd, room.ptr, room.len) else linux.pread(self.fd, room.ptr, room.len, @intCast(self.at));
+            if (u.errno(rc) == .INTR) continue;
+            if (!u.ok(rc)) failedRead(self.name, u.errno(rc));
+            self.at += rc;
+            self.hi += rc;
+            if (self.left) |*x| x.* -= rc;
+            if (rc == 0) {
+                self.eof = true;
+                if (self.left == null and self.fd != 0) _ = linux.close(self.fd);
+                if (have > 0) { // the last line without an end
+                    self.buf[have] = Line.delim;
+                    self.hi += 1;
+                }
+            }
+        }
+    }
+};
+
+/// Of equal lines the one of the earlier stream comes first.
+fn mergeStreams(ctx: Context, streams: []Stream, dest: *Out, limit: usize) void {
+    const Heap = struct {
+        s: []Stream,
+        h: []u32,
+        n: usize = 0,
+        ctx: Context,
+        fn before(self: *@This(), a: u32, b: u32) bool {
+            return if (a < b) !lessLine(self.ctx, self.s[b].head, self.s[a].head) else lessLine(self.ctx, self.s[a].head, self.s[b].head);
+        }
+        fn sink(self: *@This(), from: usize) void {
+            var i = from;
+            const x = self.h[i];
+            while (true) {
+                var k = 2 * i + 1;
+                if (k >= self.n) break;
+                if (k + 1 < self.n and self.before(self.h[k + 1], self.h[k])) k += 1;
+                if (self.before(x, self.h[k])) break;
+                self.h[i] = self.h[k];
+                i = k;
+            }
+            self.h[i] = x;
+        }
+    };
+    var heap = Heap{ .s = streams, .h = u.alloc.alloc(u32, streams.len) catch bulk.exhausted(), .ctx = ctx };
+    defer u.alloc.free(heap.h);
+    const each = std.math.clamp(limit / (streams.len + 1), 16 << 10, 1 << 20);
+    for (streams, 0..) |*s, i| {
+        s.buf = u.alloc.alloc(u8, each) catch bulk.exhausted();
+        if (s.next(ctx)) {
+            heap.h[heap.n] = @intCast(i);
+            heap.n += 1;
+        }
+    }
+    var i = heap.n / 2;
+    while (i > 0) {
+        i -= 1;
+        heap.sink(i);
+    }
+    while (heap.n > 0) {
+        const s = &streams[heap.h[0]];
+        dest.put(s.line);
+        if (!s.next(ctx)) {
+            heap.n -= 1;
+            heap.h[0] = heap.h[heap.n];
+        }
+        if (heap.n > 1) heap.sink(0);
+    }
+}
+
+/// Reads the files one after the other into a buffer of limited size.
+const Loader = struct {
+    files: []const []const u8,
+    limit: usize,
+    fd: ?i32 = null,
+    buf: []u8 = &.{},
+    len: usize = 0,
+    lines: usize = 0, // complete ones in the buffer
+
+    /// False: there is more, and it does not fit.
+    fn load(self: *Loader) bool {
+        while (true) {
+            if (self.lines > 0 and self.len +| self.lines *| line_cost >= self.limit) return false;
+            const fd = self.fd orelse f: {
+                if (self.files.len == 0) return true;
+                const fd = openInput(self.files[0]);
+                self.fd = fd;
+                if (u.statFd(fd)) |st| if (st.mode & linux.S.IFMT == linux.S.IFREG and st.size > 0) {
+                    const want: usize = @intCast(@min(st.size +| self.len +| 2, self.limit));
+                    if (want > self.buf.len) _ = self.grow(want);
+                };
+                break :f fd;
+            };
+            if (self.buf.len - self.len < 2) { // one for a missing line end
+                const twice = @max(self.buf.len *| 2, 1 << 16);
+                if (!(self.buf.len < self.limit and self.grow(bulk.larger(self.buf.len, self.limit))) and !self.grow(twice)) {
+                    if (self.lines > 0) return false;
+                    bulk.exhausted();
+                }
+            }
+            const rc = linux.read(fd, self.buf.ptr + self.len, @min(self.buf.len - self.len - 1, 256 << 10));
+            if (u.errno(rc) == .INTR) continue;
+            if (!u.ok(rc)) failedRead(self.files[0], u.errno(rc));
+            self.lines += mem.count(self.buf[self.len..][0..rc], Line.delim);
+            self.len += rc;
+            if (rc > 0) continue;
+            if (self.len > 0 and self.buf[self.len - 1] != Line.delim) {
+                self.buf[self.len] = Line.delim;
+                self.len += 1;
+                self.lines += 1;
+            }
+            if (fd != 0) _ = linux.close(fd);
+            self.fd = null;
+            self.files = self.files[1..];
+        }
+    }
+    fn grow(self: *Loader, size: usize) bool {
+        self.buf = u.alloc.realloc(self.buf, size) catch return false;
+        return true;
+    }
+    /// The complete lines, sorted.
+    fn sorted(self: *Loader, lines: *u.Vec(Line), ctx: Context) []Line {
+        lines.items.len = 0;
+        if (lines.cap < self.lines) { // growing would keep the old block
+            lines.deinit();
+            lines.* = .init(u.alloc);
+            lines.reserveExact(self.lines + self.lines / 8);
+        }
+        var start: usize = 0;
+        for (0..self.lines) |_| {
+            const at = std.mem.indexOfScalarPos(u8, self.buf[0..self.len], start, Line.delim).?;
+            lines.push(.init(self.buf[start..at], ctx));
+            start = at + 1;
+        }
+        u.sort(Line, lines.items, ctx, lessLine);
+        return lines.items;
+    }
+    /// Forget the complete lines.
+    fn drop(self: *Loader) void {
+        const rest = if (std.mem.lastIndexOfScalar(u8, self.buf[0..self.len], Line.delim)) |k| self.buf[k + 1 .. self.len] else return;
+        u.move(u8, self.buf, rest);
+        self.len = rest.len;
+        self.lines = 0;
+    }
+};
+
+fn openOutput(name: ?[]const u8, ctx: Context) Out {
+    const n = name orelse return .init(1, "standard output", ctx);
+    const rc = u.open(u.zstr(n), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666);
+    if (!u.ok(rc)) bulk.fatal("open failed: {s}: {s}", .{ n, u.strerr(u.errno(rc)) });
+    return .init(@intCast(rc), n, ctx);
+}
+
+/// SIZE of -S: KiB unless there is a unit; % is of the physical memory.
+fn parseSize(text: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+    const n = std.fmt.parseInt(u64, text[0..i], 10) catch return null;
+    const unit: u8 = if (i == text.len) 'K' else if (i + 1 == text.len) text[i] else return null;
+    const bytes = switch (unit) {
+        'b' => n,
+        '%' => p: {
+            var si: linux.Sysinfo = undefined;
+            _ = linux.sysinfo(&si);
+            break :p @as(u64, si.totalram) * si.mem_unit / 100 *| n;
+        },
+        else => if (std.mem.indexOfScalar(u8, "KMGTPE", if (unit == 'k') 'K' else unit)) |p| n *| (@as(u64, 1024) << @intCast(10 * p)) else return null,
+    };
+    return @intCast(std.math.clamp(bytes, 64 << 10, if (@sizeOf(usize) == 4) 1 << 30 else 1 << 50));
+}
+
 pub fn run(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
         .{ .name = "ignore-leading-blanks", .key = 'b' },
@@ -453,7 +761,8 @@ pub fn run(args: []const []const u8) u8 {
         .{ .name = "reverse", .key = 'r' },
         .{ .name = "version-sort", .key = 'V' },
         .{ .name = "sort", .key = 130, .arg = .req },
-        .{ .name = "check", .key = 'c', .arg = .opt },
+        .{ .name = "check", .key = 137, .arg = .opt },
+        .{ .key = 'c' },
         .{ .key = 'C' },
         .{ .name = "merge", .key = 'm' },
         .{ .name = "output", .key = 'o', .arg = .req },
@@ -479,6 +788,10 @@ pub fn run(args: []const []const u8) u8 {
     var rec_delim: u8 = '\n';
     var check: u8 = 0;
     var merge = false; // 'c' diagnose, 'C' quiet
+    var size: ?usize = null;
+    var temp_dir: ?[]const u8 = null;
+    var batch: usize = 512;
+    bulk.trouble = 2;
     var files0: ?[]const u8 = null;
     var random_source: ?[]const u8 = null;
     var p = g.Parser.init("sort", args, &opts);
@@ -498,7 +811,7 @@ pub fn run(args: []const []const u8) u8 {
                     return 2;
                 }
             },
-            'c' => {
+            'c', 137 => {
                 if (it.val) |v| {
                     if (std.mem.eql(u8, v, "quiet") or std.mem.eql(u8, v, "silent")) check = 'C' else if (std.mem.eql(u8, v, "diagnose-first")) check = 'c' else {
                         u.errf("sort: invalid argument '{s}' for '--check'\n", .{v});
@@ -508,7 +821,19 @@ pub fn run(args: []const []const u8) u8 {
             },
             'C' => check = 'C',
             'm' => merge = true,
-            'S', 'T', 131, 132, 133, 134 => {},
+            'S' => size = parseSize(it.val.?) orelse {
+                u.errf("sort: invalid -S argument '{s}'\n", .{it.val.?});
+                return 2;
+            },
+            'T' => temp_dir = temp_dir orelse it.val.?,
+            132 => {
+                batch = std.fmt.parseInt(usize, it.val.?, 10) catch 0;
+                if (batch < 2) {
+                    u.errf("sort: invalid --batch-size argument '{s}'\nsort: minimum --batch-size argument is '2'\n", .{it.val.?});
+                    return 2;
+                }
+            },
+            131, 133, 134 => {},
             'o' => output = it.val,
             's' => ctx.stable = true,
             't' => {
@@ -529,7 +854,7 @@ pub fn run(args: []const []const u8) u8 {
             135 => files0 = it.val,
             136 => random_source = it.val,
             200 => {
-                u.out("Usage: sort [OPTION]... [FILE]...\nWrite sorted concatenation of all FILE(s) to standard output.\n");
+                u.out("Usage: sort [OPTION]... [FILE]...\nWrite sorted concatenation of all FILE(s) to standard output.\n\n  -S, --buffer-size=SIZE         memory to use (a quarter of what is available)\n  -T, --temporary-directory=DIR  for what does not fit into it ($TMPDIR or /tmp)\n");
                 return 0;
             },
             201 => {
@@ -559,98 +884,76 @@ pub fn run(args: []const []const u8) u8 {
     if (files.items.len == 0) files.push("-");
     Line.delim = rec_delim;
     Line.keyed = keys.items.len > 0;
-    var lines = u.Vec(Line).init(u.alloc);
-    var file_ends = u.Vec(usize).init(u.alloc);
-    var status: u8 = 0;
-    for (files.items) |name| {
-        var data: []u8 = undefined;
-        if (std.mem.eql(u8, name, "-")) {
-            data = input.readFd(0) orelse {
-                u.err("sort: read failed: -: Input/output error\n");
-                return 2;
-            };
-        } else {
-            const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
-            if (!u.ok(rc)) {
-                u.errf("sort: cannot read: {s}: {s}\n", .{ name, u.strerr(u.errno(rc)) });
-                return 2;
-            }
-            const d = input.readFd(@intCast(rc));
-            _ = linux.close(@intCast(rc));
-            data = d orelse {
-                u.errf("sort: read failed: {s}: Is a directory\n", .{name});
-                return 2;
-            };
-        }
-        if ((Line.keyed or data.len >= Line.far) and data.len > 0 and data[data.len - 1] != rec_delim) {
-            // Line.text() has to search for the end of the last line
-            data = u.alloc.realloc(data, data.len + 1) catch @panic("oom");
-            data.len -= 1;
-            data.ptr[data.len] = rec_delim;
-        }
-        lines.reserveExact(mem.count(data, rec_delim) + 1);
-        var start: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, data, start, rec_delim)) |at| {
-            lines.push(.init(data[start..at], ctx));
-            start = at + 1;
-        }
-        if (start < data.len) lines.push(.init(data[start..], ctx));
-        file_ends.push(lines.items.len);
-    }
     if (check != 0) {
-        var idx: usize = 1;
-        while (idx < lines.items.len) : (idx += 1) {
-            const order = compare(ctx, lines.items[idx - 1].text(), lines.items[idx].text(), true);
-            if (order == .gt or (ctx.unique and order == .eq)) {
-                if (check == 'c') u.errf("sort: {s}:{d}: disorder: {s}\n", .{ if (files.items.len > 0) files.items[0] else "-", idx + 1, lines.items[idx].text() });
-                return 1;
+        if (files.items.len > 1) {
+            u.errf("sort: extra operand '{s}' not allowed with -{c}\n", .{ files.items[1], check });
+            return 2;
+        }
+        const name = files.items[0];
+        var in = Stream{ .fd = openInput(name), .name = name, .buf = u.alloc.alloc(u8, 1 << 17) catch bulk.exhausted() };
+        var previous = u.Vec(u8).init(u.alloc);
+        var n: u64 = 0;
+        while (in.next(ctx)) {
+            n += 1;
+            if (n > 1) {
+                const order = compare(ctx, previous.items, in.line, true);
+                if (order == .gt or (ctx.unique and order == .eq)) {
+                    if (check == 'c') u.errf("sort: {s}:{d}: disorder: {s}\n", .{ name, n, in.line });
+                    return 1;
+                }
             }
+            previous.items.len = 0;
+            previous.pushSlice(in.line);
         }
         return 0;
     }
+    const limit = size orelse bulk.budget();
+    var runs = Runs{ .dir = temp_dir, .ctx = ctx, .limit = limit, .fan = @min(batch, std.math.clamp(limit / (16 << 10), 16, 512)), .list = .init(u.alloc) };
+    var dest: Out = undefined;
     if (merge) {
-        // -m: k-way merge of inputs that are assumed to be sorted already; ties go to the earlier file
-        const nf = file_ends.items.len;
-        const pos = u.alloc.alloc(usize, nf) catch return 2;
-        for (pos, 0..) |*pp, k| pp.* = if (k == 0) 0 else file_ends.items[k - 1];
-        var merged = u.Vec(Line).init(u.alloc);
-        merged.reserveExact(lines.items.len);
+        // the inputs are sorted already
+        const target = if (output) |o| u.stat(o, true) else null;
+        var direct = files.items.len <= runs.fan;
+        if (target) |t| for (files.items) |name| {
+            const st = (if (u.same(name, "-")) u.statFd(0) else u.stat(name, true)) orelse continue;
+            if (st.ino == t.ino and st.dev == t.dev) direct = false; // it would be overwritten while it is read
+        };
+        const streams = u.alloc.alloc(Stream, @min(runs.fan, files.items.len)) catch bulk.exhausted();
+        var from: usize = 0;
+        while (from < files.items.len) {
+            const some = files.items[from..][0..@min(streams.len, files.items.len - from)];
+            for (some, streams[0..some.len]) |name, *st| st.* = .{ .fd = openInput(name), .name = name };
+            if (direct) dest = openOutput(output, ctx);
+            mergeStreams(ctx, streams[0..some.len], if (direct) &dest else runs.begin(), limit);
+            if (!direct) runs.end();
+            from += some.len;
+        }
+        if (!direct) {
+            dest = openOutput(output, ctx);
+            runs.merge(&dest);
+        }
+    } else {
+        var in = Loader{ .files = files.items, .limit = limit };
+        var lines = u.Vec(Line).init(u.alloc);
         while (true) {
-            var best: ?usize = null;
-            for (0..nf) |k| {
-                if (pos[k] >= file_ends.items[k]) continue;
-                if (best == null or lessLine(ctx, lines.items[pos[k]], lines.items[pos[best.?]])) best = k;
-            }
-            const bi = best orelse break;
-            merged.push(lines.items[pos[bi]]);
-            pos[bi] += 1;
-        }
-        lines = merged;
-    } else u.sort(Line, lines.items, ctx, lessLine);
-    var dest_fd: i32 = 1;
-    if (output) |name| {
-        const rc = linux.open(u.zstr(name), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666);
-        if (!u.ok(rc)) {
-            u.errf("sort: open failed: {s}: {s}\n", .{ name, u.strerr(u.errno(rc)) });
-            return 2;
-        }
-        dest_fd = @intCast(rc);
-    }
-    var out = u.Vec(u8).init(u.alloc);
-    out.reserve(1 << 16);
-    var previous: ?[]const u8 = null;
-    for (lines.items) |entry| {
-        const line = entry.text();
-        if (ctx.unique and previous != null and compare(ctx, previous.?, line, false) == .eq) continue;
-        out.pushSlice(line);
-        out.push(rec_delim);
-        previous = line;
-        if (out.items.len > 1 << 16) {
-            if (!(u.File{ .fd = dest_fd }).write(out.items)) status = 2;
-            out.items.len = 0;
+            const all = in.load();
+            const part = in.sorted(&lines, ctx);
+            const direct = all and runs.out == null;
+            if (direct) dest = openOutput(output, ctx);
+            const to = if (direct) &dest else runs.begin();
+            for (part) |line| to.put(line.text());
+            if (direct) break;
+            runs.end();
+            in.drop();
+            if (!all) continue;
+            lines.deinit();
+            u.alloc.free(in.buf);
+            dest = openOutput(output, ctx);
+            runs.merge(&dest);
+            break;
         }
     }
-    if (!(u.File{ .fd = dest_fd }).write(out.items)) status = 2;
-    if (dest_fd != 1) _ = linux.close(dest_fd);
-    return status;
+    dest.flush();
+    if (dest.fd != 1) _ = linux.close(dest.fd);
+    return 0;
 }

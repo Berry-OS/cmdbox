@@ -7,12 +7,23 @@
 // util.zig - shared helpers for cmdbox applets (Linux syscalls and static musl allocator)
 const std = @import("std");
 const linux = std.os.linux;
+const formatting = @import("fmt.zig");
+pub const bufPrint = formatting.bufPrint;
+pub const allocPrint = formatting.allocPrint;
+pub const print = formatting.print;
 
 pub const alloc = std.heap.c_allocator; // musl malloc packs small command allocations
 pub const PATH_MAX = 4096;
+/// To be written where zeros are needed; it takes no room in the binary.
+pub var zeros: [64 * 1024]u8 = @splat(0);
 
 /// name of the running applet (for diagnostics)
 pub var applet_name: []const u8 = "cmdbox";
+
+/// Copy to the front of `dest`; the two may overlap. (The loops of std go item by item.)
+pub inline fn move(comptime T: type, dest: []T, src: []const T) void {
+    @memmove(dest[0..src.len], src);
+}
 
 // ---------- output ----------
 var pbuf: [8192]u8 = undefined;
@@ -22,8 +33,12 @@ var pbuf: [8192]u8 = undefined;
 var obuf: [64 * 1024]u8 = undefined;
 var olen: usize = 0;
 pub var buffered = false;
+/// Where output goes in place of fd 1 and 2, in a worker process.
+pub var sink: ?*const fn ([]const u8) void = null;
+pub var err_sink: ?*const fn ([]const u8) void = null;
 
 fn rawWrite(s: []const u8) void {
+    if (sink) |f| return f(s);
     var n: usize = 0;
     while (n < s.len) {
         const rc = linux.write(1, s.ptr + n, s.len - n);
@@ -73,14 +88,14 @@ pub fn out(s: []const u8) void {
     olen += s.len;
 }
 
-pub fn outf(comptime fmt: []const u8, args: anytype) void {
-    const s = std.fmt.bufPrint(&pbuf, fmt, args) catch return;
-    out(s);
+pub inline fn outf(comptime fmt: []const u8, args: anytype) void {
+    out(bufPrint(&pbuf, fmt, args) catch return);
 }
 
 // ---------- stderr ----------
 pub fn err(s: []const u8) void {
     flush(); // keep stdout/stderr ordering when stdout is buffered
+    if (err_sink) |f| return f(s);
     _ = linux.write(2, s.ptr, s.len);
 }
 
@@ -92,10 +107,8 @@ pub fn setProcName(name: []const u8) void {
     _ = linux.prctl(15, @intFromPtr(&buf), 0, 0, 0); // PR_SET_NAME
 }
 
-pub fn errf(comptime fmt: []const u8, args: anytype) void {
-    var b: [2048]u8 = undefined;
-    const s = std.fmt.bufPrint(&b, fmt, args) catch return;
-    err(s);
+pub inline fn errf(comptime fmt: []const u8, args: anytype) void {
+    formatting.withText(fmt, args, err);
 }
 
 // ---------- syscall errno ----------
@@ -182,6 +195,7 @@ pub const PathZ = struct {
 pub fn sort(comptime T: type, items: []T, ctx: anytype, comptime less: fn (@TypeOf(ctx), T, T) bool) void {
     const S = struct {
         fn go(a: []T, tmp: []T, cx: @TypeOf(ctx)) void {
+            if (a.len < 2) return;
             if (a.len <= 8) {
                 for (1..a.len) |i| {
                     const x = a[i];
@@ -249,9 +263,9 @@ pub fn Vec(comptime T: type) type {
         /// Switch to a bigger buffer; returns the old one, which the caller frees.
         noinline fn move(self: *Self, extra: usize) []T {
             @branchHint(.cold);
-            const need = self.items.len + extra;
-            var nc = if (self.cap == 0) 16 else self.cap * 2;
-            while (nc < need) nc *= 2;
+            const need = self.items.len +| extra;
+            var nc = if (self.cap == 0) 16 else self.cap *| 2;
+            while (nc < need) nc *|= 2;
             const nb = self.a.alloc(T, nc) catch @panic("oom");
             @memcpy(nb[0..self.items.len], self.items);
             const old = self.items.ptr[0..self.cap];
@@ -261,7 +275,7 @@ pub fn Vec(comptime T: type) type {
         }
         /// grow to exactly `extra` more elements (no power-of-two rounding)
         pub fn reserveExact(self: *Self, extra: usize) void {
-            const need = self.items.len + extra;
+            const need = self.items.len +| extra;
             if (need <= self.cap) return;
             const nb = self.a.alloc(T, need) catch @panic("oom");
             @memcpy(nb[0..self.items.len], self.items);
@@ -379,13 +393,33 @@ pub fn dirname(path: []const u8) []const u8 {
 }
 
 // ---------- file io ----------
+/// open(2) that takes files of 2 GiB and more on 32-bit targets too: without this flag the
+/// kernel refuses to open them there, and to let others grow that large.
+pub fn open(path: [*:0]const u8, flags: linux.O, mode: linux.mode_t) usize {
+    return linux.open(path, large(flags), mode);
+}
+pub fn openat(dir: i32, path: [*:0]const u8, flags: linux.O, mode: linux.mode_t) usize {
+    return linux.openat(dir, path, large(flags), mode);
+}
+fn large(flags: linux.O) linux.O {
+    var f = flags;
+    if (@sizeOf(usize) == 4) f.LARGEFILE = true;
+    return f;
+}
+/// ioctl for the size of a block device in bytes, a u64; the number has the size of size_t in it.
+pub const BLKGETSIZE64: u32 = if (@sizeOf(usize) == 4) 0x80041272 else 0x80081272;
+/// ftruncate(2) with a 64-bit length everywhere.
+pub fn truncate(fd: i32, len: u64) usize {
+    return linux.ftruncate(fd, std.math.cast(i64, len) orelse std.math.maxInt(i64));
+}
+
 pub const File = struct {
     fd: std.posix.fd_t,
 
     pub fn open(path: []const u8, flags: std.posix.O, mode: u32) ?File {
         var z = PathZ{};
         defer z.deinit();
-        const fd = std.posix.openatZ(std.posix.AT.FDCWD, z.set(path), flags, @intCast(mode)) catch return null;
+        const fd = std.posix.openatZ(std.posix.AT.FDCWD, z.set(path), large(flags), @intCast(mode)) catch return null;
         return .{ .fd = fd };
     }
     pub fn close(self: File) void {
@@ -411,11 +445,11 @@ pub const File = struct {
         }
         return true;
     }
-    pub fn size(self: File) usize {
+    pub fn size(self: File) u64 {
         const cur = seek(self.fd, 0, std.posix.SEEK.CUR) orelse return 0;
         const end = seek(self.fd, 0, std.posix.SEEK.END) orelse return 0;
         _ = seek(self.fd, @intCast(cur), std.posix.SEEK.SET);
-        return @intCast(end);
+        return end;
     }
 };
 
@@ -430,6 +464,34 @@ pub fn seek(fd: i32, off: i64, whence: usize) ?u64 {
     const rc = linux.lseek(fd, off, whence);
     if (!ok(rc)) return null;
     return rc;
+}
+
+// ---------- statfs ----------
+pub const Statfs = extern struct {
+    type: i64, bsize: i64, blocks: u64, bfree: u64, bavail: u64, files: u64, ffree: u64,
+    fsid: [2]i32, namelen: i64, frsize: i64, flags: i64, spare: [4]i64,
+};
+/// What statfs64 fills in on 32-bit processors: 84 bytes, the counts not aligned to 8.
+const Statfs32 = extern struct {
+    type: u32, bsize: u32, blocks: u64 align(4), bfree: u64 align(4), bavail: u64 align(4), files: u64 align(4), ffree: u64 align(4),
+    fsid: [2]i32, namelen: u32, frsize: u32, flags: u32, spare: [4]u32,
+};
+pub fn statfs(path: []const u8) ?Statfs {
+    var z = PathZ{};
+    defer z.deinit();
+    var s: Statfs = undefined;
+    if (@sizeOf(usize) == 4) {
+        comptime std.debug.assert(@sizeOf(Statfs32) == 84);
+        var k: Statfs32 = undefined;
+        if (!ok(linux.syscall3(.statfs64, @intFromPtr(z.set(path)), @sizeOf(Statfs32), @intFromPtr(&k)))) return null;
+        inline for (@typeInfo(Statfs).@"struct".fields) |f| {
+            if (comptime std.mem.eql(u8, f.name, "spare")) continue;
+            @field(s, f.name) = @field(k, f.name);
+        }
+        return s;
+    }
+    if (!ok(linux.syscall2(.statfs, @intFromPtr(z.set(path)), @intFromPtr(&s)))) return null;
+    return s;
 }
 
 // ---------- stat ----------
@@ -625,7 +687,7 @@ pub const LineReader = struct {
 
     fn append(self: *LineReader, s: []const u8) void {
         if (self.llen + s.len > self.line.len) {
-            const nc = @max(self.llen + s.len, self.line.len * 2, 256);
+            const nc = @max(self.llen + s.len, self.line.len *| 2, 256);
             self.line = if (self.line.len == 0) alloc.alloc(u8, nc) catch @panic("oom") else alloc.realloc(self.line, nc) catch @panic("oom");
         }
         @memcpy(self.line[self.llen .. self.llen + s.len], s);
@@ -768,7 +830,7 @@ pub fn envp(extra: []const []const u8) [*:null]const ?[*:0]const u8 {
             var index: usize = 0;
             while (index < entries.items.len) {
                 if (std.mem.eql(u8, envName(entries.items[index]), envName(value))) {
-                    std.mem.copyForwards([]const u8, entries.items[index .. entries.items.len - 1], entries.items[index + 1 ..]);
+                    move([]const u8, entries.items[index .. entries.items.len - 1], entries.items[index + 1 ..]);
                     entries.items.len -= 1;
                 } else index += 1;
             }
@@ -800,7 +862,7 @@ pub fn findInPath(name: []const u8, buf: []u8) ?[:0]const u8 {
     const path_env = getEnv("PATH") orelse "/bin:/usr/bin";
     var it = std.mem.splitScalar(u8, path_env, ':');
     while (it.next()) |dir| {
-        const cand = std.fmt.bufPrint(buf, "{s}/{s}", .{ if (dir.len == 0) "." else dir, name }) catch continue;
+        const cand = bufPrint(buf, "{s}/{s}", .{ if (dir.len == 0) "." else dir, name }) catch continue;
         if (ok(linux.access(zstr(cand), 1))) {
             const m = alloc.allocSentinel(u8, cand.len, 0) catch return null;
             @memcpy(m[0..cand.len], cand);

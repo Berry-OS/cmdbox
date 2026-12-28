@@ -26,7 +26,7 @@ fn rd32(b: []const u8, o: usize) u32 {
 pub const ParseFlags = struct { solid: bool = false, multi: bool = false, enc_headers: bool = false, more: bool = false, bad_pw: bool = false, need_pw: bool = false };
 
 /// read one block header, decrypting it when the archive has encrypted headers
-fn readHeader(fd: i32, size: u64, pos: u64, enc: bool, out: *[]u8, consumed: *u64) enum { ok, end, bad_pw } {
+fn readHeader(fd: i32, size: u64, pos: u64, enc: bool, first_enc: bool, out: *[]u8, consumed: *u64) enum { ok, end, bad_pw } {
     if (!enc) {
         var hb: [7]u8 = undefined;
         if (pos + 7 > size or !au.preadAll(fd, &hb, pos)) return .end;
@@ -49,12 +49,14 @@ fn readHeader(fd: i32, size: u64, pos: u64, enc: bool, out: *[]u8, consumed: *u6
     const hsize: usize = rd16(&first, 5);
     if (hsize < 7 or first[2] < 0x72 or first[2] > 0x7b) return .bad_pw;
     const padded = (hsize + 15) & ~@as(usize, 15);
-    if (pos + 8 + padded > size) return .end;
+    // a length beyond the end: the first header was decrypted with a wrong password,
+    // a later one belongs to an archive that was cut off
+    if (pos + 8 + padded > size) return if (first_enc) .bad_pw else .end;
     const buf = u.alloc.alloc(u8, padded) catch return .end;
     if (!au.preadAll(fd, buf, pos + 8)) return .end;
     var cb2 = ac.Cbc.init128(k.key[0..16].*, k.iv);
     cb2.decrypt(buf);
-    if ((Crc32.hash(buf[2..hsize]) & 0xffff) != rd16(buf, 0) and first[2] != 0x7a and first[2] != 0x74) return .bad_pw;
+    if ((Crc32.hash(buf[2..hsize]) & 0xffff) != rd16(buf, 0)) return .bad_pw;
     out.* = buf[0..hsize];
     consumed.* = 8 + padded;
     return .ok;
@@ -64,11 +66,14 @@ pub fn parse(entries: *u.Vec(Entry), fd: i32, size: u64, start: u64, charset: cs
     _ = charset;
     var pos = start;
     var enc_hdr = false;
+    var first_enc = true;
     while (pos + 7 <= size) {
         var h: []u8 = undefined;
         var consumed: u64 = 0;
-        switch (readHeader(fd, size, pos, enc_hdr, &h, &consumed)) {
-            .ok => {},
+        switch (readHeader(fd, size, pos, enc_hdr, first_enc, &h, &consumed)) {
+            .ok => if (enc_hdr) {
+                first_enc = false;
+            },
             .end => break,
             .bad_pw => {
                 pf.bad_pw = true;

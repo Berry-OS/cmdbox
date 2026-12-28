@@ -260,7 +260,7 @@ fn arrPut(ar: *Arr, key: []const u8, val: []const u8) void {
     ar.vals.push(v);
     for ([_][][]const u8{ ar.keys.items, ar.vals.items }) |list| if (at < n) {
         const last = list[n];
-        std.mem.copyBackwards([]const u8, list[at + 1 ..], list[at..n]);
+        u.move([]const u8, list[at + 1 ..], list[at..n]);
         list[at] = last;
     };
     if (!ar.assoc or n < 15) return;
@@ -272,7 +272,7 @@ fn arrDel(ar: *Arr, key: []const u8) void {
     A.free(ar.keys.items[i]);
     A.free(ar.vals.items[i]);
     for ([_]*u.Vec([]const u8){ &ar.keys, &ar.vals }) |list| {
-        std.mem.copyForwards([]const u8, list.items[i..], list.items[i + 1 ..]);
+        u.move([]const u8, list.items[i..], list.items[i + 1 ..]);
         list.pop();
     }
     if (ar.table.len > 0) arrRehash(ar, ar.table.len);
@@ -378,7 +378,7 @@ fn setElem(a: std.mem.Allocator, name0: []const u8, sub: []const u8, val: []cons
         const cur: []const u8 = if (arrFind(ar, k)) |i| ar.vals.items[i] else "";
         if (v.integer) {
             nv = fmtU(a, (arithText(a, cur) orelse 0) +% (arithText(a, val) orelse 0));
-        } else nv = std.fmt.allocPrint(a, "{s}{s}", .{ cur, val }) catch return false;
+        } else nv = u.allocPrint(a, "{s}{s}", .{ cur, val }) catch return false;
     }
     arrPut(ar, k, caseAttr(a, v, nv));
     // looked up again: evaluating the subscript or the value may have created variables
@@ -449,7 +449,7 @@ fn assignArray(a: std.mem.Allocator, name0: []const u8, body: []const u8, append
                 const k = subKey(a, ar, w[1..r]) orelse return false;
                 if (app) {
                     const cur: []const u8 = if (arrFind(ar, k)) |ix| ar.vals.items[ix] else "";
-                    arrPut(ar, k, std.fmt.allocPrint(a, "{s}{s}", .{ cur, val }) catch return false);
+                    arrPut(ar, k, u.allocPrint(a, "{s}{s}", .{ cur, val }) catch return false);
                 } else arrPut(ar, k, caseAttr(a, v.*, val));
                 if (!assoc) cursor = (std.fmt.parseInt(i64, k, 10) catch 0) + 1;
                 continue;
@@ -559,7 +559,7 @@ fn markExport(name: []const u8, value: ?[]const u8) bool {
 }
 
 fn fmtU(a: std.mem.Allocator, v: anytype) []const u8 {
-    return std.fmt.allocPrint(a, "{d}", .{v}) catch "";
+    return u.allocPrint(a, "{d}", .{v}) catch "";
 }
 
 fn optString(a: std.mem.Allocator) []const u8 {
@@ -1962,7 +1962,7 @@ fn globWalk(a: std.mem.Allocator, base: []const u8, segs: []const []const u8, ou
     const dir = if (base.len == 0) "." else base;
     if (!segHasGlob(seg)) {
         const lit = unescapeSeg(a, seg);
-        const next = if (base.len == 0) lit else if (std.mem.eql(u8, base, "/")) std.fmt.allocPrint(a, "/{s}", .{lit}) catch return else std.fmt.allocPrint(a, "{s}/{s}", .{ base, lit }) catch return;
+        const next = if (base.len == 0) lit else if (std.mem.eql(u8, base, "/")) u.allocPrint(a, "/{s}", .{lit}) catch return else u.allocPrint(a, "{s}/{s}", .{ base, lit }) catch return;
         if (segs.len == 1) {
             if (u.stat(next, false) != null) out.push(next);
         } else if (u.isDir(next)) globWalk(a, next, segs[1..], out);
@@ -1974,7 +1974,7 @@ fn globWalk(a: std.mem.Allocator, base: []const u8, segs: []const []const u8, ou
         const name: []const u8 = en.name;
         if (name[0] == '.' and seg[0] != '.' and !sh_dotglob) continue;
         if (!fnm(seg, std.mem.sliceTo(en.name, 0))) continue;
-        const next = if (base.len == 0) std.fmt.allocPrint(a, "{s}", .{name}) catch continue else if (std.mem.eql(u8, base, "/")) std.fmt.allocPrint(a, "/{s}", .{name}) catch continue else std.fmt.allocPrint(a, "{s}/{s}", .{ base, name }) catch continue;
+        const next = if (base.len == 0) u.allocPrint(a, "{s}", .{name}) catch continue else if (std.mem.eql(u8, base, "/")) u.allocPrint(a, "/{s}", .{name}) catch continue else u.allocPrint(a, "{s}/{s}", .{ base, name }) catch continue;
         if (segs.len > 1) {
             if (u.isDir(next)) globWalk(a, next, segs[1..], out);
         } else out.push(next);
@@ -2106,7 +2106,7 @@ fn seqItems(a: std.mem.Allocator, body: []const u8) ?[]const []const u8 {
             if (asc and v > ti.?) break;
             if (!asc and v < ti.?) break;
             const mag: u64 = @intCast(if (v < 0) -v else v);
-            const digits = std.fmt.allocPrint(a, "{d}", .{mag}) catch return null;
+            const digits = u.allocPrint(a, "{d}", .{mag}) catch return null;
             var tb = u.Vec(u8).init(a);
             if (v < 0) tb.push('-');
             const used: usize = digits.len + (if (v < 0) @as(usize, 1) else 0);
@@ -2198,12 +2198,12 @@ fn braceExpand(a: std.mem.Allocator, raw: []const u8, out: *u.Vec([]const u8)) v
     const suffix = raw[hit.close + 1 ..];
     if (hit.seq) |items| {
         for (items) |it| {
-            const w = std.fmt.allocPrint(a, "{s}{s}{s}", .{ prefix, it, suffix }) catch return;
+            const w = u.allocPrint(a, "{s}{s}{s}", .{ prefix, it, suffix }) catch return;
             braceExpand(a, w, out);
         }
     } else {
         for (hit.parts) |part| {
-            const w = std.fmt.allocPrint(a, "{s}{s}{s}", .{ prefix, part, suffix }) catch return;
+            const w = u.allocPrint(a, "{s}{s}{s}", .{ prefix, part, suffix }) catch return;
             braceExpand(a, w, out);
         }
     }
@@ -2631,30 +2631,58 @@ fn checkTraps() void {
     }
 }
 
+/// Wait for a child, or for all of the job that it stands for; the job is forgotten then.
 fn waitFor(pid: i32) u8 {
-    for (jobs.items, 0..) |j, k| if (j.pid == pid and j.status != null) {
-        const st = j.status.?;
-        std.mem.copyForwards(Job, jobs.items[k .. jobs.items.len - 1], jobs.items[k + 1 ..]);
-        jobs.items.len -= 1;
-        return st;
-    };
+    while (findJobIdx(pid)) |k| {
+        const j = &jobs.items[k];
+        if (jobDone(j)) return takeJob(k);
+        const next = for (j.pids) |x| {
+            if (x > 0) break x;
+        } else j.pid;
+        var status: u32 = 0;
+        const rc = linux.waitpid(next, &status, 0);
+        if (u.errno(rc) == .INTR) checkTraps() else jobMember(j, next, if (u.ok(rc)) status else null);
+    }
     var status: u32 = 0;
     while (true) {
         const rc = linux.waitpid(pid, &status, 0);
-        if (u.ok(rc)) break;
-        if (u.errno(rc) == .INTR) {
-            checkTraps();
-            continue;
-        }
-        return 127;
+        if (u.ok(rc)) return waitStatus(status);
+        if (u.errno(rc) != .INTR) return 127;
+        checkTraps();
     }
-    for (jobs.items, 0..) |j, k| if (j.pid == pid) {
-        std.mem.copyForwards(Job, jobs.items[k .. jobs.items.len - 1], jobs.items[k + 1 ..]);
-        jobs.items.len -= 1;
-        break;
-    };
-    return waitStatus(status);
 }
+fn jobDone(j: *const Job) bool {
+    return j.state == .done or j.pids.len == 0 and j.status != null;
+}
+/// A process of the job has ended; `status` is null if somebody else took it.
+fn jobMember(j: *Job, pid: i32, status: ?u32) void {
+    var alive = false;
+    for (j.pids, 1..) |*x, n| {
+        if (x.* == pid) {
+            x.* = 0;
+            if (n == j.pids.len) if (status) |s| {
+                j.status = waitStatus(s);
+            };
+        }
+        alive = alive or x.* > 0;
+    }
+    if (alive) return;
+    if (j.pids.len == 0) if (status) |s| {
+        j.status = waitStatus(s);
+    };
+    if (j.status == null) j.status = 127;
+    j.state = .done;
+    j.notified = false;
+}
+/// Remove a finished job; returns its status.
+fn takeJob(k: usize) u8 {
+    const st = jobs.items[k].status orelse 0;
+    removeJobAt(k);
+    return st;
+}
+// Finished jobs that have been reported: `wait PID` may still ask for them.
+var past: [64]struct { pid: i32 = 0, status: u8 = 0 } = @splat(.{});
+var past_n: usize = 0;
 
 // ===================== job control =====================
 var jc = false;
@@ -2730,7 +2758,7 @@ fn redirText(o: *u.Vec(u8), r: P.Redir) void {
         o.push('}');
     } else if (r.fd != def and r.op != .both_out and r.op != .both_append) {
         var b: [16]u8 = undefined;
-        o.pushSlice(std.fmt.bufPrint(&b, "{d}", .{r.fd}) catch "");
+        o.pushSlice(u.bufPrint(&b, "{d}", .{r.fd}) catch "");
     }
     o.pushSlice(sym);
     if (r.op == .heredoc) {
@@ -2909,7 +2937,7 @@ fn findJobIdx(pid: i32) ?usize {
 }
 
 fn removeJobAt(k: usize) void {
-    std.mem.copyForwards(Job, jobs.items[k .. jobs.items.len - 1], jobs.items[k + 1 ..]);
+    u.move(Job, jobs.items[k .. jobs.items.len - 1], jobs.items[k + 1 ..]);
     jobs.items.len -= 1;
 }
 
@@ -2933,12 +2961,12 @@ fn sigText(sig: u8) []const u8 {
 fn jobStateText(a: std.mem.Allocator, j: Job) []const u8 {
     switch (j.state) {
         .running => return "Running",
-        .stopped => return if (j.stopsig == 20) "Stopped" else std.fmt.allocPrint(a, "Stopped (SIG{s})", .{if (j.stopsig == 21) "TTIN" else if (j.stopsig == 22) "TTOU" else "STOP"}) catch "Stopped",
+        .stopped => return if (j.stopsig == 20) "Stopped" else u.allocPrint(a, "Stopped (SIG{s})", .{if (j.stopsig == 21) "TTIN" else if (j.stopsig == 22) "TTOU" else "STOP"}) catch "Stopped",
         .done => {
             const st = j.status orelse 0;
             if (st == 0) return "Done";
             if (st > 128) return sigText(st - 128);
-            return std.fmt.allocPrint(a, "Exit {d}", .{st}) catch "Exit";
+            return u.allocPrint(a, "Exit {d}", .{st}) catch "Exit";
         },
     }
 }
@@ -2951,9 +2979,9 @@ fn printJobLine(a: std.mem.Allocator, j: Job, long: bool, to_err: bool) void {
     const amp: []const u8 = if (j.state == .running) " &" else "";
     var line: []const u8 = undefined;
     if (long) {
-        line = std.fmt.allocPrint(a, "[{d}]{c} {d} {s: <27}{s}{s}\n", .{ j.num, mark, j.pid, state, j.cmd, amp }) catch return;
+        line = u.allocPrint(a, "[{d}]{c} {d} {s: <27}{s}{s}\n", .{ j.num, mark, j.pid, state, j.cmd, amp }) catch return;
     } else {
-        line = std.fmt.allocPrint(a, "[{d}]{c}  {s: <27}{s}{s}\n", .{ j.num, mark, state, j.cmd, amp }) catch return;
+        line = u.allocPrint(a, "[{d}]{c}  {s: <27}{s}{s}\n", .{ j.num, mark, state, j.cmd, amp }) catch return;
     }
     if (to_err) u.err(line) else u.out(line);
 }
@@ -2962,23 +2990,16 @@ fn printJobLine(a: std.mem.Allocator, j: Job, long: bool, to_err: bool) void {
 fn jcUpdate() void {
     for (jobs.items) |*j| {
         if (j.state == .done) continue;
-        var alive: usize = 0;
-        var stopped_n: usize = 0;
         for (j.pids) |*pp| {
             if (pp.* <= 0) continue;
             var st: u32 = 0;
             const rc = linux.waitpid(pp.*, &st, 1 | 2 | 8); // WNOHANG | WUNTRACED | WCONTINUED
             if (!u.ok(rc)) {
-                pp.* = 0;
+                jobMember(j, pp.*, null);
                 continue;
             }
-            if (rc == 0) {
-                alive += 1;
-                continue;
-            }
+            if (rc == 0) continue;
             if ((st & 0xff) == 0x7f) {
-                stopped_n += 1;
-                alive += 1;
                 j.stopsig = @intCast((st >> 8) & 0xff);
                 if (j.state == .running) {
                     j.state = .stopped;
@@ -2987,18 +3008,10 @@ fn jcUpdate() void {
                 continue;
             }
             if (st == 0xffff) {
-                alive += 1;
                 if (j.state == .stopped) j.state = .running;
                 continue;
             }
-            const was_last = pp.* == j.pids[j.pids.len - 1];
-            pp.* = 0;
-            if (was_last or j.pids.len == 1) j.status = waitStatus(st);
-        }
-        if (alive == 0) {
-            j.state = .done;
-            if (j.status == null) j.status = 0;
-            j.notified = false;
+            jobMember(j, pp.*, st);
         }
     }
 }
@@ -3014,6 +3027,8 @@ fn jcNotify(a: std.mem.Allocator) void {
             printJobLine(a, j, false, true);
             jobs.items[k].notified = true;
             if (j.state == .done) {
+                past[past_n % past.len] = .{ .pid = j.pid, .status = j.status orelse 0 };
+                past_n += 1;
                 removeJobAt(k);
                 continue;
             }
@@ -3073,7 +3088,8 @@ fn waitJob(pids: []const i32, pgid: i32, node: ?*Node, cmd: []const u8, record: 
     if (record) pipestatus_n = 0;
     var idx: usize = 0;
     while (idx < pids.len) : (idx += 1) {
-        st = waitForFg(pids[idx]);
+        // of a job that was in the background some processes may have ended
+        st = if (pids[idx] > 0) waitForFg(pids[idx]) else if (findJobIdx(pgid)) |k| jobs.items[k].status orelse 0 else 0;
         if (fg_stopped) break;
         if (record and pipestatus_n < pipestatus.len) {
             pipestatus[pipestatus_n] = st;
@@ -3188,6 +3204,11 @@ fn builtinFg(a: std.mem.Allocator, args: []const []const u8, is_bg: bool) u8 {
             continue;
         };
         const j = jobs.items[k];
+        if (j.state == .done) {
+            u.errf("sh: {s}: job has terminated\n", .{nm});
+            st = 1;
+            continue;
+        }
         if (is_bg) {
             if (j.state == .running) {
                 u.errf("sh: bg: job {d} already in background\n", .{j.num});
@@ -3255,7 +3276,7 @@ fn killArgs(a: std.mem.Allocator, argv: []const []const u8) []const []const u8 {
                     out.push("--");
                     dashed = true;
                 }
-                out.push(std.fmt.allocPrint(a, "-{d}", .{jobs.items[k].pid}) catch x);
+                out.push(u.allocPrint(a, "-{d}", .{jobs.items[k].pid}) catch x);
             } else {
                 u.errf("sh: kill: {s}: no such job\n", .{x});
                 out.push("0");
@@ -3267,7 +3288,9 @@ fn killArgs(a: std.mem.Allocator, argv: []const []const u8) []const []const u8 {
 
 fn reapBg() void {
     if (jc) {
-        jcNotify(A);
+        // reported (and then forgotten) only before the next prompt: until then the line may
+        // use them, however late it gets there, as in `cmd & kill %1; wait %1`
+        jcUpdate();
         return;
     }
     for (jobs.items) |*j| {
@@ -3431,7 +3454,7 @@ fn procSubst(a: std.mem.Allocator, text: []const u8, is_input: bool) ShErr![]con
     const mine = if (is_input) fds[0] else fds[1];
     _ = linux.close(if (is_input) fds[1] else fds[0]);
     ps_list.push(.{ .fd = mine, .pid = @intCast(pid_raw) });
-    return std.fmt.allocPrint(a, "/dev/fd/{d}", .{mine}) catch return error.OutOfMemory;
+    return u.allocPrint(a, "/dev/fd/{d}", .{mine}) catch return error.OutOfMemory;
 }
 
 fn psCleanup(mark: usize) void {
@@ -3513,7 +3536,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                 }
                 var z = u.PathZ{};
                 defer z.deinit();
-                const rc = linux.open(z.set(path), flags, 0o666);
+                const rc = u.open(z.set(path), flags, 0o666);
                 if (!u.ok(rc)) {
                     const en = u.errno(rc);
                     if (r.op == .in or en == .NOENT and r.op == .rdwr) return redirErr("cannot open {s}: {s}", .{ path, u.strerr(en) });
@@ -3548,7 +3571,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                     if (!u.ok(w)) break;
                     off += w;
                 }
-                _ = linux.syscall3(.lseek, @as(usize, @intCast(fd)), 0, 0);
+                _ = u.seek(@intCast(fd), 0, 0);
                 if (!moveFd(fd, r.fd)) return redirErr("here-string failed", .{});
             },
             .both_out, .both_append => {
@@ -3562,7 +3585,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                 flags.EXCL = false;
                 var z = u.PathZ{};
                 defer z.deinit();
-                const rc = linux.open(z.set(path), flags, 0o666);
+                const rc = u.open(z.set(path), flags, 0o666);
                 if (!u.ok(rc)) return redirErr("cannot create {s}: {s}", .{ path, u.strerr(u.errno(rc)) });
                 saveFd(saves, 2);
                 if (!u.ok(linux.dup2(@intCast(rc), 2))) return redirErr("2: Bad file descriptor", .{});
@@ -3588,7 +3611,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                     if (!u.ok(w)) break;
                     off += w;
                 }
-                _ = linux.syscall3(.lseek, @as(usize, @intCast(fd)), 0, 0);
+                _ = u.seek(@intCast(fd), 0, 0);
                 if (!moveFd(fd, r.fd)) return redirErr("here-document failed", .{});
             },
         }
@@ -3664,7 +3687,7 @@ fn execBackground(n: *Node) u8 {
         jcChild(0, false);
         childInit();
         if (!interactive) {
-            const fd = linux.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0);
+            const fd = u.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0);
             if (u.ok(fd)) _ = moveFd(@intCast(fd), 0);
             // ignore INT/QUIT for async commands when job control is off
             setSignal(2, .ign);
@@ -4333,7 +4356,7 @@ fn findCmd(a: std.mem.Allocator, name: []const u8, path: []const u8) ?[]const u8
     if (std.mem.indexOfScalar(u8, name, '/') != null) return name;
     var it = std.mem.splitScalar(u8, path, ':');
     while (it.next()) |dir| {
-        const cand = std.fmt.allocPrint(a, "{s}/{s}", .{ if (dir.len == 0) "." else dir, name }) catch return null;
+        const cand = u.allocPrint(a, "{s}/{s}", .{ if (dir.len == 0) "." else dir, name }) catch return null;
         const st = u.stat(cand, true) orelse continue;
         if (st.mode & linux.S.IFMT != linux.S.IFREG) continue;
         var z = u.PathZ{};
@@ -4494,7 +4517,7 @@ fn execSimple(n: *Node, in_place: bool) u8 {
             continue;
         }
         const v = expandOne(a, as.value, true) catch return if (last_status == 0) 1 else last_status;
-        assign_strs.push(std.fmt.allocPrint(a, "{s}={s}", .{ as.name, v }) catch return 1);
+        assign_strs.push(u.allocPrint(a, "{s}={s}", .{ as.name, v }) catch return 1);
     }
 
     if (argv.len == 0) {
@@ -4615,7 +4638,7 @@ fn printfToVar(a: std.mem.Allocator, argv: []const []const u8) u8 {
     u.flush();
     _ = linux.dup2(@intCast(saved), 1);
     _ = linux.close(@intCast(saved));
-    _ = linux.syscall3(.lseek, @as(usize, @intCast(fd)), 0, 0);
+    _ = u.seek(@intCast(fd), 0, 0);
     var all = u.Vec(u8).init(a);
     var buf: [4096]u8 = undefined;
     while (true) {
@@ -4765,7 +4788,7 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
         if (args.len > 0) n = @intCast(@max(parseInt(args[0]) orelse return builtinErr("shift", "Illegal number: {s}", .{args[0]}, 2), 0));
         if (n > pos_args.items.len) return builtinErr("shift", "can't shift that many", .{}, 1);
         for (pos_args.items[0..n]) |x| A.free(x);
-        std.mem.copyForwards([]const u8, pos_args.items, pos_args.items[n..]);
+        u.move([]const u8, pos_args.items, pos_args.items[n..]);
         pos_args.items.len -= n;
         return 0;
     }
@@ -4888,7 +4911,7 @@ fn readWhole(path: []const u8) ?[]const u8 {
 fn findCmdAny(a: std.mem.Allocator, name: []const u8, path: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, path, ':');
     while (it.next()) |dir| {
-        const cand = std.fmt.allocPrint(a, "{s}/{s}", .{ if (dir.len == 0) "." else dir, name }) catch return null;
+        const cand = u.allocPrint(a, "{s}/{s}", .{ if (dir.len == 0) "." else dir, name }) catch return null;
         const st = u.stat(cand, true) orelse continue;
         if (st.mode & linux.S.IFMT == linux.S.IFREG) return cand;
     }
@@ -5026,7 +5049,7 @@ fn builtinTrap(a: std.mem.Allocator, args: []const []const u8) u8 {
             const ign = sig > 0 and sig < 65 and (if (use_parent) parent_trap_ign[sig] else trap_ign[sig]);
             if (cmd == null and !ign) continue;
             var nb: [16]u8 = undefined;
-            const nm: []const u8 = if (sig == 0) "EXIT" else if (sig == 65) "ERR" else (if (sig < @import("util.zig").signals.len) u.signals[sig] else std.fmt.bufPrint(&nb, "{d}", .{sig}) catch "?");
+            const nm: []const u8 = if (sig == 0) "EXIT" else if (sig == 65) "ERR" else (if (sig < @import("util.zig").signals.len) u.signals[sig] else u.bufPrint(&nb, "{d}", .{sig}) catch "?");
             u.outf("trap -- {s} {s}\n", .{ quoteSingle(a, cmd orelse ""), nm });
         }
         return 0;
@@ -5132,7 +5155,7 @@ fn builtinCd(a: std.mem.Allocator, args: []const []const u8) u8 {
         if (getVar("CDPATH")) |cp| {
             var it = std.mem.splitScalar(u8, cp, ':');
             while (it.next()) |d| {
-                const cand = if (d.len == 0) dir else std.fmt.allocPrint(a, "{s}/{s}", .{ d, dir }) catch continue;
+                const cand = if (d.len == 0) dir else u.allocPrint(a, "{s}/{s}", .{ d, dir }) catch continue;
                 if (u.isDir(cand)) {
                     target = cand;
                     if (d.len > 0) print = true;
@@ -5143,7 +5166,7 @@ fn builtinCd(a: std.mem.Allocator, args: []const []const u8) u8 {
     }
     const old = getVar("PWD") orelse "";
     var logical: []const u8 = target;
-    if (target[0] != '/') logical = std.fmt.allocPrint(a, "{s}/{s}", .{ old, target }) catch target;
+    if (target[0] != '/') logical = u.allocPrint(a, "{s}/{s}", .{ old, target }) catch target;
     var z = u.PathZ{};
     defer z.deinit();
     const rc = linux.chdir(z.set(target));
@@ -5426,7 +5449,7 @@ fn declFlagString(a: std.mem.Allocator, v: Var) []const u8 {
     if (v.upper) o.push('u');
     if (v.exported) o.push('x');
     if (o.items.len == 0) return "--";
-    return std.fmt.allocPrint(a, "-{s}", .{o.items}) catch "--";
+    return u.allocPrint(a, "-{s}", .{o.items}) catch "--";
 }
 
 fn declPrintVar(a: std.mem.Allocator, name: []const u8, v: Var) void {
@@ -5438,7 +5461,7 @@ fn declPrintVar(a: std.mem.Allocator, name: []const u8, v: Var) void {
             for (k) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) {
                 plain = false;
             };
-            if (plain) o.pushSlice(std.fmt.allocPrint(a, "[{s}]={s}", .{ k, declQuote(a, ar.vals.items[i]) }) catch "") else o.pushSlice(std.fmt.allocPrint(a, "[{s}]={s}", .{ declQuote(a, k), declQuote(a, ar.vals.items[i]) }) catch "");
+            if (plain) o.pushSlice(u.allocPrint(a, "[{s}]={s}", .{ k, declQuote(a, ar.vals.items[i]) }) catch "") else o.pushSlice(u.allocPrint(a, "[{s}]={s}", .{ declQuote(a, k), declQuote(a, ar.vals.items[i]) }) catch "");
         }
         u.outf("declare {s} {s}=({s}{s})\n", .{ declFlagString(a, v), name, o.items, if (ar.assoc and o.items.len > 0) " " else "" });
         return;
@@ -5852,7 +5875,7 @@ fn tildeAbbrev(a: std.mem.Allocator, path: []const u8, long: bool) []const u8 {
     const home = getVar("HOME") orelse return path;
     if (home.len == 0 or std.mem.eql(u8, home, "/")) return path;
     if (std.mem.eql(u8, path, home)) return "~";
-    if (std.mem.startsWith(u8, path, home) and path.len > home.len and path[home.len] == '/') return std.fmt.allocPrint(a, "~{s}", .{path[home.len..]}) catch path;
+    if (std.mem.startsWith(u8, path, home) and path.len > home.len and path[home.len] == '/') return u.allocPrint(a, "~{s}", .{path[home.len..]}) catch path;
     return path;
 }
 
@@ -6116,23 +6139,21 @@ fn builtinCommand(a: std.mem.Allocator, args: []const []const u8) u8 {
     const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) return 1;
     if (pid_raw == 0) {
+        jcChild(0, true);
         childInit();
         childRestoreSignals();
         linux.exit_group(execExternal(a, argv, &.{}));
     }
-    return waitFor(@intCast(pid_raw));
+    const pid: i32 = @intCast(pid_raw);
+    jcParent(pid, 0, true);
+    return waitJob(&.{pid}, pid, null, std.mem.join(A, " ", argv) catch name, false);
 }
 
 fn builtinWait(args: []const []const u8) u8 {
     if (args.len > 0 and std.mem.eql(u8, args[0], "-n")) {
         if (jobs.items.len == 0) return 127;
-        for (jobs.items, 0..) |j, k| if (j.status != null) {
-            const st0 = j.status.?;
-            std.mem.copyForwards(Job, jobs.items[k .. jobs.items.len - 1], jobs.items[k + 1 ..]);
-            jobs.items.len -= 1;
-            return st0;
-        };
         while (true) {
+            for (jobs.items, 0..) |*j, k| if (jobDone(j)) return takeJob(k);
             var status: u32 = 0;
             const rc = linux.wait4(-1, &status, 0, null);
             if (!u.ok(rc)) {
@@ -6143,10 +6164,9 @@ fn builtinWait(args: []const []const u8) u8 {
                 return 127;
             }
             const pid: i32 = @intCast(rc);
-            for (jobs.items, 0..) |j, k| if (j.pid == pid) {
-                std.mem.copyForwards(Job, jobs.items[k .. jobs.items.len - 1], jobs.items[k + 1 ..]);
-                jobs.items.len -= 1;
-                return waitStatus(status);
+            for (jobs.items) |*j| if (j.pid == pid or std.mem.indexOfScalar(i32, j.pids, pid) != null) {
+                jobMember(j, pid, status);
+                break;
             };
         }
     }
@@ -6176,7 +6196,9 @@ fn builtinWait(args: []const []const u8) u8 {
             known = true;
         };
         if (!known) {
-            st = 127;
+            st = for (past) |old| {
+                if (old.pid == pid) break old.status;
+            } else 127;
             continue;
         }
         st = waitFor(@intCast(pid));
@@ -6197,7 +6219,7 @@ fn builtinUmask(args: []const []const u8) u8 {
         if (symbolic) {
             const perms = 0o777 & ~cur;
             var o: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&o, "u={s}{s}{s},g={s}{s}{s},o={s}{s}{s}\n", .{
+            const s = u.bufPrint(&o, "u={s}{s}{s},g={s}{s}{s},o={s}{s}{s}\n", .{
                 if (perms & 0o400 != 0) "r" else "", if (perms & 0o200 != 0) "w" else "", if (perms & 0o100 != 0) "x" else "",
                 if (perms & 0o040 != 0) "r" else "", if (perms & 0o020 != 0) "w" else "", if (perms & 0o010 != 0) "x" else "",
                 if (perms & 0o004 != 0) "r" else "", if (perms & 0o002 != 0) "w" else "", if (perms & 0o001 != 0) "x" else "",
@@ -6229,7 +6251,7 @@ fn builtinGetopts(a: std.mem.Allocator, args: []const []const u8) u8 {
     const fin = struct {
         fn done(vn: []const u8, ind: i64) u8 {
             _ = setVar(vn, "?");
-            _ = setVar("OPTIND", std.fmt.allocPrint(A, "{d}", .{ind}) catch "1");
+            _ = setVar("OPTIND", u.allocPrint(A, "{d}", .{ind}) catch "1");
             last_optind = ind;
             return 1;
         }
@@ -6370,6 +6392,7 @@ const Feeder = struct {
     fn fill(self: *Feeder, buf: *u.Vec(u8), first: bool) bool {
         _ = self;
         if (interactive) {
+            if (first) jcNotify(A);
             const ps = if (first) (getVar("PS1") orelse (if (c.geteuid() == 0) "# " else "$ ")) else (getVar("PS2") orelse "> ");
             u.err(ps);
         }

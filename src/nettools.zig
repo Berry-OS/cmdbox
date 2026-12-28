@@ -25,7 +25,7 @@ fn readNum(path: []const u8) u64 {
 fn ipv4(v: u32, buf: *[16]u8) []const u8 {
     // v is in network byte order as stored by the kernel on little-endian hosts
     const b: [4]u8 = @bitCast(v);
-    return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch "";
+    return u.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch "";
 }
 
 fn parseIpv4(s: []const u8) ?u32 {
@@ -170,7 +170,7 @@ fn humanBytes(n: u64) []const u8 {
         short = n * 10 / 1024;
         ext = "KiB";
     }
-    return std.fmt.allocPrint(u.alloc, "{d}.{d} {s}", .{ short / 10, short % 10, ext }) catch "";
+    return u.allocPrint(u.alloc, "{d}.{d} {s}", .{ short / 10, short % 10, ext }) catch "";
 }
 
 const HwType = struct { token: []const u8, text: []const u8 };
@@ -232,7 +232,7 @@ fn showOne(fd: i32, name: []const u8, st: ?IfStat, v6: []const AddrV6, out: *u.V
     var mtu: u32 = 0;
     var r2 = ifr(name);
     if (ioc(fd, 0x8921, &r2)) mtu = std.mem.readInt(u32, r2.data[0..4], .little);
-    out.pushSlice(std.fmt.allocPrint(u.alloc, "{s}: flags={d}<", .{ name, flags }) catch "");
+    out.pushSlice(u.allocPrint(u.alloc, "{s}: flags={d}<", .{ name, flags }) catch "");
     var first = true;
     for (flag_names, 0..) |fnm, bit| if (flags & (@as(u32, 1) << @intCast(bit)) != 0) {
         if (!first) out.push(',');
@@ -240,11 +240,11 @@ fn showOne(fd: i32, name: []const u8, st: ?IfStat, v6: []const AddrV6, out: *u.V
         first = false;
     };
     out.pushSlice(">  ");
-    out.pushSlice(std.fmt.allocPrint(u.alloc, "mtu {d}", .{mtu}) catch "");
+    out.pushSlice(u.allocPrint(u.alloc, "mtu {d}", .{mtu}) catch "");
     var rm = ifr(name);
     if (ioc(fd, 0x8943, &rm)) { // SIOCGIFMETRIC
         const metric = std.mem.readInt(u32, rm.data[0..4], .little);
-        if (metric > 1) out.pushSlice(std.fmt.allocPrint(u.alloc, "  metric {d}", .{metric}) catch "");
+        if (metric > 1) out.pushSlice(u.allocPrint(u.alloc, "  metric {d}", .{metric}) catch "");
     }
     out.push('\n');
     // IPv4
@@ -252,17 +252,17 @@ fn showOne(fd: i32, name: []const u8, st: ?IfStat, v6: []const AddrV6, out: *u.V
     if (ioc(fd, 0x8915, &ra)) {
         var b1: [16]u8 = undefined;
         const addr = std.mem.readInt(u32, ra.data[4..8], .little);
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "        inet {s}", .{ipv4(addr, &b1)}) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "        inet {s}", .{ipv4(addr, &b1)}) catch "");
         var rn = ifr(name);
         if (ioc(fd, 0x891b, &rn)) {
             var b2: [16]u8 = undefined;
-            out.pushSlice(std.fmt.allocPrint(u.alloc, "  netmask {s}", .{ipv4(std.mem.readInt(u32, rn.data[4..8], .little), &b2)}) catch "");
+            out.pushSlice(u.allocPrint(u.alloc, "  netmask {s}", .{ipv4(std.mem.readInt(u32, rn.data[4..8], .little), &b2)}) catch "");
         }
         if (flags & IFF_POINTOPOINT != 0) {
             var rd = ifr(name);
             if (ioc(fd, 0x8917, &rd)) {
                 var b3: [16]u8 = undefined;
-                out.pushSlice(std.fmt.allocPrint(u.alloc, "  destination {s}", .{ipv4(std.mem.readInt(u32, rd.data[4..8], .little), &b3)}) catch "");
+                out.pushSlice(u.allocPrint(u.alloc, "  destination {s}", .{ipv4(std.mem.readInt(u32, rd.data[4..8], .little), &b3)}) catch "");
             }
         }
         if (flags & IFF_BROADCAST != 0) {
@@ -271,7 +271,7 @@ fn showOne(fd: i32, name: []const u8, st: ?IfStat, v6: []const AddrV6, out: *u.V
                 const bc = std.mem.readInt(u32, rb.data[4..8], .little);
                 if (bc != 0) {
                     var b4: [16]u8 = undefined;
-                    out.pushSlice(std.fmt.allocPrint(u.alloc, "  broadcast {s}", .{ipv4(bc, &b4)}) catch "");
+                    out.pushSlice(u.allocPrint(u.alloc, "  broadcast {s}", .{ipv4(bc, &b4)}) catch "");
                 }
             }
         }
@@ -283,30 +283,30 @@ fn showOne(fd: i32, name: []const u8, st: ?IfStat, v6: []const AddrV6, out: *u.V
         return true;
     }
     for (v6) |a| if (std.mem.eql(u8, a.name, name)) {
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "        inet6 {s}  prefixlen {d}  scopeid 0x{x}<{s}>\n", .{ fmtV6(a.addr), a.prefix, a.scope, scopeName(a.scope) }) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "        inet6 {s}  prefixlen {d}  scopeid 0x{x}<{s}>\n", .{ fmtV6(a.addr), a.prefix, a.scope, scopeName(a.scope) }) catch "");
     };
     // link layer
-    const sysbase = std.fmt.allocPrint(u.alloc, "/sys/class/net/{s}", .{name}) catch "";
-    const arphrd: u32 = @intCast(readNum(std.fmt.allocPrint(u.alloc, "{s}/type", .{sysbase}) catch ""));
+    const sysbase = u.allocPrint(u.alloc, "/sys/class/net/{s}", .{name}) catch "";
+    const arphrd: u32 = @intCast(readNum(u.allocPrint(u.alloc, "{s}/type", .{sysbase}) catch ""));
     const ht = hwType(arphrd);
-    const mac = readTrim(std.fmt.allocPrint(u.alloc, "{s}/address", .{sysbase}) catch "");
-    const qlen = readNum(std.fmt.allocPrint(u.alloc, "{s}/tx_queue_len", .{sysbase}) catch "");
+    const mac = readTrim(u.allocPrint(u.alloc, "{s}/address", .{sysbase}) catch "");
+    const qlen = readNum(u.allocPrint(u.alloc, "{s}/tx_queue_len", .{sysbase}) catch "");
     if (arphrd == 772) {
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "        loop  txqueuelen {d}  ({s})\n", .{ qlen, ht.text }) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "        loop  txqueuelen {d}  ({s})\n", .{ qlen, ht.text }) catch "");
     } else if (std.mem.eql(u8, ht.token, "ether") and mac.len > 0) {
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "        ether {s}  txqueuelen {d}  ({s})\n", .{ mac, qlen, ht.text }) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "        ether {s}  txqueuelen {d}  ({s})\n", .{ mac, qlen, ht.text }) catch "");
     } else if (mac.len > 0 and !std.mem.eql(u8, ht.token, "ppp")) {
         var up = u.Vec(u8).init(u.alloc);
         for (mac) |ch| up.push(if (ch == ':') '-' else std.ascii.toUpper(ch));
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "        {s} {s}  txqueuelen {d}  ({s})\n", .{ ht.token, up.items, qlen, ht.text }) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "        {s} {s}  txqueuelen {d}  ({s})\n", .{ ht.token, up.items, qlen, ht.text }) catch "");
     } else {
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "        {s}  txqueuelen {d}  ({s})\n", .{ ht.token, qlen, ht.text }) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "        {s}  txqueuelen {d}  ({s})\n", .{ ht.token, qlen, ht.text }) catch "");
     }
     if (st) |s| {
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "        RX packets {d}  bytes {d} ({s})\n", .{ s.rx_packets, s.rx_bytes, humanBytes(s.rx_bytes) }) catch "");
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "        RX errors {d}  dropped {d}  overruns {d}  frame {d}\n", .{ s.rx_errs, s.rx_drop, s.rx_fifo, s.rx_frame }) catch "");
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "        TX packets {d}  bytes {d} ({s})\n", .{ s.tx_packets, s.tx_bytes, humanBytes(s.tx_bytes) }) catch "");
-        out.pushSlice(std.fmt.allocPrint(u.alloc, "        TX errors {d}  dropped {d} overruns {d}  carrier {d}  collisions {d}\n", .{ s.tx_errs, s.tx_drop, s.tx_fifo, s.tx_carrier, s.tx_colls }) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "        RX packets {d}  bytes {d} ({s})\n", .{ s.rx_packets, s.rx_bytes, humanBytes(s.rx_bytes) }) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "        RX errors {d}  dropped {d}  overruns {d}  frame {d}\n", .{ s.rx_errs, s.rx_drop, s.rx_fifo, s.rx_frame }) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "        TX packets {d}  bytes {d} ({s})\n", .{ s.tx_packets, s.tx_bytes, humanBytes(s.tx_bytes) }) catch "");
+        out.pushSlice(u.allocPrint(u.alloc, "        TX errors {d}  dropped {d} overruns {d}  carrier {d}  collisions {d}\n", .{ s.tx_errs, s.tx_drop, s.tx_fifo, s.tx_carrier, s.tx_colls }) catch "");
     }
     out.push('\n');
     return true;
@@ -354,7 +354,7 @@ fn shortTable(stats: []const IfStat, only_up: bool, fd: i32) void {
         if (only_up and flags & IFF_UP == 0) continue;
         var r2 = ifr(s.name);
         if (ioc(fd, 0x8921, &r2)) mtu = std.mem.readInt(u32, r2.data[0..4], .little);
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <5} {d: >8} {d: >8} {d: >6} {d: >6} {d: <6} {d: >8} {d: >6} {d: >6} {d: >6} {s}\n", .{ s.name, mtu, s.rx_packets, s.rx_errs, s.rx_drop, s.rx_fifo, s.tx_packets, s.tx_errs, s.tx_drop, s.tx_fifo, ifFlagLetters(flags) }) catch "");
+        o.pushSlice(u.allocPrint(u.alloc, "{s: <5} {d: >8} {d: >8} {d: >6} {d: >6} {d: <6} {d: >8} {d: >6} {d: >6} {d: >6} {s}\n", .{ s.name, mtu, s.rx_packets, s.rx_errs, s.rx_drop, s.rx_fifo, s.tx_packets, s.tx_errs, s.tx_drop, s.tx_fifo, ifFlagLetters(flags) }) catch "");
     }
     u.out(o.items);
 }
@@ -725,9 +725,9 @@ fn showRoutes(numeric: bool, ext: u32, header: bool) void {
             };
         }
         if (ext >= 1) {
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <15} {s: <15} {s: <15} {s: <5} {d: >5} {d: <5} {d: >5} {s}\n", .{ dest, gw, mask, routeFlags(r.flags), r.mtu, r.window, r.irtt, r.iface }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "{s: <15} {s: <15} {s: <15} {s: <5} {d: >5} {d: <5} {d: >5} {s}\n", .{ dest, gw, mask, routeFlags(r.flags), r.mtu, r.window, r.irtt, r.iface }) catch "");
         } else {
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <15} {s: <15} {s: <15} {s: <5} {d: <6} {d: <2} {d: >7} {s}\n", .{ dest, gw, mask, routeFlags(r.flags), r.metric, r.ref, r.use, r.iface }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "{s: <15} {s: <15} {s: <15} {s: <5} {d: <6} {d: <2} {d: >7} {s}\n", .{ dest, gw, mask, routeFlags(r.flags), r.metric, r.ref, r.use, r.iface }) catch "");
         }
     }
     u.out(o.items);
@@ -922,9 +922,9 @@ fn showRoutes6(cache: bool) void {
         var v: [4]u32 = undefined; // metric, references, use, flags
         for (&v) |*x| x.* = std.fmt.parseInt(u32, it.next() orelse "0", 16) catch 0;
         if (v[3] & RTF_CACHE != 0 and !cache) continue;
-        const d = std.fmt.allocPrint(u.alloc, "{s}/{d}", .{ show(dest), plen }) catch continue;
-        const metric = std.fmt.allocPrint(u.alloc, "{d}", .{@as(i32, @bitCast(v[0]))}) catch continue;
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <30} {s: <26} {s: <4} {s: <3} {d: <1} {d: >5} {s}\n", .{ d, show(via), route6Flags(v[3]), metric, v[1], v[2], it.next() orelse "" }) catch "");
+        const d = u.allocPrint(u.alloc, "{s}/{d}", .{ show(dest), plen }) catch continue;
+        const metric = u.allocPrint(u.alloc, "{d}", .{@as(i32, @bitCast(v[0]))}) catch continue;
+        o.pushSlice(u.allocPrint(u.alloc, "{s: <30} {s: <26} {s: <4} {s: <3} {d: <1} {d: >5} {s}\n", .{ d, show(via), route6Flags(v[3]), metric, v[1], v[2], it.next() orelse "" }) catch "");
     }
     u.out(o.items);
 }
@@ -1121,7 +1121,7 @@ fn hexAddr6(s: []const u8) []const u8 {
     for (a[0..10]) |x| if (x != 0) {
         mapped = false;
     };
-    if (mapped and a[10] == 0xff and a[11] == 0xff) return std.fmt.allocPrint(u.alloc, "::ffff:{d}.{d}.{d}.{d}", .{ a[12], a[13], a[14], a[15] }) catch "";
+    if (mapped and a[10] == 0xff and a[11] == 0xff) return u.allocPrint(u.alloc, "::ffff:{d}.{d}.{d}.{d}", .{ a[12], a[13], a[14], a[15] }) catch "";
     return fmtV6(a);
 }
 
@@ -1190,24 +1190,24 @@ fn loadOwners() []Owner {
     for (ents.items) |e| {
         const pid = std.fmt.parseInt(u32, e.name, 10) catch continue;
         var fds = u.Vec(u.DirEnt).init(u.alloc);
-        const fdp = std.fmt.allocPrint(u.alloc, "/proc/{d}/fd", .{pid}) catch continue;
+        const fdp = u.allocPrint(u.alloc, "/proc/{d}/fd", .{pid}) catch continue;
         if (!u.listDir(fdp, &fds)) continue;
         var name: ?[]const u8 = null;
         for (fds.items) |fe| {
             var lb: [64]u8 = undefined;
-            const lp = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ fdp, fe.name }) catch continue;
+            const lp = u.allocPrint(u.alloc, "{s}/{s}", .{ fdp, fe.name }) catch continue;
             const r = linux.readlink(u.zstr(lp), &lb, lb.len);
             if (!u.ok(r)) continue;
             const t = lb[0..r];
             if (!std.mem.startsWith(u8, t, "socket:[")) continue;
             const ino = std.fmt.parseInt(u64, t[8 .. t.len - 1], 10) catch continue;
             if (name == null) {
-                const cl = readFile(std.fmt.allocPrint(u.alloc, "/proc/{d}/cmdline", .{pid}) catch "") orelse "";
+                const cl = readFile(u.allocPrint(u.alloc, "/proc/{d}/cmdline", .{pid}) catch "") orelse "";
                 var arg0 = std.mem.sliceTo(cl, 0);
                 if (std.mem.indexOfScalar(u8, arg0, ' ')) |sp| arg0 = arg0[0..sp];
                 var base = arg0;
                 if (std.mem.lastIndexOfScalar(u8, arg0, '/')) |sl| base = arg0[sl + 1 ..];
-                if (base.len == 0) base = readTrim(std.fmt.allocPrint(u.alloc, "/proc/{d}/comm", .{pid}) catch "");
+                if (base.len == 0) base = readTrim(u.allocPrint(u.alloc, "/proc/{d}/comm", .{pid}) catch "");
                 name = u.alloc.dupe(u8, base) catch "";
             }
             out.push(.{ .inode = ino, .pid = pid, .name = name.? });
@@ -1248,7 +1248,7 @@ fn fmtEndpoint(cfg: *const NetCfg, addr: []const u8, port: u16, proto: []const u
     }
     if (std.mem.eql(u8, addr, "::")) host = if (cfg.numeric_hosts) "::" else "[::]";
     var pbuf: [32]u8 = undefined;
-    var pstr: []const u8 = std.fmt.bufPrint(&pbuf, "{d}", .{port}) catch "";
+    var pstr: []const u8 = u.bufPrint(&pbuf, "{d}", .{port}) catch "";
     if (port == 0) pstr = "*" else if (!cfg.numeric_ports) {
         const base_proto: []const u8 = if (std.mem.startsWith(u8, proto, "tcp")) "tcp" else if (std.mem.startsWith(u8, proto, "udp")) "udp" else proto;
         if (serviceName(port, base_proto)) |sn| pstr = sn;
@@ -1261,7 +1261,7 @@ fn fmtEndpoint(cfg: *const NetCfg, addr: []const u8, port: u16, proto: []const u
             h = h[0..@min(keep, h.len)];
         }
     }
-    return std.fmt.allocPrint(u.alloc, "{s}:{s}", .{ h, pstr }) catch "";
+    return u.allocPrint(u.alloc, "{s}:{s}", .{ h, pstr }) catch "";
 }
 
 fn showInet(cfg: *const NetCfg, o: *u.Vec(u8)) void {
@@ -1308,22 +1308,22 @@ fn showInet(cfg: *const NetCfg, o: *u.Vec(u8)) void {
         const is_tcp = std.mem.startsWith(u8, s.proto, "tcp");
         const st: []const u8 = if (is_tcp) tcpState(s.state) else if (s.state == 1) "ESTABLISHED" else "";
         if (cfg.wide) {
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <5} {d: >6} {d: >6} {s: <23} {s: <23} {s: <11}", .{ s.proto, s.rxq, s.txq, le, re, st }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "{s: <5} {d: >6} {d: >6} {s: <23} {s: <23} {s: <11}", .{ s.proto, s.rxq, s.txq, le, re, st }) catch "");
         } else {
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <5} {d: >6} {d: >6} {s: <23} {s: <23} {s: <11}", .{ s.proto, s.rxq, s.txq, le, re, st }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "{s: <5} {d: >6} {d: >6} {s: <23} {s: <23} {s: <11}", .{ s.proto, s.rxq, s.txq, le, re, st }) catch "");
         }
         if (cfg.extend) {
-            var un: []const u8 = std.fmt.allocPrint(u.alloc, "{d}", .{s.uid}) catch "";
+            var un: []const u8 = u.allocPrint(u.alloc, "{d}", .{s.uid}) catch "";
             if (!cfg.numeric_hosts) un = userNameOf(s.uid);
-            o.pushSlice(std.fmt.allocPrint(u.alloc, " {s: <10} {d: <10}", .{ un, s.inode }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, " {s: <10} {d: <10}", .{ un, s.inode }) catch "");
         }
         if (cfg.programs) {
             var prog: []const u8 = "-";
             for (cfg.owners) |ow| if (ow.inode == s.inode) {
-                prog = std.fmt.allocPrint(u.alloc, "{d}/{s}", .{ ow.pid, ow.name }) catch "-";
+                prog = u.allocPrint(u.alloc, "{d}/{s}", .{ ow.pid, ow.name }) catch "-";
                 break;
             };
-            o.pushSlice(std.fmt.allocPrint(u.alloc, " {s: <20}", .{prog}) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, " {s: <20}", .{prog}) catch "");
         }
         if (cfg.timers) o.pushSlice(timerText(s));
         o.push('\n');
@@ -1333,15 +1333,15 @@ fn showInet(cfg: *const NetCfg, o: *u.Vec(u8)) void {
 fn timerText(s: InetSock) []const u8 {
     const secs = @as(f64, @floatFromInt(s.tm_when)) / 100.0;
     return switch (s.timer) {
-        1 => std.fmt.allocPrint(u.alloc, " on ({d:.2}/{d}/{d})", .{ secs, s.retrans, 0 }) catch "",
-        2 => std.fmt.allocPrint(u.alloc, " keepalive ({d:.2}/{d}/{d})", .{ secs, s.retrans, 0 }) catch "",
-        4 => std.fmt.allocPrint(u.alloc, " probe ({d:.2}/{d}/{d})", .{ secs, s.retrans, 0 }) catch "",
+        1 => u.allocPrint(u.alloc, " on ({d:.2}/{d}/{d})", .{ secs, s.retrans, 0 }) catch "",
+        2 => u.allocPrint(u.alloc, " keepalive ({d:.2}/{d}/{d})", .{ secs, s.retrans, 0 }) catch "",
+        4 => u.allocPrint(u.alloc, " probe ({d:.2}/{d}/{d})", .{ secs, s.retrans, 0 }) catch "",
         else => " off (0.00/0/0)",
     };
 }
 
 fn userNameOf(uid: u32) []const u8 {
-    const d = readFile("/etc/passwd") orelse return std.fmt.allocPrint(u.alloc, "{d}", .{uid}) catch "";
+    const d = readFile("/etc/passwd") orelse return u.allocPrint(u.alloc, "{d}", .{uid}) catch "";
     var lines = std.mem.splitScalar(u8, d, '\n');
     while (lines.next()) |l| {
         var it = std.mem.splitScalar(u8, l, ':');
@@ -1350,7 +1350,7 @@ fn userNameOf(uid: u32) []const u8 {
         const id = it.next() orelse continue;
         if ((std.fmt.parseInt(u32, id, 10) catch continue) == uid) return nm;
     }
-    return std.fmt.allocPrint(u.alloc, "{d}", .{uid}) catch "";
+    return u.allocPrint(u.alloc, "{d}", .{uid}) catch "";
 }
 
 fn showUnix(cfg: *const NetCfg, o: *u.Vec(u8)) void {
@@ -1394,14 +1394,14 @@ fn showUnix(cfg: *const NetCfg, o: *u.Vec(u8)) void {
         if (cfg.programs) {
             pstr = "-";
             for (cfg.owners) |ow| if (ow.inode == ino) {
-                pstr = std.fmt.allocPrint(u.alloc, "{d}/{s}", .{ ow.pid, ow.name }) catch "-";
+                pstr = u.allocPrint(u.alloc, "{d}/{s}", .{ ow.pid, ow.name }) catch "-";
                 break;
             };
         }
         if (cfg.programs) {
-            rows.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <5} {d: <6} {s: <11} {s: <10} {s: <13} {d: <8} {s: <19} {s}\n", .{ "unix", refc, ftxt, tt, stt, ino, pstr, path }) catch "");
+            rows.pushSlice(u.allocPrint(u.alloc, "{s: <5} {d: <6} {s: <11} {s: <10} {s: <13} {d: <8} {s: <19} {s}\n", .{ "unix", refc, ftxt, tt, stt, ino, pstr, path }) catch "");
         } else {
-            rows.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <5} {d: <6} {s: <11} {s: <10} {s: <13} {d: <8} {s}\n", .{ "unix", refc, ftxt, tt, stt, ino, path }) catch "");
+            rows.pushSlice(u.allocPrint(u.alloc, "{s: <5} {d: <6} {s: <11} {s: <10} {s: <13} {d: <8} {s}\n", .{ "unix", refc, ftxt, tt, stt, ino, path }) catch "");
         }
     }
     const title: []const u8 = if (cfg.all) "Active UNIX domain sockets (servers and established)" else if (cfg.listen) "Active UNIX domain sockets (only servers)" else "Active UNIX domain sockets (w/o servers)";

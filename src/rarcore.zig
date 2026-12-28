@@ -433,7 +433,7 @@ pub const Lz = struct {
     }
     fn dropFilter(self: *Lz) void {
         const n = self.filters.items.len;
-        if (n > 1) std.mem.copyForwards(Filter, self.filters.items[0 .. n - 1], self.filters.items[1..n]);
+        if (n > 1) u.move(Filter, self.filters.items[0 .. n - 1], self.filters.items[1..n]);
         self.filters.pop();
     }
     pub fn flush(self: *Lz, upto: u64, final: bool) void {
@@ -737,8 +737,17 @@ pub const Decoder = struct {
     broken: bool = false,
     archive_solid: bool,
 
-    pub fn init(fd: i32, solid: bool) Decoder {
-        return .{ .fd = fd, .archive_solid = solid, .lz = .{ .filters = u.Vec(Filter).init(u.alloc), .t1 = u.Vec(u8).init(u.alloc), .t2 = u.Vec(u8).init(u.alloc) } };
+    /// In place: the struct has 128 KB, nearly all zeros, which would be a constant in the binary.
+    pub fn init(self: *Decoder, fd: i32, solid: bool) void {
+        @memset(std.mem.asBytes(self), 0);
+        self.fd = fd;
+        self.archive_solid = solid;
+        self.bi.segs = &.{};
+        self.bi.seg_fd = -1;
+        self.r5.dc = 64;
+        self.r3.esc = 2;
+        self.r3.ppm.mem = &.{};
+        self.lz = .{ .filters = u.Vec(Filter).init(u.alloc), .t1 = u.Vec(u8).init(u.alloc), .t2 = u.Vec(u8).init(u.alloc) };
     }
 
     fn copyStored(self: *Decoder, e: *const Entry, sink: *Sink) Result {

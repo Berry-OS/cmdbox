@@ -10,7 +10,7 @@ fn canonical(path: []const u8, missing: Missing, symbolic: bool) ?[]const u8 {
     if (path.len == 0) return null;
     var cwd: [u.PATH_MAX]u8 = undefined;
     if (!u.ok(linux.getcwd(&cwd, cwd.len))) return null;
-    var pending = if (path[0] == '/') path else std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ std.mem.sliceTo(&cwd, 0), path }) catch return null;
+    var pending = if (path[0] == '/') path else u.allocPrint(u.alloc, "{s}/{s}", .{ std.mem.sliceTo(&cwd, 0), path }) catch return null;
     var resolved: []const u8 = "/";
     var links: usize = 0;
     while (pending.len > 0) {
@@ -24,7 +24,7 @@ fn canonical(path: []const u8, missing: Missing, symbolic: bool) ?[]const u8 {
             resolved = u.dirname(resolved);
             continue;
         }
-        const candidate = std.fmt.allocPrint(u.alloc, "{s}{s}{s}", .{ resolved, if (same(resolved, "/")) "" else "/", component }) catch return null;
+        const candidate = u.allocPrint(u.alloc, "{s}{s}{s}", .{ resolved, if (same(resolved, "/")) "" else "/", component }) catch return null;
         const st = u.stat(candidate, false);
         if (st == null) {
             if (missing == .none or missing == .last and std.mem.trim(u8, pending, "/").len > 0) return null;
@@ -36,7 +36,7 @@ fn canonical(path: []const u8, missing: Missing, symbolic: bool) ?[]const u8 {
             if (!u.ok(rc)) return null;
             const target = buf[0..rc];
             if (target.len > 0 and target[0] == '/') resolved = "/";
-            pending = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ target, pending }) catch return null;
+            pending = u.allocPrint(u.alloc, "{s}/{s}", .{ target, pending }) catch return null;
             continue;
         } else if (missing != .all and std.mem.trim(u8, pending, "/").len > 0 and st.?.mode & linux.S.IFMT != linux.S.IFDIR) return null;
         resolved = candidate;

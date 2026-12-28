@@ -13,6 +13,10 @@ const util = @import("util.zig");
 const core = @import("core.zig");
 const shell = @import("sh.zig");
 comptime {
+    const x87 = @import("x87.zig");
+    if (x87.needed) for (.{ "floor", "ceil", "floorf", "ceilf", "round" }) |name| @export(&@field(x87, name), .{ .name = name });
+    const time64 = @import("time64.zig");
+    if (time64.needed) for (.{ "localtime_r", "gmtime_r", "localtime", "gmtime", "time", "mktime", "timegm" }) |name| @export(&@field(time64, name), .{ .name = name });
     _ = @import("memops.zig"); // exports memcpy and memset
 }
 
@@ -71,6 +75,7 @@ pub const applets = [_]Applet{
     a("head", @import("headtail.zig").head),
     a("tail", @import("headtail.zig").tail),
     a("grep", @import("grep.zig").run),
+    a("rg", @import("rg.zig").run),
     a("sed", @import("sed.zig").run),
     a("awk", @import("awk.zig").run),
     a("tr", @import("tr.zig").run),
@@ -84,8 +89,15 @@ pub const applets = [_]Applet{
     a("comm", @import("textmisc.zig").comm),
     a("expand", @import("textmisc.zig").expand),
     a("unexpand", @import("textmisc.zig").unexpand),
+    a("shuf", @import("shuf.zig").run),
+    a("column", @import("column.zig").run),
+    a("strings", @import("bintext.zig").strings),
+    a("xxd", @import("bintext.zig").xxd),
     a("expr", @import("misc.zig").expr),
     a("timeout", @import("misc.zig").timeout),
+    a("watch", @import("watch.zig").run),
+    a("flock", @import("proclock.zig").flock),
+    a("setsid", @import("proclock.zig").setsid),
     a("printenv", @import("misc.zig").printenv),
     a("nproc", @import("misc.zig").nproc),
     a("tty", @import("misc.zig").tty),
@@ -98,11 +110,12 @@ pub const applets = [_]Applet{
     a("pgrep", @import("misc.zig").pgrep),
     a("pkill", @import("misc.zig").pkill),
     a("find", @import("find.zig").find),
+    a("tree", @import("tree.zig").run),
     a("xargs", @import("find.zig").xargs),
     a("stat", @import("fileutil.zig").stat),
     a("du", @import("fileutil.zig").du),
     a("dd", @import("fileutil.zig").dd),
-    a("split", @import("fileutil.zig").split),
+    a("split", @import("split.zig").run),
     a("install", @import("fileutil.zig").install),
     a("od", @import("od.zig").run),
     a("renice", @import("sysutil.zig").renice),
@@ -171,6 +184,12 @@ pub const applets = [_]Applet{
     a("lzma", @import("xz.zig").lzma),
     a("unlzma", @import("xz.zig").unlzma),
     a("lzcat", @import("xz.zig").lzcat),
+    a("patch", @import("patch.zig").run),
+    a("tar", @import("tar.zig").run),
+    a("jq", @import("jq.zig").run),
+    a("zstd", @import("zstd.zig").zstd),
+    a("unzstd", @import("zstd.zig").unzstd),
+    a("zstdcat", @import("zstd.zig").zstdcat),
     a("bzip2", @import("bzip2.zig").bzip2),
     a("bunzip2", @import("bzip2.zig").bunzip2),
     a("bzcat", @import("bzip2.zig").bzcat),
@@ -189,6 +208,10 @@ pub const applets = [_]Applet{
     a("md5sum", @import("checksum.zig").md5),
     a("sha1sum", @import("checksum.zig").sha1),
     a("sha256sum", @import("checksum.zig").sha256),
+    a("sha224sum", @import("checksum.zig").sha224),
+    a("sha384sum", @import("checksum.zig").sha384),
+    a("sha512sum", @import("checksum.zig").sha512),
+    a("b2sum", @import("checksum.zig").b2),
     // process / sys
     a("echo", core.echo),
     a("printf", @import("printf.zig").run),
@@ -226,7 +249,10 @@ pub const applets = [_]Applet{
     a("ping6", @import("nettools2.zig").ping6),
     a("wget", @import("wget.zig").run),
     a("curl", @import("curl.zig").run),
+    a("nc", @import("nc.zig").run),
     a("nslookup", @import("nettools2.zig").nslookup),
+    a("ip", @import("ip.zig").run),
+    a("ss", @import("ss.zig").run),
     a("ifconfig", @import("nettools.zig").ifconfig),
     a("netstat", @import("nettools.zig").netstat),
     a("route", @import("nettools.zig").route),
@@ -290,7 +316,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 }
 
 // simple filter applets: no fork/exec/exit, no direct fd 1 access, not interactive
-const buffered_applets = [_][]const u8{ "cut", "grep", "wc", "tac", "rev", "nl", "fold", "paste", "comm", "expand", "unexpand", "sort", "head", "base64", "md5sum", "sha256sum" };
+const buffered_applets = [_][]const u8{ "cut", "grep", "rg", "wc", "tac", "rev", "nl", "fold", "paste", "comm", "expand", "unexpand", "sort", "head", "base64", "md5sum", "sha256sum", "sha224sum", "sha384sum", "sha512sum", "b2sum" };
 
 fn runApplet(name: []const u8, run: *const fn (args: []const []const u8) u8, args: []const []const u8) u8 {
     for (buffered_applets) |n| if (std.mem.eql(u8, n, name)) {

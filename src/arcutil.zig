@@ -54,7 +54,7 @@ pub fn safePath(name: []const u8, junk: bool) ?[]const u8 {
 
 pub fn joinPath(base: []const u8, rel: []const u8) []const u8 {
     if (base.len == 0) return rel;
-    return std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ base, rel }) catch @panic("oom");
+    return u.allocPrint(u.alloc, "{s}/{s}", .{ base, rel }) catch @panic("oom");
 }
 
 /// mkdir -p for `base/rel` (all of rel when `full`, else its parent directories only).
@@ -115,11 +115,11 @@ pub fn fmtLocal(secs: i64, buf: []u8) []const u8 {
     var t: c.time_t = @intCast(secs);
     var tm: c.struct_tm = undefined;
     _ = c.localtime_r(&t, &tm);
-    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ @as(u32, @intCast(tm.tm_year + 1900)), @as(u32, @intCast(tm.tm_mon + 1)), @as(u32, @intCast(tm.tm_mday)), @as(u32, @intCast(tm.tm_hour)), @as(u32, @intCast(tm.tm_min)) }) catch "";
+    return u.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ @as(u32, @intCast(tm.tm_year + 1900)), @as(u32, @intCast(tm.tm_mon + 1)), @as(u32, @intCast(tm.tm_mday)), @as(u32, @intCast(tm.tm_hour)), @as(u32, @intCast(tm.tm_min)) }) catch "";
 }
 
 pub fn fmtDos(date: u16, time: u16, buf: []u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ @as(u32, (date >> 9)) + 1980, (date >> 5) & 15, date & 31, time >> 11, (time >> 5) & 63 }) catch "";
+    return u.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ @as(u32, (date >> 9)) + 1980, (date >> 5) & 15, date & 31, time >> 11, (time >> 5) & 63 }) catch "";
 }
 
 var overwrite_all: ?bool = null;

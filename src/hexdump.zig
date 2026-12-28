@@ -396,14 +396,14 @@ fn renderOne(o: *u.Vec(u8), it: Item, d: []const u8) void {
                 else => if (ch >= 0x20 and ch < 0x7f) blk: {
                     tmp[0] = ch;
                     break :blk tmp[0..1];
-                } else std.fmt.bufPrint(&tmp, "{o:0>3}", .{ch}) catch "",
+                } else u.bufPrint(&tmp, "{o:0>3}", .{ch}) catch "",
             };
             pad(o, s, it.width, leftFlag(it.text));
         },
         .c_ascii => {
             const ch = if (d.len > 0) d[0] else 0;
             var tmp: [8]u8 = undefined;
-            const s: []const u8 = if (ch < 32) names[ch] else if (ch == 0x7f) "del" else if (ch >= 0x80) (std.fmt.bufPrint(&tmp, "{x:0>2}", .{ch}) catch "") else blk: {
+            const s: []const u8 = if (ch < 32) names[ch] else if (ch == 0x7f) "del" else if (ch >= 0x80) (u.bufPrint(&tmp, "{x:0>2}", .{ch}) catch "") else blk: {
                 tmp[0] = ch;
                 break :blk tmp[0..1];
             };

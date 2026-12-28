@@ -107,7 +107,7 @@ const State = struct {
         if ((o.duplicates and self.count == 1) or (o.unique and self.count != 1)) return;
         if (o.count) {
             var buf: [32]u8 = undefined;
-            const prefix = std.fmt.bufPrint(&buf, "{d: >7} ", .{@as(u64, self.count)}) catch return;
+            const prefix = u.bufPrint(&buf, "{d: >7} ", .{@as(u64, self.count)}) catch return;
             self.write(prefix);
         }
         self.line(self.prev.items);
@@ -214,12 +214,12 @@ pub fn run(args: []const []const u8) u8 {
     }
     const name = if (files.len > 0) files[0] else "-";
     const source = if (std.mem.eql(u8, name, "-")) u.File{ .fd = 0 } else u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse {
-        u.errf("uniq: {s}: {s}\n", .{ name, u.strerr(u.errno(linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0))) });
+        u.errf("uniq: {s}: {s}\n", .{ name, u.strerr(u.errno(u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0))) });
         return 1;
     };
     defer if (source.fd != 0) source.close();
     const file = if (files.len == 2 and !std.mem.eql(u8, files[1], "-")) u.File.open(files[1], .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666) orelse {
-        u.errf("uniq: {s}: {s}\n", .{ files[1], u.strerr(u.errno(linux.open(u.zstr(files[1]), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666))) });
+        u.errf("uniq: {s}: {s}\n", .{ files[1], u.strerr(u.errno(u.open(u.zstr(files[1]), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666))) });
         return 1;
     } else u.File{ .fd = 1 };
     defer if (file.fd != 1) file.close();

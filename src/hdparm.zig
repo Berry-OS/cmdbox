@@ -13,7 +13,7 @@ const BLKRRPART = 0x125f;
 const BLKFLSBUF = 0x1261;
 const BLKRASET = 0x1262;
 const BLKRAGET = 0x1263;
-const BLKGETSIZE64 = 0x80081272;
+const BLKGETSIZE64 = u.BLKGETSIZE64;
 const HDIO_GETGEO = 0x0301;
 const HDIO_GET_MULTCOUNT = 0x0304;
 const HDIO_GET_32BIT = 0x0309;
@@ -68,7 +68,7 @@ pub fn hdparm(args: []const []const u8) u8 {
     }
     var status: u8 = 0;
     for (devs.items) |dev| {
-        const frc = linux.open(u.zstr(dev), .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
+        const frc = u.open(u.zstr(dev), .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
         if (!u.ok(frc)) {
             u.errf("{s}: No such file or directory\n", .{dev});
             status = 1;
@@ -153,7 +153,7 @@ pub fn hdparm(args: []const []const u8) u8 {
                     }
                 },
                 't' => {
-                    const dfd = linux.open(u.zstr(dev), .{ .ACCMODE = .RDONLY, .DIRECT = true }, 0);
+                    const dfd = u.open(u.zstr(dev), .{ .ACCMODE = .RDONLY, .DIRECT = true }, 0);
                     const rfd: i32 = if (u.ok(dfd)) @intCast(dfd) else fd;
                     const buf = u.alloc.alignedAlloc(u8, .fromByteUnits(4096), 2 * 1024 * 1024) catch continue;
                     defer u.alloc.free(buf);
@@ -192,8 +192,8 @@ pub fn hdparm(args: []const []const u8) u8 {
                         u.outf("\n Model={s}, FwRev={s}, SerialNo={s}\n", .{ trimIdent(id[54..94]), trimIdent(id[46..54]), trimIdent(id[20..40]) });
                     } else {
                         const nm = std.fs.path.basename(dev);
-                        const mp = std.fmt.allocPrint(u.alloc, "/sys/block/{s}/device/model", .{nm}) catch "";
-                        const rp = std.fmt.allocPrint(u.alloc, "/sys/block/{s}/device/rev", .{nm}) catch "";
+                        const mp = u.allocPrint(u.alloc, "/sys/block/{s}/device/model", .{nm}) catch "";
+                        const rp = u.allocPrint(u.alloc, "/sys/block/{s}/device/rev", .{nm}) catch "";
                         const model = mnt.readFile(mp) orelse "";
                         const rev = mnt.readFile(rp) orelse "";
                         u.outf("\n Model={s}, FwRev={s}, SerialNo=\n", .{ std.mem.trim(u8, model, " \n"), std.mem.trim(u8, rev, " \n") });

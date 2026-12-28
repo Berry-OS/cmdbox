@@ -128,7 +128,7 @@ pub fn nice(args: []const []const u8) u8 {
 pub fn usleep(args: []const []const u8) u8 {
     if (args.len != 1) return bad("usleep");
     const micros = std.fmt.parseInt(u64, args[0], 10) catch return bad("usleep");
-    const value = std.fmt.allocPrint(u.alloc, "{d}.{d:0>6}", .{ micros / 1000000, micros % 1000000 }) catch return 1;
+    const value = u.allocPrint(u.alloc, "{d}.{d:0>6}", .{ micros / 1000000, micros % 1000000 }) catch return 1;
     return @import("numbers.zig").sleep(&.{value});
 }
 fn bad(name: []const u8) u8 {

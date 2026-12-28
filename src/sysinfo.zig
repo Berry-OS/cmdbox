@@ -65,7 +65,7 @@ fn printId(o: *u.Vec(u8), idn: u32, want_name: bool, is_user: bool) void {
         u.errf("id: cannot find name for {s} ID {d}\n", .{ if (is_user) "user" else "group", idn });
         id_failed = true;
     }
-    const s = std.fmt.bufPrint(&tmp, "{d}", .{idn}) catch return;
+    const s = u.bufPrint(&tmp, "{d}", .{idn}) catch return;
     o.pushSlice(s);
 }
 
@@ -73,7 +73,7 @@ var id_failed = false;
 
 fn idFull(o: *u.Vec(u8), idn: u32, is_user: bool) void {
     var tmp: [64]u8 = undefined;
-    const s = std.fmt.bufPrint(&tmp, "{d}", .{idn}) catch return;
+    const s = u.bufPrint(&tmp, "{d}", .{idn}) catch return;
     o.pushSlice(s);
     const nm = if (is_user) userName(idn) else groupNameOf(idn);
     if (nm) |n| {

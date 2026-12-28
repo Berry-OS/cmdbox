@@ -88,7 +88,7 @@ fn parseStanzas(data: []const u8) []Pkg {
             if (l[0] == ' ' or l[0] == '\t') {
                 if (cur_key) |k| {
                     const prev = p.fields.get(k) orelse "";
-                    p.fields.put(u.alloc, k, std.fmt.allocPrint(u.alloc, "{s}\n{s}", .{ prev, l }) catch prev) catch {};
+                    p.fields.put(u.alloc, k, u.allocPrint(u.alloc, "{s}\n{s}", .{ prev, l }) catch prev) catch {};
                 }
                 continue;
             }
@@ -106,7 +106,7 @@ fn parseStanzas(data: []const u8) []Pkg {
 }
 
 fn statusPath() []const u8 {
-    return std.fmt.allocPrint(u.alloc, "{s}{s}/status", .{ rootdir, admindir }) catch "";
+    return u.allocPrint(u.alloc, "{s}{s}/status", .{ rootdir, admindir }) catch "";
 }
 
 fn loadStatus() []Pkg {
@@ -128,8 +128,8 @@ fn saveStatus(pkgs: []const Pkg) bool {
         o.pushSlice("\n\n");
     }
     const path = statusPath();
-    const tmp = std.fmt.allocPrint(u.alloc, "{s}-new", .{path}) catch return false;
-    const rc = linux.open(u.zstr(tmp), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const tmp = u.allocPrint(u.alloc, "{s}-new", .{path}) catch return false;
+    const rc = u.open(u.zstr(tmp), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     if (!u.ok(rc)) return false;
     var off: usize = 0;
     while (off < o.items.len) {
@@ -262,7 +262,7 @@ fn showStatus(names: []const []const u8) u8 {
 }
 
 fn infoList(name: []const u8) ?[]const u8 {
-    const p = std.fmt.allocPrint(u.alloc, "{s}{s}/info/{s}.list", .{ rootdir, admindir, name }) catch return null;
+    const p = u.allocPrint(u.alloc, "{s}{s}/info/{s}.list", .{ rootdir, admindir, name }) catch return null;
     return mnt.readFile(p);
 }
 
@@ -338,7 +338,7 @@ fn decompress(name: []const u8, data: []const u8) ?[]const u8 {
         _ = linux.close(in_p[1]);
         _ = linux.close(out_p[0]);
         _ = linux.close(out_p[1]);
-        const exe = std.fmt.allocPrint(u.alloc, "/proc/self/exe", .{}) catch "";
+        const exe = u.allocPrint(u.alloc, "/proc/self/exe", .{}) catch "";
         var av = [_]?[*:0]const u8{ u.zstr(prog).ptr, null };
         _ = linux.execve(u.zstr(exe).ptr, @ptrCast(&av), u.envp(&.{}));
         linux.exit_group(127);
@@ -400,7 +400,7 @@ fn parseTar(a: []const u8) []TarEntry {
         const kind = h[156];
         var name: []const u8 = std.mem.sliceTo(h[0..100], 0);
         if (std.mem.eql(u8, h[257..262], "ustar") and h[345] != 0) {
-            name = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ std.mem.sliceTo(h[345..500], 0), name }) catch name;
+            name = u.allocPrint(u.alloc, "{s}/{s}", .{ std.mem.sliceTo(h[345..500], 0), name }) catch name;
         }
         const body = if (off + 512 + size <= a.len) a[off + 512 .. off + 512 + size] else a[off + 512 ..];
         off += 512 + (size + 511) / 512 * 512;
@@ -443,7 +443,7 @@ fn normPath(p: []const u8) []const u8 {
     if (std.mem.eql(u8, s, ".")) return "/";
     while (s.len > 1 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
     if (s.len > 0 and s[0] == '/') return s;
-    return std.fmt.allocPrint(u.alloc, "/{s}", .{s}) catch s;
+    return u.allocPrint(u.alloc, "/{s}", .{s}) catch s;
 }
 
 fn mkdirAll(path: []const u8) void {
@@ -519,19 +519,19 @@ fn installDeb(path: []const u8) u8 {
     const version = fld(cp, "Version");
     u.outf("Selecting previously unselected package {s}.\n", .{name});
     // run preinst
-    const tmpdir = std.fmt.allocPrint(u.alloc, "{s}{s}/tmp.ci", .{ rootdir, admindir }) catch return 1;
+    const tmpdir = u.allocPrint(u.alloc, "{s}{s}/tmp.ci", .{ rootdir, admindir }) catch return 1;
     mkdirAll(tmpdir);
     for (ctrl) |e| {
         const nm = normPath(e.path);
         if (e.kind == '0' or e.kind == 0) {
             if (std.mem.eql(u8, nm, "/preinst") or std.mem.eql(u8, nm, "/postinst") or std.mem.eql(u8, nm, "/prerm") or std.mem.eql(u8, nm, "/postrm")) {
-                const sp = std.fmt.allocPrint(u.alloc, "{s}{s}", .{ tmpdir, nm }) catch continue;
+                const sp = u.allocPrint(u.alloc, "{s}{s}", .{ tmpdir, nm }) catch continue;
                 writeFile(sp, e.data, 0o755);
             }
         }
     }
     u.outf("Preparing to unpack {s} ...\nUnpacking {s} ({s}) ...\n", .{ path, name, version });
-    const pre = std.fmt.allocPrint(u.alloc, "{s}/preinst", .{tmpdir}) catch "";
+    const pre = u.allocPrint(u.alloc, "{s}/preinst", .{tmpdir}) catch "";
     if (instdir.len == 0 and !runScript(pre, &.{ "install" })) {
         u.errf("dpkg: error processing archive {s} (--install):\n new {s} package pre-installation script subprocess returned error exit status 1\n", .{ path, name });
         return 1;
@@ -541,7 +541,7 @@ fn installDeb(path: []const u8) u8 {
     var list = u.Vec(u8).init(u.alloc);
     for (files) |e| {
         const nm = normPath(e.path);
-        const dst = std.fmt.allocPrint(u.alloc, "{s}{s}", .{ instdir, nm }) catch continue;
+        const dst = u.allocPrint(u.alloc, "{s}{s}", .{ instdir, nm }) catch continue;
         list.pushSlice(nm);
         list.push('\n');
         switch (e.kind) {
@@ -555,13 +555,13 @@ fn installDeb(path: []const u8) u8 {
                 _ = linux.symlink(u.zstr(e.link).ptr, u.zstr(dst).ptr);
             },
             '1' => {
-                const tgt = std.fmt.allocPrint(u.alloc, "{s}{s}", .{ instdir, normPath(e.link) }) catch continue;
+                const tgt = u.allocPrint(u.alloc, "{s}{s}", .{ instdir, normPath(e.link) }) catch continue;
                 _ = linux.unlink(u.zstr(dst).ptr);
                 _ = linux.link(u.zstr(tgt).ptr, u.zstr(dst).ptr);
             },
             '0', 0, '7' => {
                 if (std.fs.path.dirname(dst)) |dn| mkdirAll(dn);
-                const tmp = std.fmt.allocPrint(u.alloc, "{s}.dpkg-new", .{dst}) catch continue;
+                const tmp = u.allocPrint(u.alloc, "{s}.dpkg-new", .{dst}) catch continue;
                 writeFile(tmp, e.data, e.mode);
                 if (!u.ok(linux.rename(u.zstr(tmp).ptr, u.zstr(dst).ptr))) {
                     u.errf("dpkg: error: unable to install '{s}'\n", .{dst});
@@ -573,13 +573,13 @@ fn installDeb(path: []const u8) u8 {
         if (e.kind != '2') {} else {}
     }
     // database: list file, control files, status
-    const info = std.fmt.allocPrint(u.alloc, "{s}{s}/info", .{ rootdir, admindir }) catch return 1;
+    const info = u.allocPrint(u.alloc, "{s}{s}/info", .{ rootdir, admindir }) catch return 1;
     mkdirAll(info);
-    writeFile(std.fmt.allocPrint(u.alloc, "{s}/{s}.list", .{ info, name }) catch return 1, list.items, 0o644);
+    writeFile(u.allocPrint(u.alloc, "{s}/{s}.list", .{ info, name }) catch return 1, list.items, 0o644);
     for (ctrl) |e| {
         const nm = normPath(e.path);
         if ((e.kind == '0' or e.kind == 0) and nm.len > 1 and !std.mem.eql(u8, nm, "/control")) {
-            const fn_ = std.fmt.allocPrint(u.alloc, "{s}/{s}.{s}", .{ info, name, nm[1..] }) catch continue;
+            const fn_ = u.allocPrint(u.alloc, "{s}/{s}.{s}", .{ info, name, nm[1..] }) catch continue;
             writeFile(fn_, e.data, e.mode);
         }
     }
@@ -597,7 +597,7 @@ fn installDeb(path: []const u8) u8 {
         return 1;
     }
     u.outf("Setting up {s} ({s}) ...\n", .{ name, version });
-    const post = std.fmt.allocPrint(u.alloc, "{s}/postinst", .{tmpdir}) catch "";
+    const post = u.allocPrint(u.alloc, "{s}/postinst", .{tmpdir}) catch "";
     if (instdir.len == 0 and !runScript(post, &.{ "configure" })) {
         u.errf("dpkg: error processing package {s} (--install):\n installed {s} package post-installation script subprocess returned error exit status 1\n", .{ name, name });
         return 1;
@@ -606,7 +606,7 @@ fn installDeb(path: []const u8) u8 {
 }
 
 fn writeFile(path: []const u8, data: []const u8, mode: u32) void {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @intCast(mode & 0o7777));
+    const rc = u.open(u.zstr(path), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @intCast(mode & 0o7777));
     if (!u.ok(rc)) return;
     var off: usize = 0;
     while (off < data.len) {
@@ -630,15 +630,15 @@ fn removePkg(name: []const u8, purge: bool) u8 {
         return 1;
     };
     u.outf("Removing {s} ({s}) ...\n", .{ name, fld(pkgs.items[i], "Version") });
-    const info = std.fmt.allocPrint(u.alloc, "{s}{s}/info", .{ rootdir, admindir }) catch return 1;
-    if (instdir.len == 0) _ = runScript(std.fmt.allocPrint(u.alloc, "{s}/{s}.prerm", .{ info, name }) catch "", &.{"remove"});
+    const info = u.allocPrint(u.alloc, "{s}{s}/info", .{ rootdir, admindir }) catch return 1;
+    if (instdir.len == 0) _ = runScript(u.allocPrint(u.alloc, "{s}/{s}.prerm", .{ info, name }) catch "", &.{"remove"});
     if (infoList(name)) |l| {
         // files first, directories afterwards (deepest first)
         var dirs = u.Vec([]const u8).init(u.alloc);
         var lines = std.mem.splitScalar(u8, l, '\n');
         while (lines.next()) |f| {
             if (f.len == 0 or std.mem.eql(u8, f, "/")) continue;
-            const full = std.fmt.allocPrint(u.alloc, "{s}{s}", .{ instdir, f }) catch continue;
+            const full = u.allocPrint(u.alloc, "{s}{s}", .{ instdir, f }) catch continue;
             const st = u.stat(full, false) orelse continue;
             if (st.mode & linux.S.IFMT == linux.S.IFDIR) dirs.push(full) else {
                 // conffiles stay unless purging
@@ -651,10 +651,10 @@ fn removePkg(name: []const u8, purge: bool) u8 {
             _ = linux.rmdir(u.zstr(dirs.items[k]).ptr);
         }
     }
-    if (instdir.len == 0) _ = runScript(std.fmt.allocPrint(u.alloc, "{s}/{s}.postrm", .{ info, name }) catch "", &.{"remove"});
+    if (instdir.len == 0) _ = runScript(u.allocPrint(u.alloc, "{s}/{s}.postrm", .{ info, name }) catch "", &.{"remove"});
     if (purge) {
         for ([_][]const u8{ "list", "preinst", "postinst", "prerm", "postrm", "md5sums", "conffiles" }) |ext| {
-            _ = linux.unlink(u.zstr(std.fmt.allocPrint(u.alloc, "{s}/{s}.{s}", .{ info, name, ext }) catch "").ptr);
+            _ = linux.unlink(u.zstr(u.allocPrint(u.alloc, "{s}/{s}.{s}", .{ info, name, ext }) catch "").ptr);
         }
         var out = u.Vec(Pkg).init(u.alloc);
         for (pkgs.items, 0..) |pk, j| if (j != i) out.push(pk);
@@ -674,7 +674,7 @@ fn removePkg(name: []const u8, purge: bool) u8 {
         raw.pushSlice("\nStatus: deinstall ok config-files");
         p.raw = raw.items;
         pkgs.items[i] = p;
-        _ = linux.unlink(u.zstr(std.fmt.allocPrint(u.alloc, "{s}/{s}.list", .{ info, name }) catch "").ptr);
+        _ = linux.unlink(u.zstr(u.allocPrint(u.alloc, "{s}/{s}.list", .{ info, name }) catch "").ptr);
     }
     if (!saveStatus(pkgs.items)) return 1;
     return 0;

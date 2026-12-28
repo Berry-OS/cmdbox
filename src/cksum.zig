@@ -121,7 +121,7 @@ fn tagName(a: Algo, blen: usize, buf: []u8) []const u8 {
         .sha256 => "SHA256",
         .sha384 => "SHA384",
         .sha512 => "SHA512",
-        .blake2b => if (blen == 512) "BLAKE2b" else std.fmt.bufPrint(buf, "BLAKE2b-{d}", .{blen}) catch "BLAKE2b",
+        .blake2b => if (blen == 512) "BLAKE2b" else u.bufPrint(buf, "BLAKE2b-{d}", .{blen}) catch "BLAKE2b",
     };
 }
 
@@ -238,7 +238,7 @@ pub fn run(args: []const []const u8) u8 {
                 }
             }
             f = u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse {
-                const e = std.os.linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
+                const e = u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
                 u.errf("cksum: {s}: {s}\n", .{ name, u.strerr(u.errno(e)) });
                 rc = 1;
                 continue;
@@ -283,9 +283,9 @@ pub fn run(args: []const []const u8) u8 {
             }
         } else {
             const s: []const u8 = switch (algo) {
-                .bsd => std.fmt.bufPrint(&numbuf, "{d:0>5} {d:>5}", .{ d.num, d.blocks }) catch "",
-                .sysv => std.fmt.bufPrint(&numbuf, "{d} {d}", .{ d.num, d.blocks }) catch "",
-                else => std.fmt.bufPrint(&numbuf, "{d} {d}", .{ d.num, d.size }) catch "",
+                .bsd => u.bufPrint(&numbuf, "{d:0>5} {d:>5}", .{ d.num, d.blocks }) catch "",
+                .sysv => u.bufPrint(&numbuf, "{d} {d}", .{ d.num, d.blocks }) catch "",
+                else => u.bufPrint(&numbuf, "{d} {d}", .{ d.num, d.size }) catch "",
             };
             if (false) { // GNU ignores --tag for the traditional (non-digest) algorithms
                 o.pushSlice(tg);
@@ -293,7 +293,7 @@ pub fn run(args: []const []const u8) u8 {
                 o.pushSlice(name);
                 for (") = ") |ch| o.push(ch);
                 var nb2: [32]u8 = undefined;
-                const nstr = std.fmt.bufPrint(&nb2, "{d}", .{d.num}) catch "";
+                const nstr = u.bufPrint(&nb2, "{d}", .{d.num}) catch "";
                 o.pushSlice(nstr);
             } else {
                 o.pushSlice(s);

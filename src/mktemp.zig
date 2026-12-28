@@ -88,8 +88,8 @@ pub fn run(args: []const []const u8) u8 {
     const base = if (use_tmpdir) blk: {
         if (pattern.len > 0 and pattern[0] == '/') return bad(quiet);
         const dir = tmpdir orelse u.getEnv("TMPDIR") orelse "/tmp";
-        break :blk std.fmt.allocPrint(u.alloc, "{s}/{s}{s}", .{ dir, pattern, suffix }) catch return 1;
-    } else std.fmt.allocPrint(u.alloc, "{s}{s}", .{ pattern, suffix }) catch return 1;
+        break :blk u.allocPrint(u.alloc, "{s}/{s}{s}", .{ dir, pattern, suffix }) catch return 1;
+    } else u.allocPrint(u.alloc, "{s}{s}", .{ pattern, suffix }) catch return 1;
     const offset = base.len - suffix.len - pattern.len;
     const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     var attempts: usize = 0;

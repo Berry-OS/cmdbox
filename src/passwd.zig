@@ -20,7 +20,7 @@ extern fn crypt(key: [*:0]const u8, salt: [*:0]const u8) ?[*:0]u8;
 
 fn rootPath(root: []const u8, p: []const u8) []const u8 {
     if (root.len == 0) return p;
-    return std.fmt.allocPrint(u.alloc, "{s}{s}", .{ root, p }) catch p;
+    return u.allocPrint(u.alloc, "{s}{s}", .{ root, p }) catch p;
 }
 
 fn splitFields(line: []const u8) [][]const u8 {
@@ -40,9 +40,9 @@ fn joinFields(f: []const []const u8) []const u8 {
 }
 
 fn writeAtomic(path: []const u8, data: []const u8) bool {
-    const tmp = std.fmt.allocPrint(u.alloc, "{s}+", .{path}) catch return false;
+    const tmp = u.allocPrint(u.alloc, "{s}+", .{path}) catch return false;
     const st = u.stat(path, true);
-    const fd_rc = linux.open(u.zstr(tmp), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, if (st) |s0| @intCast(s0.mode & 0o7777) else 0o600);
+    const fd_rc = u.open(u.zstr(tmp), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, if (st) |s0| @intCast(s0.mode & 0o7777) else 0o600);
     if (!u.ok(fd_rc)) return false;
     const fd: i32 = @intCast(fd_rc);
     var off: usize = 0;
@@ -150,10 +150,10 @@ fn hashPassword(pw: []const u8, algo: Algo, rounds: ?u32) ?[]const u8 {
     var salt: []const u8 = undefined;
     switch (algo) {
         .des => salt = randomSalt(2),
-        .md5 => salt = std.fmt.allocPrint(u.alloc, "$1${s}", .{randomSalt(8)}) catch return null,
-        .sha256 => salt = if (rounds) |r| std.fmt.allocPrint(u.alloc, "$5$rounds={d}${s}", .{ r, randomSalt(16) }) catch return null else std.fmt.allocPrint(u.alloc, "$5${s}", .{randomSalt(16)}) catch return null,
-        .sha512 => salt = if (rounds) |r| std.fmt.allocPrint(u.alloc, "$6$rounds={d}${s}", .{ r, randomSalt(16) }) catch return null else std.fmt.allocPrint(u.alloc, "$6${s}", .{randomSalt(16)}) catch return null,
-        .blowfish => salt = std.fmt.allocPrint(u.alloc, "$2b${d:0>2}${s}", .{ rounds orelse 5, randomSalt(22) }) catch return null,
+        .md5 => salt = u.allocPrint(u.alloc, "$1${s}", .{randomSalt(8)}) catch return null,
+        .sha256 => salt = if (rounds) |r| u.allocPrint(u.alloc, "$5$rounds={d}${s}", .{ r, randomSalt(16) }) catch return null else u.allocPrint(u.alloc, "$5${s}", .{randomSalt(16)}) catch return null,
+        .sha512 => salt = if (rounds) |r| u.allocPrint(u.alloc, "$6$rounds={d}${s}", .{ r, randomSalt(16) }) catch return null else u.allocPrint(u.alloc, "$6${s}", .{randomSalt(16)}) catch return null,
+        .blowfish => salt = u.allocPrint(u.alloc, "$2b${d:0>2}${s}", .{ rounds orelse 5, randomSalt(22) }) catch return null,
     }
     const r = crypt(u.zstr(pw).ptr, u.zstr(salt).ptr) orelse return null;
     const out = std.mem.span(r);
@@ -168,7 +168,7 @@ fn readPassword(prompt: []const u8) ?[]const u8 {
     if (c.isatty(0) != 0) {
         fd = 0;
     } else {
-        const rc = linux.open("/dev/tty", .{ .ACCMODE = .RDWR }, 0);
+        const rc = u.open("/dev/tty", .{ .ACCMODE = .RDWR }, 0);
         if (u.ok(rc)) {
             fd = @intCast(rc);
             tty_open = true;
@@ -217,12 +217,12 @@ fn daysToDate(d: i64) [10]u8 {
     const dd = doy - @divFloor(153 * mp + 2, 5) + 1;
     const m = if (mp < 10) mp + 3 else mp - 9;
     if (m <= 2) y += 1;
-    _ = std.fmt.bufPrint(&buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(@mod(y, 10000))), @as(u32, @intCast(m)), @as(u32, @intCast(dd)) }) catch {};
+    _ = u.bufPrint(&buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(@mod(y, 10000))), @as(u32, @intCast(m)), @as(u32, @intCast(dd)) }) catch {};
     return buf;
 }
 
 fn statusLine(name: []const u8, shadow: ?[]const u8) []const u8 {
-    if (shadow == null) return std.fmt.allocPrint(u.alloc, "{s} NP\n", .{name}) catch "";
+    if (shadow == null) return u.allocPrint(u.alloc, "{s} NP\n", .{name}) catch "";
     const f = splitFields(shadow.?);
     const hash: []const u8 = if (f.len > 1) f[1] else "";
     const st: []const u8 = if (hash.len == 0) "NP" else if (hash[0] == '!' or hash[0] == '*') "L" else "P";
@@ -233,7 +233,7 @@ fn statusLine(name: []const u8, shadow: ?[]const u8) []const u8 {
             return if (i < fs.len and fs[i].len > 0) fs[i] else "-1";
         }
     }.fld;
-    return std.fmt.allocPrint(u.alloc, "{s} {s} {s} {s} {s} {s} {s}\n", .{ name, st, std.mem.trim(u8, &dt, " "), g2(f, 3), g2(f, 4), g2(f, 5), g2(f, 6) }) catch "";
+    return u.allocPrint(u.alloc, "{s} {s} {s} {s} {s} {s} {s}\n", .{ name, st, std.mem.trim(u8, &dt, " "), g2(f, 3), g2(f, 4), g2(f, 5), g2(f, 6) }) catch "";
 }
 
 pub fn passwd(args: []const []const u8) u8 {
@@ -378,7 +378,7 @@ pub fn passwd(args: []const []const u8) u8 {
     const hash_idx: usize = 1;
     var msg: []const u8 = "";
     if (lock) {
-        if (sf[hash_idx].len == 0 or sf[hash_idx][0] != '!') sf[hash_idx] = std.fmt.allocPrint(u.alloc, "!{s}", .{sf[hash_idx]}) catch return 1;
+        if (sf[hash_idx].len == 0 or sf[hash_idx][0] != '!') sf[hash_idx] = u.allocPrint(u.alloc, "!{s}", .{sf[hash_idx]}) catch return 1;
         msg = "passwd: password expiry information changed.\n";
     } else if (unlock) {
         if (sf[hash_idx].len > 0 and sf[hash_idx][0] == '!') {
@@ -440,7 +440,7 @@ pub fn passwd(args: []const []const u8) u8 {
             return 10;
         };
         sf[hash_idx] = h;
-        if (use_shadow) sf[2] = std.fmt.allocPrint(u.alloc, "{d}", .{today()}) catch "0";
+        if (use_shadow) sf[2] = u.allocPrint(u.alloc, "{d}", .{today()}) catch "0";
         msg = "passwd: password updated successfully\n";
     }
     const new_line = joinFields(sf);
@@ -559,7 +559,7 @@ pub fn chpasswd(args: []const []const u8) u8 {
                 sf = tmp.items;
             }
             sf[1] = hash;
-            sf[2] = std.fmt.allocPrint(u.alloc, "{d}", .{today()}) catch "0";
+            sf[2] = u.allocPrint(u.alloc, "{d}", .{today()}) catch "0";
             shadow = replaceLine(shadow, user, joinFields(sf));
             shadow_changed = true;
         } else {

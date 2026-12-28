@@ -99,7 +99,7 @@ fn readFile(path: []const u8) ?[]u8 {
 
 fn loadProc(pid: i64) ?Proc {
     var pb: [64]u8 = undefined;
-    const sp = std.fmt.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch return null;
+    const sp = u.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch return null;
     const text = readFile(sp) orelse return null;
     const lp = std.mem.indexOfScalar(u8, text, '(') orelse return null;
     const rp = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
@@ -129,13 +129,13 @@ fn loadProc(pid: i64) ?Proc {
         }
     }
     var dp: [64]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dp, "/proc/{d}", .{pid}) catch return null;
+    const dir = u.bufPrint(&dp, "/proc/{d}", .{pid}) catch return null;
     const st = u.stat(dir, true) orelse return null;
     p.uid = st.uid;
     p.gid = st.gid;
     p.ruid = st.uid;
     var sb: [64]u8 = undefined;
-    if (readFile(std.fmt.bufPrint(&sb, "/proc/{d}/status", .{pid}) catch "")) |stt| {
+    if (readFile(u.bufPrint(&sb, "/proc/{d}/status", .{pid}) catch "")) |stt| {
         var lines = std.mem.splitScalar(u8, stt, '\n');
         while (lines.next()) |l| {
             if (std.mem.startsWith(u8, l, "Uid:")) {
@@ -148,7 +148,7 @@ fn loadProc(pid: i64) ?Proc {
         }
     }
     var cb: [64]u8 = undefined;
-    if (readFile(std.fmt.bufPrint(&cb, "/proc/{d}/cmdline", .{pid}) catch "")) |cl| {
+    if (readFile(u.bufPrint(&cb, "/proc/{d}/cmdline", .{pid}) catch "")) |cl| {
         var o = u.Vec(u8).init(u.alloc);
         var trimmed = cl;
         while (trimmed.len > 0 and trimmed[trimmed.len - 1] == 0) trimmed = trimmed[0 .. trimmed.len - 1];
@@ -160,26 +160,26 @@ fn loadProc(pid: i64) ?Proc {
 
 pub fn userName(uid: u32) []const u8 {
     if (c.getpwuid(uid)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
-    return std.fmt.allocPrint(u.alloc, "{d}", .{uid}) catch "?";
+    return u.allocPrint(u.alloc, "{d}", .{uid}) catch "?";
 }
-fn groupName(gid: u32) []const u8 {
+pub fn groupName(gid: u32) []const u8 {
     if (c.getgrgid(gid)) |p| return std.mem.sliceTo(p.*.gr_name, 0);
-    return std.fmt.allocPrint(u.alloc, "{d}", .{gid}) catch "?";
+    return u.allocPrint(u.alloc, "{d}", .{gid}) catch "?";
 }
 
 fn ttyName(nr: u64) []const u8 {
     if (nr == 0) return "?";
     const major = (nr >> 8) & 0xfff;
     const minor = (nr & 0xff) | ((nr >> 12) & 0xfff00);
-    if (major == 136) return std.fmt.allocPrint(u.alloc, "pts/{d}", .{minor}) catch "?";
+    if (major == 136) return u.allocPrint(u.alloc, "pts/{d}", .{minor}) catch "?";
     if (major == 4) {
-        if (minor < 64) return std.fmt.allocPrint(u.alloc, "tty{d}", .{minor}) catch "?";
-        return std.fmt.allocPrint(u.alloc, "ttyS{d}", .{minor - 64}) catch "?";
+        if (minor < 64) return u.allocPrint(u.alloc, "tty{d}", .{minor}) catch "?";
+        return u.allocPrint(u.alloc, "ttyS{d}", .{minor - 64}) catch "?";
     }
     if (major == 5 and minor == 0) return "tty";
     if (major == 5 and minor == 1) return "console";
-    if (major == 188) return std.fmt.allocPrint(u.alloc, "ttyUSB{d}", .{minor}) catch "?";
-    if (major == 204) return std.fmt.allocPrint(u.alloc, "ttyAMA{d}", .{minor}) catch "?";
+    if (major == 188) return u.allocPrint(u.alloc, "ttyUSB{d}", .{minor}) catch "?";
+    if (major == 204) return u.allocPrint(u.alloc, "ttyAMA{d}", .{minor}) catch "?";
     return "?";
 }
 
@@ -190,13 +190,13 @@ var mem_total_kb: u64 = 1;
 var page_kb: u64 = 4;
 
 fn fmtTime(secs: u64, bsd: bool) []const u8 {
-    if (bsd) return std.fmt.allocPrint(u.alloc, "{d}:{d:0>2}", .{ secs / 60, secs % 60 }) catch "";
+    if (bsd) return u.allocPrint(u.alloc, "{d}:{d:0>2}", .{ secs / 60, secs % 60 }) catch "";
     const d = secs / 86400;
     const h = (secs / 3600) % 24;
     const m = (secs / 60) % 60;
     const s = secs % 60;
-    if (d > 0) return std.fmt.allocPrint(u.alloc, "{d}-{d:0>2}:{d:0>2}:{d:0>2}", .{ d, h, m, s }) catch "";
-    return std.fmt.allocPrint(u.alloc, "{d:0>2}:{d:0>2}:{d:0>2}", .{ secs / 3600, m, s }) catch "";
+    if (d > 0) return u.allocPrint(u.alloc, "{d}-{d:0>2}:{d:0>2}:{d:0>2}", .{ d, h, m, s }) catch "";
+    return u.allocPrint(u.alloc, "{d:0>2}:{d:0>2}:{d:0>2}", .{ secs / 3600, m, s }) catch "";
 }
 
 fn startEpoch(p: Proc) i64 {
@@ -233,33 +233,33 @@ fn cpuPercent(p: Proc) f64 {
 
 fn cell(col: Col, p: Proc, bsd: bool, cmd_full: bool) []const u8 {
     return switch (col) {
-        .pid, .tid => std.fmt.allocPrint(u.alloc, "{d}", .{p.pid}) catch "",
-        .ppid => std.fmt.allocPrint(u.alloc, "{d}", .{p.ppid}) catch "",
-        .pgid => std.fmt.allocPrint(u.alloc, "{d}", .{p.pgrp}) catch "",
-        .sid => std.fmt.allocPrint(u.alloc, "{d}", .{p.sid}) catch "",
-        .uid => if (bsd) userName(p.uid) else std.fmt.allocPrint(u.alloc, "{d}", .{p.uid}) catch "",
-        .gid => std.fmt.allocPrint(u.alloc, "{d}", .{p.gid}) catch "",
+        .pid, .tid => u.allocPrint(u.alloc, "{d}", .{p.pid}) catch "",
+        .ppid => u.allocPrint(u.alloc, "{d}", .{p.ppid}) catch "",
+        .pgid => u.allocPrint(u.alloc, "{d}", .{p.pgrp}) catch "",
+        .sid => u.allocPrint(u.alloc, "{d}", .{p.sid}) catch "",
+        .uid => if (bsd) userName(p.uid) else u.allocPrint(u.alloc, "{d}", .{p.uid}) catch "",
+        .gid => u.allocPrint(u.alloc, "{d}", .{p.gid}) catch "",
         .user => userName(p.uid),
         .ruser => userName(p.ruid),
         .group => groupName(p.gid),
         .tty => ttyName(p.tty_nr),
         .time => fmtTime((p.utime + p.stime) / hertz, bsd),
         .cmd, .args => blk: {
-            if (p.state == 'Z') break :blk std.fmt.allocPrint(u.alloc, "[{s}] <defunct>", .{p.comm}) catch "";
+            if (p.state == 'Z') break :blk u.allocPrint(u.alloc, "[{s}] <defunct>", .{p.comm}) catch "";
             if (cmd_full and p.cmdline.len > 0) break :blk p.cmdline;
-            if (cmd_full) break :blk std.fmt.allocPrint(u.alloc, "[{s}]", .{p.comm}) catch "";
+            if (cmd_full) break :blk u.allocPrint(u.alloc, "[{s}]", .{p.comm}) catch "";
             break :blk p.comm;
         },
         .comm => p.comm,
         .stat => statStr(p),
         .s => &[_]u8{p.state},
-        .pcpu => std.fmt.allocPrint(u.alloc, "{d:.1}", .{cpuPercent(p)}) catch "",
-        .pmem => std.fmt.allocPrint(u.alloc, "{d:.1}", .{@as(f64, @floatFromInt(@as(u64, @intCast(@max(p.rss, 0))) * page_kb)) * 100.0 / @as(f64, @floatFromInt(mem_total_kb))}) catch "",
-        .vsz => std.fmt.allocPrint(u.alloc, "{d}", .{p.vsize / 1024}) catch "",
-        .rss => std.fmt.allocPrint(u.alloc, "{d}", .{@as(u64, @intCast(@max(p.rss, 0))) * page_kb}) catch "",
-        .ni => if (p.nice == 0 and false) "-" else std.fmt.allocPrint(u.alloc, "{d}", .{p.nice}) catch "",
-        .pri => std.fmt.allocPrint(u.alloc, "{d}", .{19 - (p.prio - 20)}) catch "",
-        .c => std.fmt.allocPrint(u.alloc, "{d}", .{@as(u64, @intFromFloat(@min(cpuPercent(p), 99.0)))}) catch "",
+        .pcpu => u.allocPrint(u.alloc, "{d:.1}", .{cpuPercent(p)}) catch "",
+        .pmem => u.allocPrint(u.alloc, "{d:.1}", .{@as(f64, @floatFromInt(@as(u64, @intCast(@max(p.rss, 0))) * page_kb)) * 100.0 / @as(f64, @floatFromInt(mem_total_kb))}) catch "",
+        .vsz => u.allocPrint(u.alloc, "{d}", .{p.vsize / 1024}) catch "",
+        .rss => u.allocPrint(u.alloc, "{d}", .{@as(u64, @intCast(@max(p.rss, 0))) * page_kb}) catch "",
+        .ni => if (p.nice == 0 and false) "-" else u.allocPrint(u.alloc, "{d}", .{p.nice}) catch "",
+        .pri => u.allocPrint(u.alloc, "{d}", .{19 - (p.prio - 20)}) catch "",
+        .c => u.allocPrint(u.alloc, "{d}", .{@as(u64, @intFromFloat(@min(cpuPercent(p), 99.0)))}) catch "",
         .stime, .start => fmtStart(p),
         .etime => blk: {
             const e: u64 = @intCast(@max(now_secs - startEpoch(p), 0));
@@ -267,16 +267,16 @@ fn cell(col: Col, p: Proc, bsd: bool, cmd_full: bool) []const u8 {
             const h = (e / 3600) % 24;
             const m = (e / 60) % 60;
             const s = e % 60;
-            if (d > 0) break :blk std.fmt.allocPrint(u.alloc, "{d}-{d:0>2}:{d:0>2}:{d:0>2}", .{ d, h, m, s }) catch "";
-            if (h > 0) break :blk std.fmt.allocPrint(u.alloc, "{d:0>2}:{d:0>2}:{d:0>2}", .{ h, m, s }) catch "";
-            break :blk std.fmt.allocPrint(u.alloc, "{d:0>2}:{d:0>2}", .{ m, s }) catch "";
+            if (d > 0) break :blk u.allocPrint(u.alloc, "{d}-{d:0>2}:{d:0>2}:{d:0>2}", .{ d, h, m, s }) catch "";
+            if (h > 0) break :blk u.allocPrint(u.alloc, "{d:0>2}:{d:0>2}:{d:0>2}", .{ h, m, s }) catch "";
+            break :blk u.allocPrint(u.alloc, "{d:0>2}:{d:0>2}", .{ m, s }) catch "";
         },
-        .nlwp => std.fmt.allocPrint(u.alloc, "{d}", .{p.nlwp}) catch "",
+        .nlwp => u.allocPrint(u.alloc, "{d}", .{p.nlwp}) catch "",
         .wchan => "-",
-        .psr => std.fmt.allocPrint(u.alloc, "{d}", .{p.processor}) catch "",
-        .f => std.fmt.allocPrint(u.alloc, "{d}", .{if (p.flags & 0x40 != 0) @as(u8, 1) else 0}) catch "",
+        .psr => u.allocPrint(u.alloc, "{d}", .{p.processor}) catch "",
+        .f => u.allocPrint(u.alloc, "{d}", .{if (p.flags & 0x40 != 0) @as(u8, 1) else 0}) catch "",
         .addr => "-",
-        .sz => std.fmt.allocPrint(u.alloc, "{d}", .{p.vsize / 4096}) catch "",
+        .sz => u.allocPrint(u.alloc, "{d}", .{p.vsize / 4096}) catch "",
         .lstart => blk: {
             const t = startEpoch(p);
             const tm = dt.localtime(t);
@@ -284,10 +284,10 @@ fn cell(col: Col, p: Proc, bsd: bool, cmd_full: bool) []const u8 {
             const n = dt.c.strftime(&buf, buf.len, "%a %b %e %H:%M:%S %Y", &tm);
             break :blk u.alloc.dupe(u8, buf[0..n]) catch "";
         },
-        .etimes => std.fmt.allocPrint(u.alloc, "{d}", .{@max(now_secs - startEpoch(p), 0)}) catch "",
-        .cputimes => std.fmt.allocPrint(u.alloc, "{d}", .{(p.utime + p.stime) / hertz}) catch "",
+        .etimes => u.allocPrint(u.alloc, "{d}", .{@max(now_secs - startEpoch(p), 0)}) catch "",
+        .cputimes => u.allocPrint(u.alloc, "{d}", .{(p.utime + p.stime) / hertz}) catch "",
         .bsdtime => fmtTime((p.utime + p.stime) / hertz, true),
-        .tpgid => std.fmt.allocPrint(u.alloc, "{d}", .{p.tpgid}) catch "",
+        .tpgid => u.allocPrint(u.alloc, "{d}", .{p.tpgid}) catch "",
         .rgroup => groupName(p.gid),
     };
 }

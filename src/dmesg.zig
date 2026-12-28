@@ -41,7 +41,7 @@ const Ctl = struct {
 };
 
 fn readText(path: []const u8) ?[]u8 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
+    const rc = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(rc)) return null;
     const fd: i32 = @intCast(rc);
     defer _ = linux.close(fd);
@@ -120,11 +120,11 @@ fn decodeMsg(raw: []const u8, hexenc: bool, escape: bool, utf8: bool, out: *u.Ve
                 out.pushSlice(d[k .. k + l]);
                 k += l;
             } else {
-                out.pushSlice(std.fmt.allocPrint(u.alloc, "\\x{x:0>2}", .{b}) catch "");
+                out.pushSlice(u.allocPrint(u.alloc, "\\x{x:0>2}", .{b}) catch "");
                 k += 1;
             }
         } else {
-            out.pushSlice(std.fmt.allocPrint(u.alloc, "\\x{x:0>2}", .{b}) catch "");
+            out.pushSlice(u.allocPrint(u.alloc, "\\x{x:0>2}", .{b}) catch "");
             k += 1;
         }
     }
@@ -177,7 +177,7 @@ fn jsonEscape(s: []const u8, o: *u.Vec(u8)) void {
         '\r' => o.pushSlice("\\r"),
         8 => o.pushSlice("\\b"),
         12 => o.pushSlice("\\f"),
-        else => if (b < 0x20) o.pushSlice(std.fmt.allocPrint(u.alloc, "\\u{x:0>4}", .{b}) catch "") else o.push(b),
+        else => if (b < 0x20) o.pushSlice(u.allocPrint(u.alloc, "\\u{x:0>4}", .{b}) catch "") else o.push(b),
     };
 }
 
@@ -212,9 +212,9 @@ fn printRec(ctl: *const Ctl, st: *State, r: Rec, o: *u.Vec(u8)) void {
         o.pushSlice(if (st.first_json) "\n      {\n" else ",{\n");
         st.first_json = false;
         if (ctl.decode) {
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "         \"fac\": \"{s}\",\n         \"pri\": \"{s}\",\n", .{ fac_names[fac], level_names[lvl] }) catch "");
-        } else o.pushSlice(std.fmt.allocPrint(u.alloc, "         \"pri\": {d},\n", .{r.pri}) catch "");
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "         \"time\": {d: >12.6},\n", .{secs_f}) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "         \"fac\": \"{s}\",\n         \"pri\": \"{s}\",\n", .{ fac_names[fac], level_names[lvl] }) catch "");
+        } else o.pushSlice(u.allocPrint(u.alloc, "         \"pri\": {d},\n", .{r.pri}) catch "");
+        o.pushSlice(u.allocPrint(u.alloc, "         \"time\": {d: >12.6},\n", .{secs_f}) catch "");
         o.pushSlice("         \"msg\": \"");
         jsonEscape(text.items, o);
         o.pushSlice("\"\n      }");
@@ -229,13 +229,13 @@ fn printRec(ctl: *const Ctl, st: *State, r: Rec, o: *u.Vec(u8)) void {
             continue;
         }
         first = false;
-        if (ctl.raw) o.pushSlice(std.fmt.allocPrint(u.alloc, "<{d}>", .{r.pri}) catch "");
-        if (ctl.decode and !ctl.raw) o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <6}:{s: <6}: ", .{ fac_names[fac], level_names[lvl] }) catch "");
+        if (ctl.raw) o.pushSlice(u.allocPrint(u.alloc, "<{d}>", .{r.pri}) catch "");
+        if (ctl.decode and !ctl.raw) o.pushSlice(u.allocPrint(u.alloc, "{s: <6}:{s: <6}: ", .{ fac_names[fac], level_names[lvl] }) catch "");
         if (!ctl.notime) {
             const delta_us: u64 = if (st.last_us == 0) 0 else r.ts_us -| st.last_us;
             if (ctl.use_color) o.pushSlice("\x1b[32m");
             if (ctl.delta_only) {
-                o.pushSlice(std.fmt.allocPrint(u.alloc, "[<{d: >5}.{d:0>6}>] ", .{ delta_us / 1_000_000, delta_us % 1_000_000 }) catch "");
+                o.pushSlice(u.allocPrint(u.alloc, "[<{d: >5}.{d:0>6}>] ", .{ delta_us / 1_000_000, delta_us % 1_000_000 }) catch "");
             } else {
                 if (ctl.reltime) {
                     const secs = @divFloor(abs_us, 1_000_000);
@@ -245,18 +245,18 @@ fn printRec(ctl: *const Ctl, st: *State, r: Rec, o: *u.Vec(u8)) void {
                         var tb = u.Vec(u8).init(u.alloc);
                         dt.format("%b%d %H:%M", .{ .sec = secs }, &tm, &tb);
                         if (ctl.use_color) o.pushSlice("\x1b[1m");
-                        o.pushSlice(std.fmt.allocPrint(u.alloc, "[{s}] ", .{tb.items}) catch "");
+                        o.pushSlice(u.allocPrint(u.alloc, "[{s}] ", .{tb.items}) catch "");
                     } else {
                         const dd: f64 = @as(f64, @floatFromInt(delta_us)) / 1e6;
-                        o.pushSlice(std.fmt.allocPrint(u.alloc, "[{s}] ", .{fmtPlus(dd)}) catch "");
+                        o.pushSlice(u.allocPrint(u.alloc, "[{s}] ", .{fmtPlus(dd)}) catch "");
                     }
                 }
                 if (ctl.ctime) {
                     var tb = u.Vec(u8).init(u.alloc);
                     formatCtime(@divFloor(abs_us, 1_000_000), &tb);
                     if (ctl.delta) {
-                        o.pushSlice(std.fmt.allocPrint(u.alloc, "[{s} <{d: >5}.{d:0>6}>] ", .{ tb.items, delta_us / 1_000_000, delta_us % 1_000_000 }) catch "");
-                    } else o.pushSlice(std.fmt.allocPrint(u.alloc, "[{s}] ", .{tb.items}) catch "");
+                        o.pushSlice(u.allocPrint(u.alloc, "[{s} <{d: >5}.{d:0>6}>] ", .{ tb.items, delta_us / 1_000_000, delta_us % 1_000_000 }) catch "");
+                    } else o.pushSlice(u.allocPrint(u.alloc, "[{s}] ", .{tb.items}) catch "");
                 } else if (ctl.iso) {
                     const secs = @divFloor(abs_us, 1_000_000);
                     const usec: u64 = @intCast(@mod(abs_us, 1_000_000));
@@ -265,11 +265,11 @@ fn printRec(ctl: *const Ctl, st: *State, r: Rec, o: *u.Vec(u8)) void {
                     dt.format("%Y-%m-%dT%H:%M:%S", .{ .sec = secs }, &tm, &tb);
                     const off: i64 = tm.tm_gmtoff;
                     const a: u64 = @intCast(if (off < 0) -off else off);
-                    o.pushSlice(std.fmt.allocPrint(u.alloc, "{s},{d:0>6}{c}{d:0>2}:{d:0>2} ", .{ tb.items, usec, @as(u8, if (off < 0) '-' else '+'), a / 3600, (a % 3600) / 60 }) catch "");
+                    o.pushSlice(u.allocPrint(u.alloc, "{s},{d:0>6}{c}{d:0>2}:{d:0>2} ", .{ tb.items, usec, @as(u8, if (off < 0) '-' else '+'), a / 3600, (a % 3600) / 60 }) catch "");
                 } else if (!ctl.reltime) {
                     if (ctl.delta) {
-                        o.pushSlice(std.fmt.allocPrint(u.alloc, "[{d: >5}.{d:0>6} <{d: >5}.{d:0>6}>] ", .{ r.ts_us / 1_000_000, r.ts_us % 1_000_000, delta_us / 1_000_000, delta_us % 1_000_000 }) catch "");
-                    } else o.pushSlice(std.fmt.allocPrint(u.alloc, "[{d: >5}.{d:0>6}] ", .{ r.ts_us / 1_000_000, r.ts_us % 1_000_000 }) catch "");
+                        o.pushSlice(u.allocPrint(u.alloc, "[{d: >5}.{d:0>6} <{d: >5}.{d:0>6}>] ", .{ r.ts_us / 1_000_000, r.ts_us % 1_000_000, delta_us / 1_000_000, delta_us % 1_000_000 }) catch "");
+                    } else o.pushSlice(u.allocPrint(u.alloc, "[{d: >5}.{d:0>6}] ", .{ r.ts_us / 1_000_000, r.ts_us % 1_000_000 }) catch "");
                 }
             }
             if (ctl.use_color) {
@@ -287,8 +287,8 @@ fn printRec(ctl: *const Ctl, st: *State, r: Rec, o: *u.Vec(u8)) void {
 fn fmtPlus(v: f64) []const u8 {
     // C's %+11.6f
     var buf: [48]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "+{d:.6}", .{v}) catch return "";
-    return std.fmt.allocPrint(u.alloc, "{s: >11}", .{s}) catch s;
+    const s = u.bufPrint(&buf, "+{d:.6}", .{v}) catch return "";
+    return u.allocPrint(u.alloc, "{s: >11}", .{s}) catch s;
 }
 
 fn printText(ctl: *const Ctl, ln: []const u8, lvl: u32, o: *u.Vec(u8)) void {
@@ -525,7 +525,7 @@ pub fn dmesg(args: []const []const u8) u8 {
     var kfd: i32 = -1;
     if (file_arg) |fname| {
         const st = u.stat(fname, true) orelse {
-            const rc = linux.open(u.zstr(fname), .{ .ACCMODE = .RDONLY }, 0);
+            const rc = u.open(u.zstr(fname), .{ .ACCMODE = .RDONLY }, 0);
             u.errf("dmesg: cannot open {s}: {s}\n", .{ fname, u.strerr(u.errno(rc)) });
             return 1;
         };
@@ -560,7 +560,7 @@ pub fn dmesg(args: []const []const u8) u8 {
         parseSyslogLines(buf[0..r], &recs);
         clear_after = false;
     } else {
-        const fd_rc = linux.open("/dev/kmsg", .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
+        const fd_rc = u.open("/dev/kmsg", .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
         if (!u.ok(fd_rc)) {
             u.errf("dmesg: read kernel buffer failed: {s}\n", .{u.strerr(u.errno(fd_rc))});
             return 1;

@@ -38,7 +38,7 @@ fn quoteBash(a: std.mem.Allocator, value: []const u8) []const u8 {
                 else => {
                     if (ch < 32 or ch == 127) {
                         var b: [8]u8 = undefined;
-                        o.pushSlice(std.fmt.bufPrint(&b, "\\{o:0>3}", .{ch}) catch "");
+                        o.pushSlice(u.bufPrint(&b, "\\{o:0>3}", .{ch}) catch "");
                     } else o.push(ch);
                 },
             }
@@ -119,7 +119,7 @@ fn decode(a: std.mem.Allocator, text: []const u8, is_argument: bool, is_echo: bo
                     const loc = std.mem.sliceTo(c.setlocale(c.LC_CTYPE, null), 0);
                     if (value > 127 and (std.mem.eql(u8, loc, "C") or std.mem.eql(u8, loc, "POSIX"))) {
                         var literal: [16]u8 = undefined;
-                        const text_value = if (value <= 0xffff) std.fmt.bufPrint(&literal, "\\u{X:0>4}", .{value}) catch return null else std.fmt.bufPrint(&literal, "\\U{X:0>8}", .{value}) catch return null;
+                        const text_value = if (value <= 0xffff) u.bufPrint(&literal, "\\u{X:0>4}", .{value}) catch return null else u.bufPrint(&literal, "\\U{X:0>8}", .{value}) catch return null;
                         bytes.pushSlice(text_value);
                         continue;
                     }
@@ -230,7 +230,7 @@ pub fn run(all_args: []const []const u8) u8 {
                     break :blk 0;
                 };
                 var buf: [32]u8 = undefined;
-                const value = std.fmt.bufPrint(&buf, "{d}", .{width}) catch return 1;
+                const value = u.bufPrint(&buf, "{d}", .{width}) catch return 1;
                 spec.pushSlice(value);
                 i += 1;
             } else while (i < format.len and std.ascii.isDigit(format[i])) : (i += 1) spec.push(format[i]);
@@ -244,7 +244,7 @@ pub fn run(all_args: []const []const u8) u8 {
                     };
                     if (precision >= 0) {
                         var buf: [32]u8 = undefined;
-                        const value = std.fmt.bufPrint(&buf, "{d}", .{precision}) catch return 1;
+                        const value = u.bufPrint(&buf, "{d}", .{precision}) catch return 1;
                         spec.pushSlice(value);
                     } else spec.pop();
                     i += 1;
@@ -349,7 +349,7 @@ fn numFail(value: []const u8, no_digits: bool, trailing: bool, errnum: c_int) vo
 }
 
 fn quoteGnuSingle(v: []const u8) []const u8 {
-    return std.fmt.allocPrint(scratch, "'{s}'", .{v}) catch v;
+    return u.allocPrint(scratch, "'{s}'", .{v}) catch v;
 }
 
 /// GNU printf %q (quotearg shell-escape style)
@@ -376,7 +376,7 @@ fn quoteGnu(v: []const u8) []const u8 {
             27 => out.pushSlice("\\033"),
             '\'' => out.pushSlice("\\'"),
             '\\' => out.pushSlice("\\\\"),
-            else => if (b < 0x20 or b == 0x7f) out.pushSlice(std.fmt.allocPrint(scratch, "\\{o:0>3}", .{b}) catch "") else out.push(b),
+            else => if (b < 0x20 or b == 0x7f) out.pushSlice(u.allocPrint(scratch, "\\{o:0>3}", .{b}) catch "") else out.push(b),
         };
         out.push('\'');
         return out.items;

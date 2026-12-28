@@ -66,7 +66,7 @@ fn runInner(args: []const []const u8) u8 {
     defer output.deinit();
     for (files.items) |name| {
         const file = if (same(name, "-")) u.File{ .fd = 0 } else u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse {
-            u.errf("cat: {s}: {s}\n", .{ name, u.strerr(u.errno(linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0))) });
+            u.errf("cat: {s}: {s}\n", .{ name, u.strerr(u.errno(u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0))) });
             failed = true;
             continue;
         };

@@ -14,6 +14,9 @@ pub fn build(b: *std.Build) void {
     ) orelse .ReleaseSmall;
     const strip = b.option(bool, "strip", "Strip symbols (default: true)") orelse true;
 
+    // no traces to print in a release build, so no tables for them (300 KB)
+    const small = optimize == .ReleaseSmall and strip;
+
     const exe = b.addExecutable(.{
         .name = "cmdbox",
         .linkage = .static,
@@ -24,8 +27,16 @@ pub fn build(b: *std.Build) void {
             .single_threaded = true,
             .link_libc = true,
             .strip = strip,
+            .unwind_tables = if (small) .none else null,
+            .omit_frame_pointer = if (small) true else null,
         }),
     });
+    if (small) {
+        exe.lto = .full;
+        exe.link_function_sections = true;
+        exe.link_data_sections = true;
+        exe.link_gc_sections = true;
+    }
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);

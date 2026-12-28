@@ -12,13 +12,13 @@ Bash 5.3.9 の sh モード。バージョンによって終了コード等が�
 |---|---|
 | echo / printf | GNU 形式の数値・文字列・浮動小数点の書式、書式再利用、エスケープ、ESC・SGR、`%b`、`\c` |
 | base64 | GNU の encode/decode、wrap、ignore-garbage、ファイル・標準入力 |
-| md5sum / sha1sum / sha256sum | ストリーム計算、text/binary、チェック、quiet/status/strict、BSD tag、escaped filename、NUL 出力 |
+| md5sum / sha1sum / sha224sum / sha256sum / sha384sum / sha512sum / b2sum | ストリーム計算、text/binary、チェック、quiet/status/strict、BSD tag、escaped filename、NUL 出力 |
 | gzip / gunzip / zcat | gzip形式、ストリーム圧縮・展開、CRC/サイズ検証、連結member、`-d -c -k -f -n -N -r -t -S`、圧縮レベル1〜9 |
 | whoami / groups / nice / pwdx | ユーザー・グループ表示、niceness指定とexec、PIDのcwd表示 |
 | cat | `-n -b -s -E -T -v -A`、複数ファイルをまたぐ行状態 |
 | wc | 行・単語・バイト・文字・最大表示幅、合計、files0-from、C/UTF-8 の文字処理 |
 | head / tail | 行・バイト、正負・`+N`、サイズ接尾辞、`-q -v -z`。tail の基本的な `-f` |
-| grep | BRE/ERE/F、複数パターン・パターンファイル、単語・全行、前後行、再帰、最大件数、`-o -l -L -c -n -b -q -z`、カラー |
+| grep | BRE/ERE/F、複数パターン・パターンファイル、単語・全行、前後行、再帰、最大件数、`-o -l -L -c -n -b -q -z`、`-P`（独自の Perl 互換エンジン）、カラー |
 | sed | GNU sed 4.9 と照合（`tests/sed_compat.py`）。ストリーム処理（`yes \| sed 3q` が終了）、アドレス `N` `$` `/re/IM` `\%re%` `first~step` `addr,+N` `addr,~N` `0,/re/`、全コマンド `{ } = a b c d D e F g G h H i l n N p P q Q r R s t T v w W x y z : #`、s フラグ `g p N i I m M e w`、`\U \L \u \l \E`・`\n \t \xHH \oNNN \dNNN \cX`、`\w \s \b \< \>`、`-n -e -f -E -r -i[SUF] -s -z -u -l --posix --sandbox --expression= --file=` と長いオプションの省略形。`--debug` の整形出力と UTF-8 ロケール固有の挙動は未対応 |
 | awk | gawk 5.3 と照合（`tests/awk_compat.py`）。POSIX awk 全体と、`gensub gsub sub match(配列) split(seps) asort asorti strftime systime mktime strtonum and or xor lshift rshift compl typeof isarray`、`BEGINFILE/ENDFILE`、`RT`、正規表現 RS、`IGNORECASE`、`printf` 全書式、`getline` 各形式、パイプ・ファイルへのリダイレクト、`-F -v -f -e --source --assign --field-separator`。`-b`/UTF-8 ロケールでは文字単位。`FPAT`・`patsplit`・`PROCINFO`（version/pid/uid 等の基本項目）に対応。`@include`・`-M`（多倍長）・`--profile` は未対応 |
 | sort | 数値・一般数値、キー・区切り、逆順・安定・一意・検査、大小文字・空白、出力ファイル、NUL 区切り |
@@ -56,9 +56,10 @@ GNU の仕様に合わせて実装し直したコマンド（`tests/basic_compat
 | nice / killall | nice の `-n -N --adjustment` と `-10`/`--10`、終了コード 125/126/127。killall（psmisc）の `-e -I -g -i -l -q -r -s -u -v -w -y -o` と `-SIG` |
 | sort / head / tail / uniq | sort: GNU の全順序オプション（`-b -d -f -g -h -i -M -n -R -r -V`）、`-k`/`-t`、`-c -C -m -s -u -z -o`、`--sort=WORD`、`--files0-from`、`--random-source`。head/tail: `-n -c` の `+N`/`-N`/サイズ接尾辞、`-q -v -z`、tail の `-f -F --pid -s --retry`。uniq: `-c -d -D -u -i -f -s -w -z`、`--all-repeated[=M]`、`--group[=M]` |
 | tac / rev / nl / fold / paste / comm / expand / unexpand | GNU coreutils 準拠（`nl` の `-b -n -w -s -v -i -l`、`paste -d -s -z` と `-` の共有、`comm -123 --total` など） |
+| rg | ripgrep 14.1.1 と照合（`tests/rg_compat.py`、`tests/pcre_compat.py`）。複数プロセスで並列に検索（`-j`、`tests/rg_parallel.py`）。`-P`・`--engine auto` は先読み・後読み・後方参照・再帰・条件・`\K` 等を持つ独自の Perl 互換エンジン。独自の線形時間エンジンによる Rust 形式の正規表現（Unicode クラス・`\p{…}`・`\b{start}` 等・フラグ・名前付きグループ）、`-e -f -F -i -s -S -w -x -v -U --multiline-dotall --crlf --null-data`、`.gitignore`/`.ignore`/`.rgignore`/exclude/グローバル設定、`-g --iglob -t -T --type-add -u -. -L -d --files`、`-n --column -b -o -r -A -B -C -M -m -c -l -q --vimgrep --json --stats --passthru --sort --heading --colors`、`-z --pre -E` |
 | expr / timeout / printenv / nproc / tty / arch / truncate / link / unlink / uptime / pidof / pgrep / pkill | expr の全演算子・`match`/`substr`/`index`/`length`・正規表現、timeout の `-s -k --preserve-status --foreground -v` と終了コード 124/125/126/127/137、procps 形式の pgrep/pkill（`-f -x -n -o -u -U -P -g -s -l -a -c -d -v -i`）、pidof（`-s -o -x`） |
 | find / xargs | GNU findutils と照合（`tests/findutils_compat.py`）。find: `-H -L -P`、`-name -iname -path -ipath -regex -type -size -mtime -mmin -atime -ctime -newer -perm -user -group -uid -gid -links -inum -empty -readable -writable -executable`、`-maxdepth -mindepth -depth -xdev -prune`、`-print -print0 -printf -ls -delete -quit -exec/-execdir/-ok（; と +）`、`! -a -o , ( )`。xargs: `-0 -d -E -I -i -L -n -s -r -t -a`、引用・エスケープ、終了コード 123/124/125/126/127 |
-| stat / du / dd / split / install / od | GNU coreutils 9.10 と照合（`tests/fileutil_compat.py`、133 項目）。od: `-A -j -N -t`（a c d f o u x・サイズ・z）`-v -w -b -c -d -f -h -i -l -o -s -x --endian`、重複行の `*`、複数 `-t` の桁揃え。stat: 既定の長形式・`-c`/`--printf`（幅・フラグ付き書式）・`-t`・`-L`・`-f`（ファイルシステム）。du: `-a -b -B -c -d -D -h --si -k -l -m -L -P -s -S -x --apparent-size --exclude --inodes --time -0 -t`。dd: オペランド全般（`bs ibs obs cbs count skip seek conv iflag oflag status`）と GNU 形式の統計出力。split: `-l -b -C -n -a -d -x -e --additional-suffix --verbose`。install: `-d -D -m -o -g -p -t -T -v -b -S -C` |
+| stat / du / dd / split / install / od | GNU coreutils 9.10 と照合（`tests/fileutil_compat.py`、133 項目）。od: `-A -j -N -t`（a c d f o u x・サイズ・z）`-v -w -b -c -d -f -h -i -l -o -s -x --endian`、重複行の `*`、複数 `-t` の桁揃え。stat: 既定の長形式・`-c`/`--printf`（幅・フラグ付き書式）・`-t`・`-L`・`-f`（ファイルシステム）。du: `-a -b -B -c -d -D -h --si -k -l -m -L -P -s -S -x --apparent-size --exclude --inodes --time -0 -t`。dd: オペランド全般（`bs ibs obs cbs count skip seek conv iflag oflag status`）と GNU 形式の統計出力。split: `-l -b -C -n -a -d -x -e --additional-suffix --verbose`。install: `-d -D -m -o -g -p -t -T -v -b -S -C` split: `-n`（N・K/N・l/N・l/K/N・r/N・r/K/N）、`--filter`、`-d -x`・開始番号、接尾辞の自動延長、`-t -u -e -a`、入力ファイルの上書き防止（`tests/split_compat.py`。期待値は GNU の文書による。実物の GNU split とは照合していない） |
 | df / free | df の `-a -B -h -H -i -k -l -m -P -t -T -x --total`、free の `-b -k -m -g -h --si -l -t -v -w -s -c` |
 
 上記以外にも mount、umount、reboot、poweroff、halt、ping、wget、nslookup、
@@ -93,7 +94,7 @@ ifconfig、netstat、route、usleep、help を実装している。
   `read`（`-a -d -n -N -t -u -r -p`）、`printf -v`・`%q`・`%(fmt)T`、`shopt`（一覧・`-s -u -q -p`・`nullglob dotglob extglob lastpipe nocasematch` は動作に反映）、
   `pushd / popd / dirs`、`type -t/-a/-p/-P`、`builtin`、`wait -n`、`trap … RETURN`・`trap -p SIG`、`FUNCNAME`、`PIPESTATUS`、`BASH_REMATCH`、
   `UID EUID BASHPID SECONDS EPOCHSECONDS OSTYPE`
-- **ジョブ制御**（対話時・端末あり。`tests/jobctl_compat.py` が pty 経由で確認）: `&`（`[1] pid` 表示）、`jobs`（`-l -p -r -s`、bash と同じ桁・`+`/`-` 印）、`fg` / `bg`、`%n %% %+ %- %str %?str`、Ctrl-Z で停止（パイプライン全体）、Ctrl-C、`kill %n`（プロセスグループへ送信）、`wait %n`、`disown`、終了ジョブの通知（`Done` / `Exit N` / `Terminated`）、端末属性の復元
+- **ジョブ制御**（対話時・端末あり。`tests/jobctl_compat.py` が pty 経由で確認）: `&`（`[1] pid` 表示）、`jobs`（`-l -p -r -s`、bash と同じ桁・`+`/`-` 印）、`fg` / `bg`、`%n %% %+ %- %str %?str`、Ctrl-Z で停止（パイプライン全体）、Ctrl-C、`kill %n`（プロセスグループへ送信）、`wait %n`、`disown`、終了ジョブの通知（`Done` / `Exit N` / `Terminated`）、端末属性の復元 終わったジョブは次のプロンプトの直前にだけ報告して一覧から外すので、同じ行の `cmd & kill %1; wait %1` は負荷が高くても終了状態を返す（bash は報告が先になると `no such job` になる）。報告後も `wait PID` は直近 64 個の終了状態を返す。
 - **対話**: PS1/PS2、複数行入力、Ctrl-C（130）、構文エラーからの復帰、Ctrl-D
 - PATH に無いアプレット名はこのバイナリ自身で実行する（`cmdbox sh -c 'ls'` でも動く）
 
@@ -103,10 +104,30 @@ ifconfig、netstat、route、usleep、help を実装している。
 - シェルは `coproc`、`declare -f` による関数本体の出力、`trap … DEBUG`（受け付けるだけで発火しない）、
   `compgen` / `caller` / `help` / `enable`、`${x@A}` 等の一部 `@` 変換、対話時の行編集・履歴を実装していない。
   連想配列の列挙順は挿入順（bash はハッシュ順）。
-- grep の `-P`、一部の GNU 正規表現拡張、NUL を含む正規表現の処理などに差分がある。
+- 一部の GNU 正規表現拡張、NUL を含む正規表現の処理などに差分がある。
   正規表現は静的リンクした musl の POSIX エンジンを使用する。
+- `-P`（rg・grep）は PCRE2 のライブラリではなく独自のバックトラック方式のエンジンで、JIT は無い。探索量に上限があり、
+  破滅的なパターンは「match limit exceeded」で終わる。callout は未対応。
+- rg は並列でも出力は常にパス順。圧縮ファイル（`-z`）は gzip/bzip2/xz/lzma/zstd を内蔵で、lz4/brotli は外部コマンドで読む。ripgrep とわざと違えた点: `.gitignore` は git と同じ解釈にする
+  （`[!a]` は `/` に一致しない、`a//` は何にも一致しない、親ディレクトリのパス付き規則）、
+  `-v --stop-on-nonmatch` は常に止まる、最左の一致を取りこぼす不具合は再現しない、`-U -o` は空の一致の行を出す場合がある。
+- jq: メモリの解放は入力値ごと（1つの値の処理中は解放しない）。`--stream` は値全体を読んでから流す。
+  構文エラーの文言は本家より短い場合がある。
+- tar: `--listed-incremental` 等の増分バックアップ、マルチボリューム、テープ操作は無い。xattr・ACL・SELinux の指定は受け付けるだけ。
+- patch: git のバイナリ差分は無い（その旨を表示して終了する）。ed 形式は `diff -e` が出す命令（a c d i と `s/.//`）だけを内蔵で処理し、外部の ed は呼ばない。`--merge` は、当てる場所が複数考えられる曖昧な入力では、競合の置き場所や表示する行番号が GNU patch と違うことがある。
+- zstd: 辞書は使えるが（`-D`・`--patch-from`）、作れない（`--train` は無い）。`-T`・`--adapt` は受け付けるだけ。圧縮率は本家とほぼ同じ（ソースコード 15 MB で、レベル 13 は約 8 % 小さく、19 は約 1 % 大きい）。圧縮の速度は本家の 1/2〜1/4、展開はほぼ同じ。
+- ip: `link addr route rule neigh netns tuntap monitor` のみ（`tunnel xfrm mptcp macsec token …` は無い）。
+  テスト環境のカーネルに機能が無いため、`ip rule`、独自テーブル、IPv4 マルチパス、dummy/vlan/macvlan/vxlan/vrf 等の作成は本家との照合ができていない。
+- ss: TCP/UDP/RAW/SCTP/DCCP/MPTCP/UNIX/packet/netlink。`--vsock --tipc --xdp`、`-E`、`-D`、SELinux、BPF の詳細は無い。
+  テスト環境のカーネルには `unix_diag`・`udp_diag` が無いため、UNIX/UDP は `/proc/net` から読む経路で照合した。`-K` は未検証。
+- nc: TLS、プロキシ、`-e` は無い。
 - sed の `\`` `\'`（M モードのバッファ境界）、`-z` と M モードの組合せ、Unicode の大文字小文字変換は未対応。NUL を含むパターンスペースへの正規表現は NUL で打ち切られる。word 境界を含む正規表現の `g` 置換は musl 正規表現の制約により低速な経路を使う。
-- sort はメモリ内ソート。GNU の外部ソート・locale 照合・完全な version sort 等は未達。
+- メモリより大きい入力（`tests/small_memory.py`・`tests/large_file.py`）: sort・diff・strings・xz/lzma の圧縮・tac・shuf・split・xxd -r・rpm2cpio・
+  `zstd -l`・`xz -l`・`curl -T/-d/-F`/`file://`・`wget --post-file`・column・端末での less/more・patch の対象ファイルは、入力全体をメモリに置かない。sort は使えるメモリの 1/4（`-S` で変更）を超えると、整列済みの断片を
+  `-T`・`$TMPDIR` の名前の無い一時ファイルに書いてマージする。どちらも無ければ `/tmp`・`/var/tmp`・現在のディレクトリのうち、メモリ上（tmpfs）でない最初の場所を使い、全部だめなら `/tmp`（断片は圧縮しない。`--compress-program` は受け付けるだけ）。
+  diff は、最初の違いから最後の違いまでの行について 1 行あたり約 50 バイトを使う（行の内容は読み直す）。
+  全体を読むもの: jq の 1 つの値、patch の差分そのもの、`patch --merge` と ed 形式の対象ファイル。1 行は必ずメモリに収まる必要がある。
+- sort の locale 照合・完全な version sort 等は未達。
 - diff の `-D/--ifdef`、`--GTYPE-group-format` / `--line-format` 系、`-l/--paginate` は未実装（`diff3` と `sdiff` コマンドも無し）。
   曖昧な最小差分の選択は GNU と異なる場合がある。極端に異なる大入力では
   trace メモリを制限し、一つの変更区間へフォールバックする。
@@ -180,7 +201,7 @@ cutの範囲指定とオプションの検証を行う。64 MiBの入力を32 Mi
 | xz / unxz / xzcat / lzma / unlzma / lzcat | xz.zig + lzmacodec.zig: own LZMA/LZMA2 encoder and decoder; .xz (crc32/crc64/sha256/none, concatenated streams, -l) and .lzma; cross-checked in both directions with xz 5.8.2. Compression ratio is a few percent below xz on text (greedy hash-chain parser, no optimal parsing), no multithreading, input is read fully for compression |
 | bzip2 / bunzip2 / bzcat | bzip2.zig: own BWT compressor and decoder (multi-block, concatenated streams, -1..-9, -d -z -t -c -k -f -q -v); messages and exit codes compared with bzip2 1.0.8; output sizes within a few bytes of the reference. Not supported: randomised blocks, -vv block details |
 | cpio | cpio.zig: -o -i -p -t, newc/crc/odc/bin (archives are byte-identical to GNU cpio 2.15; extraction, listing, hard links, -d -m -u -v -V -0 -L -R -D -F -I -O -f -n -B -C -l --quiet --no-absolute-filenames compared with the reference). Not supported: tar/ustar formats, -A append, -r rename, multi-volume |
-| rpm2cpio | rpm2cpio.zig: skips lead/signature/header and writes the payload; gzip, xz, bzip2, lzma and zstd payloads (zstd via the Zig standard library, 64 MiB window), uncompressed payloads; the whole package is read into memory |
+| rpm2cpio | rpm2cpio.zig: skips lead/signature/header and writes the payload; gzip, xz, bzip2, lzma and zstd payloads (zstd via zstdcodec.zig), uncompressed payloads |
 | unzip | zip.zig: ZIP and ZIP64, stored + deflate, self-extractor prefixes. `-l -v -t -p -c -q -o -n -j -D -d DIR -x`, `-Z1`, patterns. File names are decoded as UTF-8 flag (bit 11) → Info-ZIP Unicode Path field → `-O/-I/--charset` (default `auto`: UTF-8, then CP932/Shift_JIS, EUC-JP, CP437), so archives from Japanese Windows extract with correct names (tables in `charset_tables.zig`, generated by `tools/gen_charset.py`). Rejects `..`/absolute paths, symlinks with unsafe targets, never writes through symlinks. Verified against Info-ZIP unzip on real archives (`tests/archive_compat.py`). Encrypted entries: ZipCrypto and WinZip AES-128/256 (`-P PASSWORD`, or asked on the terminal; wrong passwords exit with 82). Split archives `NAME.z01 … NAME.zip` are read transparently. Not supported: bzip2/LZMA/deflate64 members, AES-192, zipinfo output other than `-Z1` |
 | zip | zip.zig: create/update/delete (`-r -j -q -y -D -u -f -d -m -x -i -@ -0..-9`), deflate with store fallback, UT timestamps, Unix modes and symlinks (`-y`), ZIP64 for >4 GiB files / >65535 entries. `--charset NAME` (`-UN=NAME`) stores names as UTF-8 (default, bit 11 set) or CP932/CP437/Latin-1 (plus a Unicode Path field). `-P PASSWORD` / `-e` encrypt with ZipCrypto, `--aes256` / `--aes128` with WinZip AES (AE-2). Output accepted by Info-ZIP unzip, 7-Zip and Python zipfile. Not supported: `-FS`, writing split archives, comments |
 | unrar | unrar.zig + rarcore.zig + rar3.zig + ppmd.zig: RAR 5.x/7.x (LZ, delta/E8/E8E9/ARM filters, solid, dictionaries up to 4 GiB) and RAR 2.9-4.x (LZ, PPMd var.H, standard VM filters E8/E8E9/Itanium/Delta/RGB/Audio, solid). `x e l lb v t p`, `-o+ -o- -y -ep -inul`, `-O/--charset` for OEM file names of RAR 4 archives (Unicode names are used when stored). Every extracted file is CRC-checked; 58 real RAR 4/5 archives were decoded and compared with libarchive. Encryption: RAR 5 (AES-256, PBKDF2-HMAC-SHA256, password check value, keyed checksums) and RAR 3/4 (AES-128), including encrypted headers (`-p<pw>`/`-hp<pw>`, or asked on the terminal; wrong password exits 11). Multi-volume sets (`.part1.rar …`, `.rar .r00 …`) are joined, also when started from a later volume. Not supported: RAR 1.x/2.0 compression, custom (non-standard) RARVM programs, recovery records |
@@ -221,3 +242,23 @@ cutの範囲指定とオプションの検証を行う。64 MiBの入力を32 Mi
 - **Binary files** (no `-a`): NUL bytes act as line terminators when matching, as in GNU grep, so
   `-c`/`-n` counts agree. With `-a`, patterns outside the DFA subset (back-references, `\w`, `\<`, ...)
   are still evaluated by musl's `regexec`, which stops at an embedded NUL.
+
+## New tools (jq, tar, patch, zstd, ip, ss and small ones)
+
+Each is compared with the installed original by the script named; without the original the scripts check fixed expectations.
+
+| Command | Status |
+|---------|--------|
+| jq | jq.zig + jqlang.zig + jqvalue.zig: the language of jq 1.8.1 (paths and updates, `reduce foreach label limit`, destructuring with `?//`, functions with closures, modules, `getpath … ltrimstr splits ascii @format strings`, regular expressions, dates, `$__loc__`, `input`, `limit`) and the options `-n -r -j -a -s -c -C -M -S -e -f -L --tab --indent --unbuffered --stream --stream-errors --seq --arg --argjson --slurpfile --rawfile --args --jsonargs --raw-output0`. `tests/jq_compat.py`: 1,023 recorded answers plus random programs |
+| tar | tar.zig: `-c -x -t -r -u -d -A --delete`; ustar, GNU, pax (read and write), sparse files, long names, links, devices; gzip, bzip2, xz, lzma and zstd built in; `-C -T -X --exclude --strip-components --transform -p --numeric-owner --owner --group --mode --mtime --sort -O -k -W -v --totals` … `tests/tar_compat.py` |
+| patch | patch.zig: unified, context, normal and git diffs, fuzz, offsets, `-R -N -p -F -l -f -t -E -o -r -b -V -z -B -Y -T -Z --dry-run --posix`, rename/copy/mode of git, rejects, `--merge[=diff3]`, `--ifdef`, ed scripts; messages of GNU patch 2.8. `tests/patch_compat.py` |
+| zstd / unzstd / zstdcat | zstd.zig + zstdcodec.zig: own encoder (levels 1-19, `--fast`, `--long`, checksum, dictionaries with `-D` and `--patch-from`) and decoder (windows up to 2 GiB with `--long=31`, skippable and concatenated frames), `-d -t -l -c -o -f -k -r --rm -q -v`; checked in both directions with zstd 1.5.7. `tests/zstd_compat.py` |
+| ip | ip.zig + iplink.zig + iproute.zig + ipnetns.zig: `link addr route rule neigh netns tuntap monitor` with `-4 -6 -s -d -j -p -br -o -c -t -ts -n -N -a -b -force`; same text and JSON as iproute2 6.17. `tests/ip_compat.py` runs in network namespaces of its own |
+| ss | ss.zig: `-a -l -n -r -o -e -m -p -T -i -s -t -u -w -x -0 -d -S -M -4 -6 -f -A -K -H -Q -O -N -F --tos --cgroup --inet-sockopt`, `state`/`exclude` and filter expressions; same columns as iproute2 6.17 for every terminal width. `tests/ss_compat.py` |
+| tree | tree.zig: `-a -d -l -f -L -P -I --prune --filelimit -p -u -g -s -h -D -F -Q -t -v -U -r --sort --dirsfirst -i -C -J -o`. `tests/tools_compat.py`, also for the following |
+| watch | watch.zig: `-n -d[=permanent] -t -b -e -g -q -c -p -w -x`, colours, resizing |
+| column | column.zig: util-linux: fill mode, `-t` tables with `-N -H -R -O -T -E -l -d -s -o -L`, `-J` |
+| shuf | shuf.zig: `-e -i -n -o -r -z --random-source` (same order as GNU for the same source) |
+| strings / xxd | bintext.zig: `strings -a -n -t -o -e -f -s -w`; `xxd -a -b -c -d -e -g -i -l -n -o -p -r -s -u` |
+| nc | nc.zig: TCP, UDP and Unix sockets, `-l -k -p -s -z -w -q -N -d -n -v -4 -6 -U` |
+| flock / setsid | proclock.zig: util-linux: `flock -s -x -u -n -w -o -E -c -F --verbose` on files and descriptors; `setsid -c -f -w` |

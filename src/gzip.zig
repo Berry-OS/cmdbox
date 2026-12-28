@@ -168,7 +168,7 @@ fn process(name: []const u8, opts: Options) bool {
         if (!u.listDir(name, &entries)) return false;
         var success = true;
         for (entries.items) |entry| {
-            const path = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ name, entry.name }) catch return false;
+            const path = u.allocPrint(u.alloc, "{s}/{s}", .{ name, entry.name }) catch return false;
             if (!process(path, opts)) success = false;
         }
         return success;
@@ -190,10 +190,10 @@ fn process(name: []const u8, opts: Options) bool {
     var target: ?[]const u8 = null;
     var output = u.File{ .fd = if (opts.test_only) -1 else 1 };
     if (!to_stdout and !opts.test_only) {
-        target = if (!opts.decode) std.fmt.allocPrint(u.alloc, "{s}{s}", .{ name, opts.suffix }) catch return false else blk: {
-            if (opts.restore_name and metadata.name != null) break :blk std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ u.dirname(name), metadata.name.? }) catch return false;
+        target = if (!opts.decode) u.allocPrint(u.alloc, "{s}{s}", .{ name, opts.suffix }) catch return false else blk: {
+            if (opts.restore_name and metadata.name != null) break :blk u.allocPrint(u.alloc, "{s}/{s}", .{ u.dirname(name), metadata.name.? }) catch return false;
             if (std.mem.endsWith(u8, name, opts.suffix)) break :blk name[0 .. name.len - opts.suffix.len];
-            if (std.mem.endsWith(u8, name, ".tgz")) break :blk std.fmt.allocPrint(u.alloc, "{s}.tar", .{name[0 .. name.len - 4]}) catch return false;
+            if (std.mem.endsWith(u8, name, ".tgz")) break :blk u.allocPrint(u.alloc, "{s}.tar", .{name[0 .. name.len - 4]}) catch return false;
             return false;
         };
         if (same(target.?, name)) return false;

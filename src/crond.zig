@@ -83,7 +83,7 @@ fn parseCrontab(data: []const u8, user: []const u8, out: *u.Vec(Entry)) void {
             if (ok and !std.ascii.isDigit(l[0])) {
                 var v = std.mem.trim(u8, l[eq + 1 ..], " \t");
                 if (v.len >= 2 and (v[0] == '"' or v[0] == '\'') and v[v.len - 1] == v[0]) v = v[1 .. v.len - 1];
-                env.push(std.fmt.allocPrint(u.alloc, "{s}={s}", .{ l[0..eq], v }) catch continue);
+                env.push(u.allocPrint(u.alloc, "{s}={s}", .{ l[0..eq], v }) catch continue);
                 continue;
             }
         }
@@ -191,7 +191,7 @@ fn loadAll(dir: []const u8) []Entry {
     if (!u.listDir(dir, &ents)) return out.items;
     for (ents.items) |e| {
         if (e.name.len == 0 or e.name[0] == '.') continue;
-        const path = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ dir, e.name }) catch continue;
+        const path = u.allocPrint(u.alloc, "{s}/{s}", .{ dir, e.name }) catch continue;
         const data = mnt.readFile(path) orelse continue;
         parseCrontab(data, u.alloc.dupe(u8, e.name) catch continue, &out);
     }
@@ -219,7 +219,7 @@ fn runJob(e: Entry, log_fd: i32) void {
         _ = linux.dup2(log_fd, 1);
         _ = linux.dup2(log_fd, 2);
     }
-    const devnull = linux.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0);
+    const devnull = u.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0);
     if (u.ok(devnull)) _ = linux.dup2(@intCast(devnull), 0);
     _ = c.chdir(u.zstr(home).ptr);
     u.setEnv("SHELL", "/bin/sh");
@@ -267,7 +267,7 @@ pub fn crond(args: []const []const u8) u8 {
     }
     var log_fd: i32 = -1;
     if (logfile) |lf| {
-        const rc = linux.open(u.zstr(lf), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600);
+        const rc = u.open(u.zstr(lf), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600);
         if (u.ok(rc)) log_fd = @intCast(rc);
     }
     if (once) |t| {
@@ -289,7 +289,7 @@ pub fn crond(args: []const []const u8) u8 {
         if (!u.ok(pid)) return 1;
         if (pid != 0) return 0;
         _ = linux.setsid();
-        const dn = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
+        const dn = u.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
         if (u.ok(dn)) {
             _ = linux.dup2(@intCast(dn), 0);
             _ = linux.dup2(@intCast(dn), 1);

@@ -140,13 +140,13 @@ const Writer = struct {
 
 fn hex8(o: *u.Vec(u8), v: u64) void {
     var b: [8]u8 = undefined;
-    _ = std.fmt.bufPrint(&b, "{X:0>8}", .{@as(u32, @truncate(v))}) catch {};
+    _ = u.bufPrint(&b, "{X:0>8}", .{@as(u32, @truncate(v))}) catch {};
     o.pushSlice(&b);
 }
 
 fn oct(o: *u.Vec(u8), v: u64, width: usize) void {
     var tmp: [24]u8 = undefined;
-    const s = std.fmt.bufPrint(&tmp, "{o}", .{v}) catch "";
+    const s = u.bufPrint(&tmp, "{o}", .{v}) catch "";
     if (s.len < width) o.pushN('0', width - s.len);
     o.pushSlice(if (s.len > width) s[s.len - width ..] else s);
 }
@@ -267,7 +267,7 @@ const Deferred = struct { h: Hdr, path: []const u8 };
 const Group = struct { dev: u64, ino: u64, entries: u.Vec(Deferred), nlink: u32 };
 
 fn readFileData(path: []const u8, size: u64, w: *Writer, crc_sum: ?*u32) bool {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
+    const rc = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(rc)) return false;
     defer _ = linux.close(@intCast(rc));
     var left = size;
@@ -288,7 +288,7 @@ fn readFileData(path: []const u8, size: u64, w: *Writer, crc_sum: ?*u32) bool {
 }
 
 fn checksumOf(path: []const u8) u32 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
+    const rc = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(rc)) return 0;
     defer _ = linux.close(@intCast(rc));
     var sum: u32 = 0;
@@ -601,12 +601,12 @@ fn selected(cfg: *const Cfg, name: []const u8) bool {
 // ---------------------------------------------------------------- listing
 fn userName(uid: u32, numeric: bool) []const u8 {
     if (!numeric) if (c.getpwuid(uid)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
-    return std.fmt.allocPrint(u.alloc, "{d}", .{uid}) catch "?";
+    return u.allocPrint(u.alloc, "{d}", .{uid}) catch "?";
 }
 
 fn groupName(gid: u32, numeric: bool) []const u8 {
     if (!numeric) if (c.getgrgid(gid)) |p| return std.mem.sliceTo(p.*.gr_name, 0);
-    return std.fmt.allocPrint(u.alloc, "{d}", .{gid}) catch "?";
+    return u.allocPrint(u.alloc, "{d}", .{gid}) catch "?";
 }
 
 fn modeString(mode: u32) [10]u8 {
@@ -640,10 +640,10 @@ fn longListing(cfg: *const Cfg, h: *const Hdr, link_target: ?[]const u8) []const
     const ms = modeString(h.mode);
     var sizes: [32]u8 = undefined;
     const sz: []const u8 = if ((h.mode & linux.S.IFMT) == linux.S.IFCHR or (h.mode & linux.S.IFMT) == linux.S.IFBLK)
-        std.fmt.bufPrint(&sizes, "{d},{d: >4}", .{ h.rdev_maj, h.rdev_min }) catch ""
+        u.bufPrint(&sizes, "{d},{d: >4}", .{ h.rdev_maj, h.rdev_min }) catch ""
     else
-        std.fmt.bufPrint(&sizes, "{d}", .{h.size}) catch "";
-    return std.fmt.allocPrint(u.alloc, "{s} {d: >3} {s: <8} {s: <8} {s: >8} {s} {s}{s}{s}", .{ &ms, h.nlink, userName(h.uid, cfg.numeric), groupName(h.gid, cfg.numeric), sz, tb.items, h.name, if (link_target != null) " -> " else "", link_target orelse "" }) catch "";
+        u.bufPrint(&sizes, "{d}", .{h.size}) catch "";
+    return u.allocPrint(u.alloc, "{s} {d: >3} {s: <8} {s: <8} {s: >8} {s} {s}{s}{s}", .{ &ms, h.nlink, userName(h.uid, cfg.numeric), groupName(h.gid, cfg.numeric), sz, tb.items, h.name, if (link_target != null) " -> " else "", link_target orelse "" }) catch "";
 }
 
 // ---------------------------------------------------------------- copy-in
@@ -781,7 +781,7 @@ fn copyIn(cfg: *const Cfg, fmt0: Format, in_fd: i32) u8 {
             if (name.len == 0) name = ".";
         }
         h.name = name;
-        const dest = if (redirect) |rd| rd.name else if (cfg.dir) |d| (std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ d, name }) catch name) else name;
+        const dest = if (redirect) |rd| rd.name else if (cfg.dir) |d| (u.allocPrint(u.alloc, "{s}/{s}", .{ d, name }) catch name) else name;
         // newer-or-same-age check
         if (!cfg.unconditional and t != linux.S.IFDIR) {
             if (u.stat(dest, false)) |ex| {
@@ -830,7 +830,7 @@ fn copyIn(cfg: *const Cfg, fmt0: Format, in_fd: i32) u8 {
                     seen_links.push(.{ .ino = h.ino, .dev_maj = h.dev_maj, .dev_min = h.dev_min, .name = dest });
                 }
                 _ = linux.unlink(u.zstr(dest));
-                const ofd = linux.open(u.zstr(dest), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+                const ofd = u.open(u.zstr(dest), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
                 if (!u.ok(ofd)) {
                     u.errf("cpio: {s}: Cannot open: {s}\n", .{ name, u.strerr(u.errno(ofd)) });
                     rc = 2;
@@ -899,7 +899,7 @@ fn copyIn(cfg: *const Cfg, fmt0: Format, in_fd: i32) u8 {
     }
     // links whose data never arrived become empty files
     for (pend.items) |pn| {
-        const fd = linux.open(u.zstr(pn.name), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        const fd = u.open(u.zstr(pn.name), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
         if (u.ok(fd)) _ = linux.close(@intCast(fd));
         setMeta(cfg, &pn.h, pn.name, false);
     }
@@ -915,11 +915,11 @@ fn copyIn(cfg: *const Cfg, fmt0: Format, in_fd: i32) u8 {
 
 // ---------------------------------------------------------------- pass-through
 fn copyFileTo(src: []const u8, dest: []const u8, size: u64) bool {
-    const in = linux.open(u.zstr(src), .{ .ACCMODE = .RDONLY }, 0);
+    const in = u.open(u.zstr(src), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(in)) return false;
     defer _ = linux.close(@intCast(in));
     _ = linux.unlink(u.zstr(dest));
-    const out = linux.open(u.zstr(dest), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+    const out = u.open(u.zstr(dest), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
     if (!u.ok(out)) return false;
     defer _ = linux.close(@intCast(out));
     var buf: [65536]u8 = undefined;
@@ -955,7 +955,7 @@ fn passThrough(cfg: *const Cfg, destdir: []const u8) u8 {
             if (cfg.dot) u.err(".");
             continue;
         }
-        const dest = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ destdir, name }) catch continue;
+        const dest = u.allocPrint(u.alloc, "{s}/{s}", .{ destdir, name }) catch continue;
         const t = st.mode & linux.S.IFMT;
         var h = Hdr{ .mode = st.mode, .uid = st.uid, .gid = st.gid, .mtime = @intCast(st.mtime), .name = name, .ino = st.ino, .size = st.size };
         if (!cfg.unconditional and t != linux.S.IFDIR) {
@@ -1180,7 +1180,7 @@ pub fn run(args: []const []const u8) u8 {
         var pats = u.Vec([]const u8).init(u.alloc);
         pats.pushSlice(ops);
         if (cfg.pat_file) |pf| {
-            const rc = linux.open(u.zstr(pf), .{ .ACCMODE = .RDONLY }, 0);
+            const rc = u.open(u.zstr(pf), .{ .ACCMODE = .RDONLY }, 0);
             if (u.ok(rc)) {
                 var d = u.Vec(u8).init(u.alloc);
                 var b: [4096]u8 = undefined;
@@ -1201,7 +1201,7 @@ pub fn run(args: []const []const u8) u8 {
         'o' => {
             var out_fd: i32 = 1;
             if (cfg.out_archive orelse cfg.archive) |a| {
-                const rc = linux.open(u.zstr(a), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666);
+                const rc = u.open(u.zstr(a), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666);
                 if (!u.ok(rc)) {
                     u.errf("cpio: Cannot open {s}: {s}\n", .{ a, u.strerr(u.errno(rc)) });
                     return 2;
@@ -1220,7 +1220,7 @@ pub fn run(args: []const []const u8) u8 {
         'i' => {
             var in_fd: i32 = 0;
             if (cfg.archive) |a| {
-                const rc = linux.open(u.zstr(a), .{ .ACCMODE = .RDONLY }, 0);
+                const rc = u.open(u.zstr(a), .{ .ACCMODE = .RDONLY }, 0);
                 if (!u.ok(rc)) {
                     u.errf("cpio: Cannot open {s}: {s}\n", .{ a, u.strerr(u.errno(rc)) });
                     return 2;

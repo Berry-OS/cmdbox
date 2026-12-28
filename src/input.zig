@@ -14,12 +14,15 @@ pub fn slurpFd(fd: i32) error{ReadFailed}![]u8 {
     // size hint from fstat (regular files) so we read straight into one exact-size buffer
     var cap: usize = 64 * 1024;
     if (u.statFd(fd)) |st| {
-        if (st.mode & linux.S.IFMT == linux.S.IFREG and st.size > 0) cap = @intCast(st.size +| 1);
+        if (st.mode & linux.S.IFMT == linux.S.IFREG and st.size > 0) cap = std.math.cast(usize, st.size +| 1) orelse return tooBig();
     }
-    var buf = u.alloc.alloc(u8, cap) catch @panic("oom");
+    var buf = u.alloc.alloc(u8, cap) catch return tooBig();
     var len: usize = 0;
     while (true) {
-        if (len == buf.len) buf = u.alloc.realloc(buf, buf.len + buf.len / 2 + 4096) catch @panic("oom");
+        if (len == buf.len) buf = u.alloc.realloc(buf, buf.len +| (buf.len / 2 + 4096)) catch {
+            u.alloc.free(buf);
+            return tooBig();
+        };
         const rc = linux.read(fd, buf.ptr + len, buf.len - len);
         if (u.errno(rc) == .INTR) continue;
         if (!u.ok(rc)) {
@@ -30,6 +33,11 @@ pub fn slurpFd(fd: i32) error{ReadFailed}![]u8 {
         if (rc == 0) return buf[0..len];
         len += rc;
     }
+}
+/// More than fits into memory (or, on 32-bit targets, into the address space).
+fn tooBig() error{ReadFailed} {
+    read_errno = .NOMEM;
+    return error.ReadFailed;
 }
 /// The contents of a small file. `/proc` files have no size and may fail half way (a process
 /// that ends): with `partial` what was read so far counts, otherwise that is null.
@@ -51,7 +59,7 @@ pub var read_errno: linux.E = .SUCCESS; // why slurpFd() failed
 pub fn read(name: []const u8, silent: bool) ?[]u8 {
     const file = if (std.mem.eql(u8, name, "-")) u.File{ .fd = 0 } else u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse {
         if (!silent) {
-            const e = u.errno(linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0));
+            const e = u.errno(u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0));
             u.errf("{s}: {s}: {s}\n", .{ u.applet_name, name, u.strerr(e) });
         }
         return null;
@@ -62,7 +70,7 @@ pub fn read(name: []const u8, silent: bool) ?[]u8 {
         return null;
     };
 }
-pub const Record = struct { text: []const u8, offset: usize, terminated: bool };
+pub const Record = struct { text: []const u8, offset: u64, terminated: bool };
 pub fn records(data: []const u8, delimiter: u8) u.Vec(Record) {
     var result = u.Vec(Record).init(u.alloc);
     result.reserveExact(mem.count(data, delimiter) + 1); // exact-size allocation
@@ -87,18 +95,18 @@ pub const Reader = struct {
     start: usize = 0, // first unread byte
     end: usize = 0, // end of valid data
     scanned: usize = 0, // [start, scanned) is known to contain no delimiter
-    base: usize = 0, // stream offset of buf[start]
+    base: u64 = 0, // stream offset of buf[start]
     eof: bool = false,
     failed: bool = false,
     saw_nul: bool = false,
     split_nul: bool = false, // GNU grep: in binary (non -a) mode NUL bytes act as line terminators
 
-    const initial = 128 * 1024;
+    pub const initial = 128 * 1024;
 
     pub fn open(name: []const u8, silent: bool, delim: u8) ?Reader {
         const file = if (std.mem.eql(u8, name, "-")) u.File{ .fd = 0 } else u.File.open(name, .{ .ACCMODE = .RDONLY }, 0) orelse {
             if (!silent) {
-                const e = u.errno(linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0));
+                const e = u.errno(u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0));
                 u.errf("{s}: {s}: {s}\n", .{ u.applet_name, name, u.strerr(e) });
             }
             return null;
@@ -121,12 +129,12 @@ pub const Reader = struct {
             self.end = 0;
             self.scanned = 0;
         } else if (self.start > 0 and (self.end == self.buf.len or self.start >= self.buf.len / 2)) {
-            std.mem.copyForwards(u8, self.buf[0 .. self.end - self.start], self.buf[self.start..self.end]);
+            u.move(u8, self.buf[0 .. self.end - self.start], self.buf[self.start..self.end]);
             self.end -= self.start;
             self.scanned -= self.start;
             self.start = 0;
         }
-        if (self.end == self.buf.len) self.buf = u.alloc.realloc(self.buf, self.buf.len * 2) catch @panic("oom");
+        if (self.end == self.buf.len) self.buf = u.alloc.realloc(self.buf, self.buf.len *| 2) catch @panic("oom");
         while (true) {
             const rc = linux.read(self.fd, self.buf.ptr + self.end, self.buf.len - self.end);
             if (u.errno(rc) == .INTR) continue;
@@ -211,7 +219,7 @@ pub const Concat = struct {
                 const name = self.names[0];
                 self.names = self.names[1..];
                 if (std.mem.eql(u8, name, "-")) self.fd = 0 else {
-                    const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
+                    const rc = u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
                     if (!u.ok(rc)) {
                         u.errf("{s}: {s}: {s}\n", .{ u.applet_name, name, u.strerr(u.errno(rc)) });
                         self.failed += 1;

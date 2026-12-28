@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 const std = @import("std");
 const u = @import("util.zig");
+const bulk = @import("bulk.zig");
 const linux = std.os.linux;
 const Connection = @import("http_connection.zig").Connection;
 const Reader = std.Io.Reader;
@@ -76,7 +77,7 @@ pub const Url = struct {
         if (host.len == 0 or port == 0) return error.InvalidUrl;
         const fragment = std.mem.indexOfScalarPos(u8, value, end, '#') orelse value.len;
         const raw = value[end..fragment];
-        const path = if (raw.len == 0) "/" else if (raw[0] == '?') try std.fmt.allocPrint(u.alloc, "/{s}", .{raw}) else raw;
+        const path = if (raw.len == 0) "/" else if (raw[0] == '?') try u.allocPrint(u.alloc, "/{s}", .{raw}) else raw;
         var escaped = std.ArrayList(u8).empty;
         for (path) |byte| {
             if (byte == ' ') try escaped.appendSlice(u.alloc, "%20") else try escaped.append(u.alloc, byte);
@@ -86,13 +87,13 @@ pub const Url = struct {
     pub fn resolve(self: Url, location: []const u8) ![]const u8 {
         const scheme = if (self.https) "https" else "http";
         if (std.mem.startsWith(u8, location, "http://") or std.mem.startsWith(u8, location, "https://")) return u.alloc.dupe(u8, location);
-        if (std.mem.startsWith(u8, location, "//")) return std.fmt.allocPrint(u.alloc, "{s}:{s}", .{ scheme, location });
+        if (std.mem.startsWith(u8, location, "//")) return u.allocPrint(u.alloc, "{s}:{s}", .{ scheme, location });
         if (location.len == 0) return error.InvalidRedirect;
-        if (location[0] == '/') return std.fmt.allocPrint(u.alloc, "{s}://{s}{s}", .{ scheme, self.authority, location });
+        if (location[0] == '/') return u.allocPrint(u.alloc, "{s}://{s}{s}", .{ scheme, self.authority, location });
         const query = std.mem.indexOfScalar(u8, self.path, '?') orelse self.path.len;
-        if (location[0] == '?') return std.fmt.allocPrint(u.alloc, "{s}://{s}{s}{s}", .{ scheme, self.authority, self.path[0..query], location });
+        if (location[0] == '?') return u.allocPrint(u.alloc, "{s}://{s}{s}{s}", .{ scheme, self.authority, self.path[0..query], location });
         const target = try std.fs.path.resolve(u.alloc, &.{ u.dirname(self.path[0..query]), location });
-        return std.fmt.allocPrint(u.alloc, "{s}://{s}{s}{s}", .{ scheme, self.authority, target, if (std.mem.endsWith(u8, location, "/") and !std.mem.endsWith(u8, target, "/")) "/" else "" });
+        return u.allocPrint(u.alloc, "{s}://{s}{s}{s}", .{ scheme, self.authority, target, if (std.mem.endsWith(u8, location, "/") and !std.mem.endsWith(u8, target, "/")) "/" else "" });
     }
 };
 const same = u.same;
@@ -112,7 +113,7 @@ pub fn percent(text: []const u8) ![]const u8 {
     return output.items;
 }
 pub fn auth(user: []const u8, password: []const u8) ![]const u8 {
-    const text = try std.fmt.allocPrint(u.alloc, "{s}:{s}", .{ user, password });
+    const text = try u.allocPrint(u.alloc, "{s}:{s}", .{ user, password });
     const output = try u.alloc.alloc(u8, std.base64.standard.Encoder.calcSize(text.len));
     return std.base64.standard.Encoder.encode(output, text);
 }
@@ -236,11 +237,12 @@ fn targetName(url: Url, opts: Options) ![]const u8 {
     const basename = u.basename(url.path);
     const name = if (basename.len == 0 or same(url.path, "/") or std.mem.endsWith(u8, url.path, "/")) "index.html" else try percent(basename);
     if (same(name, ".") or same(name, "..") or std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidFilename;
-    return if (opts.directory) |directory| try std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ directory, name }) else name;
+    return if (opts.directory) |directory| try u.allocPrint(u.alloc, "{s}/{s}", .{ directory, name }) else name;
 }
+var body_file: ?bulk.Text = null; // instead of opts.body
 fn request(conn: *Connection, url: Url, proxy: ?Url, opts: Options, method: []const u8, offset: u64, send_auth: bool) !void {
     const writer = conn.writer;
-    const path = if (proxy != null and !url.https) try std.fmt.allocPrint(u.alloc, "http://{s}{s}", .{ url.authority, url.path }) else url.path;
+    const path = if (proxy != null and !url.https) try u.allocPrint(u.alloc, "http://{s}{s}", .{ url.authority, url.path }) else url.path;
     try writer.print("{s} {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: {s}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n", .{ method, path, url.authority, opts.user_agent });
     if (opts.referer) |value| try writer.print("Referer: {s}\r\n", .{value});
     if (offset > 0) try writer.print("Range: bytes={d}-\r\n", .{offset});
@@ -255,9 +257,9 @@ fn request(conn: *Connection, url: Url, proxy: ?Url, opts: Options, method: []co
     };
     for (opts.headers) |value| try writer.print("{s}\r\n", .{value});
     if (opts.body != null and !same(method, "GET") and !same(method, "HEAD")) {
-        const data = opts.body.?;
-        try writer.print("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n", .{data.len});
-        try writer.writeAll(data);
+        const size: u64 = if (body_file) |t| t.size else opts.body.?.len;
+        try writer.print("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n", .{size});
+        if (body_file) |*t| try t.send(writer, 0) else try writer.writeAll(opts.body.?);
     } else try writer.writeAll("\r\n");
     try writer.flush();
     try conn.output.writer.flush();
@@ -279,7 +281,7 @@ fn once(original: []const u8, opts: Options) u8 {
         };
         defer connection.close();
         if (proxy != null and url.https) {
-            const tunnel = std.fmt.allocPrint(u.alloc, "{s}{s}{s}:{d}", .{ if (std.mem.indexOfScalar(u8, url.host, ':') != null) "[" else "", url.host, if (std.mem.indexOfScalar(u8, url.host, ':') != null) "]" else "", url.port }) catch return 1;
+            const tunnel = u.allocPrint(u.alloc, "{s}{s}{s}:{d}", .{ if (std.mem.indexOfScalar(u8, url.host, ':') != null) "[" else "", url.host, if (std.mem.indexOfScalar(u8, url.host, ':') != null) "]" else "", url.port }) catch return 1;
             connection.writer.print("CONNECT {s} HTTP/1.1\r\nHost: {s}\r\n", .{ tunnel, tunnel }) catch return 4;
             if (proxy.?.user) |user| connection.writer.print("Proxy-Authorization: Basic {s}\r\n", .{auth(user, proxy.?.password orelse "") catch return 1}) catch return 4;
             connection.writer.writeAll("\r\n") catch return 4;
@@ -320,13 +322,13 @@ fn once(original: []const u8, opts: Options) u8 {
         var append = false;
         if (offset > 0 and response.status == 206) {
             const range = response.range orelse return 7;
-            const prefix = std.fmt.allocPrint(u.alloc, "bytes {d}-", .{offset}) catch return 1;
+            const prefix = u.allocPrint(u.alloc, "bytes {d}-", .{offset}) catch return 1;
             if (!std.mem.startsWith(u8, range, prefix)) return 7;
             append = true;
         } else offset = 0;
         if (opts.content_disposition and opts.output == null) {
             if (response.filename) |filename| {
-                if (filename.len > 0 and !same(filename, ".") and !same(filename, "..")) name = if (opts.directory) |directory| std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ directory, filename }) catch return 3 else filename;
+                if (filename.len > 0 and !same(filename, ".") and !same(filename, "..")) name = if (opts.directory) |directory| u.allocPrint(u.alloc, "{s}/{s}", .{ directory, filename }) catch return 3 else filename;
             }
         }
         if (opts.directory) |directory| makeDirectories(directory) catch return 3;
@@ -338,7 +340,7 @@ fn once(original: []const u8, opts: Options) u8 {
                 const base = name;
                 while (u.stat(name, false) != null) {
                     suffix += 1;
-                    name = std.fmt.allocPrint(u.alloc, "{s}.{d}", .{ base, suffix }) catch return 3;
+                    name = u.allocPrint(u.alloc, "{s}.{d}", .{ base, suffix }) catch return 3;
                 }
             }
             file = u.File.open(name, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = append, .TRUNC = !append }, 0o666) orelse return 3;
@@ -438,9 +440,11 @@ pub fn run(args: []const []const u8) u8 {
                 headers_list.push(value);
             } else if (same(name, "--method")) opts.method = value else if (same(name, "--post-data") or same(name, "--body-data")) {
                 opts.body = value;
+                body_file = null;
                 if (same(name, "--post-data")) opts.method = "POST";
             } else if (same(name, "--post-file") or same(name, "--body-file")) {
-                opts.body = @import("input.zig").read(value, false) orelse return 3;
+                body_file = bulk.Text.openNamed(value, 1 << 20) orelse return 3;
+                opts.body = "";
                 if (same(name, "--post-file")) opts.method = "POST";
             } else if (same(name, "--output-file")) {
                 opts.logfile = value;

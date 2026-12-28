@@ -27,7 +27,7 @@ const Val = union(enum) {
 
     fn text(self: Val) []const u8 {
         return switch (self) {
-            .int => |i| std.fmt.allocPrint(u.alloc, "{d}", .{i}) catch "",
+            .int => |i| u.allocPrint(u.alloc, "{d}", .{i}) catch "",
             .str => |s| s,
         };
     }
@@ -196,10 +196,10 @@ const Expr = struct {
 
 fn regexMatch(s: []const u8, pat: []const u8) ExprErr!Val {
     var re: c.regex_t = undefined;
-    const anchored = std.fmt.allocPrint(u.alloc, "^\\({s}\\)", .{pat}) catch return error.Regex;
+    const anchored = u.allocPrint(u.alloc, "^\\({s}\\)", .{pat}) catch return error.Regex;
     // GNU anchors the pattern at the start; a sub-expression in the pattern yields \1
     const has_group = std.mem.indexOf(u8, pat, "\\(") != null;
-    const use = if (has_group) std.fmt.allocPrint(u.alloc, "^{s}", .{pat}) catch return error.Regex else anchored;
+    const use = if (has_group) u.allocPrint(u.alloc, "^{s}", .{pat}) catch return error.Regex else anchored;
     if (c.regcomp(&re, u.zstr(use).ptr, 0) != 0) return error.Regex;
     defer c.regfree(&re);
     var m: [3]c.regmatch_t = undefined;
@@ -544,7 +544,7 @@ pub fn truncate(args: []const []const u8) u8 {
     }
     var rc: u8 = 0;
     for (p.operands.items) |path| {
-        var fd_rc = linux.open(u.zstr(path), .{ .ACCMODE = .WRONLY, .CREAT = !no_create, .NOCTTY = true }, 0o666);
+        var fd_rc = u.open(u.zstr(path), .{ .ACCMODE = .WRONLY, .CREAT = !no_create, .NOCTTY = true }, 0o666);
         if (!u.ok(fd_rc)) {
             if (no_create and u.errno(fd_rc) == .NOENT) continue;
             u.errf("truncate: cannot open '{s}' for writing: {s}\n", .{ path, u.strerr(u.errno(fd_rc)) });
@@ -568,7 +568,7 @@ pub fn truncate(args: []const []const u8) u8 {
             };
         }
         if (target < 0) target = 0;
-        fd_rc = linux.syscall2(.ftruncate, @as(usize, @intCast(fd)), @intCast(target));
+        fd_rc = u.truncate(fd, @intCast(target));
         if (!u.ok(fd_rc)) {
             u.errf("truncate: failed to truncate '{s}' at {d} bytes: {s}\n", .{ path, target, u.strerr(u.errno(fd_rc)) });
             rc = 1;
@@ -676,7 +676,7 @@ pub fn uptime(args: []const []const u8) u8 {
         for (parts) |pt| if (pt.v > 0) {
             if (!first) o.pushSlice(", ");
             first = false;
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "{d} {s}{s}", .{ pt.v, pt.n, if (pt.v == 1) "" else "s" }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "{d} {s}{s}", .{ pt.v, pt.n, if (pt.v == 1) "" else "s" }) catch "");
         };
         if (first) o.pushSlice("0 minutes");
         u.outf("{s}\n", .{o.items});
@@ -686,10 +686,10 @@ pub fn uptime(args: []const []const u8) u8 {
     var tb = u.Vec(u8).init(u.alloc);
     dt.format("%H:%M:%S", .{ .sec = now }, &tm, &tb);
     var upstr = u.Vec(u8).init(u.alloc);
-    if (days > 0) upstr.pushSlice(std.fmt.allocPrint(u.alloc, "{d} day{s}, ", .{ days, if (days == 1) "" else "s" }) catch "");
+    if (days > 0) upstr.pushSlice(u.allocPrint(u.alloc, "{d} day{s}, ", .{ days, if (days == 1) "" else "s" }) catch "");
     if (hours > 0 or days > 0) {
-        upstr.pushSlice(std.fmt.allocPrint(u.alloc, "{d:>2}:{d:0>2}", .{ hours, mins }) catch "");
-    } else upstr.pushSlice(std.fmt.allocPrint(u.alloc, "{d} min", .{mins}) catch "");
+        upstr.pushSlice(u.allocPrint(u.alloc, "{d:>2}:{d:0>2}", .{ hours, mins }) catch "");
+    } else upstr.pushSlice(u.allocPrint(u.alloc, "{d} min", .{mins}) catch "");
     const users = countUsers();
     var load: [3][]const u8 = .{ "0.00", "0.00", "0.00" };
     if (readSmall("/proc/loadavg")) |la| {
@@ -714,7 +714,7 @@ fn listProcs() []ProcInfo {
     for (ents.items) |e| {
         const pid = std.fmt.parseInt(i64, e.name, 10) catch continue;
         var pb: [64]u8 = undefined;
-        const st = readSmall(std.fmt.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch continue) orelse continue;
+        const st = readSmall(u.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch continue) orelse continue;
         const lp = std.mem.indexOfScalar(u8, st, '(') orelse continue;
         const rp = std.mem.lastIndexOfScalar(u8, st, ')') orelse continue;
         var info = ProcInfo{ .pid = pid, .comm = st[lp + 1 .. rp], .cmdline = "", .ppid = 0, .pgrp = 0, .sid = 0, .uid = 0, .euid = 0, .start = 0 };
@@ -731,7 +731,7 @@ fn listProcs() []ProcInfo {
             }
         }
         var cb: [64]u8 = undefined;
-        if (readSmall(std.fmt.bufPrint(&cb, "/proc/{d}/cmdline", .{pid}) catch "")) |cl| {
+        if (readSmall(u.bufPrint(&cb, "/proc/{d}/cmdline", .{pid}) catch "")) |cl| {
             var o = u.Vec(u8).init(u.alloc);
             var trimmed: []const u8 = cl;
             while (trimmed.len > 0 and trimmed[trimmed.len - 1] == 0) trimmed = trimmed[0 .. trimmed.len - 1];
@@ -739,7 +739,7 @@ fn listProcs() []ProcInfo {
             info.cmdline = o.items;
         }
         var sb: [64]u8 = undefined;
-        if (readSmall(std.fmt.bufPrint(&sb, "/proc/{d}/status", .{pid}) catch "")) |stt| {
+        if (readSmall(u.bufPrint(&sb, "/proc/{d}/status", .{pid}) catch "")) |stt| {
             var lines = std.mem.splitScalar(u8, stt, '\n');
             while (lines.next()) |l| if (std.mem.startsWith(u8, l, "Uid:")) {
                 var tt = std.mem.tokenizeAny(u8, l[4..], " \t");
@@ -807,7 +807,7 @@ pub fn pidof(args: []const []const u8) u8 {
             }
             if (match) {
                 if (found) o.push(' ');
-                o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{pr.pid}) catch "");
+                o.pushSlice(u.allocPrint(u.alloc, "{d}", .{pr.pid}) catch "");
                 found = true;
                 break;
             }
@@ -915,7 +915,7 @@ fn pgrepCommon(args: []const []const u8, is_pkill: bool) u8 {
     var re: c.regex_t = undefined;
     var have_re = false;
     if (pattern) |pat| {
-        const src = if (exact) std.fmt.allocPrint(u.alloc, "^({s})$", .{pat}) catch return 2 else pat;
+        const src = if (exact) u.allocPrint(u.alloc, "^({s})$", .{pat}) catch return 2 else pat;
         if (c.regcomp(&re, u.zstr(src).ptr, c.REG_EXTENDED | c.REG_NOSUB | (if (icase) c.REG_ICASE else 0)) != 0) {
             u.errf("{s}: regex error\n", .{prog});
             return 2;
@@ -978,7 +978,7 @@ fn pgrepCommon(args: []const []const u8, is_pkill: bool) u8 {
     var o = u.Vec(u8).init(u.alloc);
     for (sel, 0..) |m, i| {
         if (i > 0) o.pushSlice(delim);
-        if (list_full) o.pushSlice(std.fmt.allocPrint(u.alloc, "{d} {s}", .{ m.pid, if (m.cmdline.len > 0) m.cmdline else m.comm }) catch "") else if (list_name) o.pushSlice(std.fmt.allocPrint(u.alloc, "{d} {s}", .{ m.pid, m.comm }) catch "") else o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{m.pid}) catch "");
+        if (list_full) o.pushSlice(u.allocPrint(u.alloc, "{d} {s}", .{ m.pid, if (m.cmdline.len > 0) m.cmdline else m.comm }) catch "") else if (list_name) o.pushSlice(u.allocPrint(u.alloc, "{d} {s}", .{ m.pid, m.comm }) catch "") else o.pushSlice(u.allocPrint(u.alloc, "{d}", .{m.pid}) catch "");
     }
     o.pushSlice(if (std.mem.eql(u8, delim, "\n")) "\n" else "\n");
     u.out(o.items);

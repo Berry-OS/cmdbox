@@ -87,7 +87,7 @@ const Opts = struct {
 const Chars = struct { h: []const u8, plus: []const u8, tee: []const u8, end: []const u8 };
 
 fn readSmall(path: []const u8) ?[]u8 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
+    const rc = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(rc)) return null;
     defer _ = linux.close(@intCast(rc));
     var data = u.Vec(u8).init(u.alloc);
@@ -114,13 +114,13 @@ fn parseStat(st: []const u8, ppid: *i64, pgid: *i64, comm: *[]const u8) bool {
 
 fn cmdEmpty(pid: i64) bool {
     var pb: [64]u8 = undefined;
-    const d = readSmall(std.fmt.bufPrint(&pb, "/proc/{d}/cmdline", .{pid}) catch return false) orelse return false;
+    const d = readSmall(u.bufPrint(&pb, "/proc/{d}/cmdline", .{pid}) catch return false) orelse return false;
     return d.len == 0;
 }
 
 fn cmdArgs(pid: i64) []const u8 {
     var pb: [64]u8 = undefined;
-    const d = readSmall(std.fmt.bufPrint(&pb, "/proc/{d}/cmdline", .{pid}) catch return "") orelse return "";
+    const d = readSmall(u.bufPrint(&pb, "/proc/{d}/cmdline", .{pid}) catch return "") orelse return "";
     const first = std.mem.indexOfScalar(u8, d, 0) orelse return "";
     return d[first + 1 ..];
 }
@@ -156,7 +156,7 @@ fn escapeInto(o: *u.Vec(u8), arg: []const u8) void {
         if (ch == '\\') {
             o.pushSlice("\\\\");
         } else if (ch < 0x20 or ch >= 0x7f) {
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "\\{o:0>3}", .{ch}) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "\\{o:0>3}", .{ch}) catch "");
         } else o.push(ch);
     }
 }
@@ -187,7 +187,7 @@ fn lessByPid(_: void, a: *Node, b: *Node) bool {
 
 fn labelName(n: *Node) []const u8 {
     if (!n.thread) return n.comm;
-    return std.fmt.allocPrint(u.alloc, "{{{s}}}", .{n.comm}) catch n.comm;
+    return u.allocPrint(u.alloc, "{{{s}}}", .{n.comm}) catch n.comm;
 }
 
 fn sortAll(n: *Node, numeric: bool) void {
@@ -205,9 +205,9 @@ fn label(n: *Node, parent_uid: ?u32, o: *const Opts, prefix_len: usize) []const 
     if (n.hl) b.pushSlice("\x1b[0m");
     if (o.pids or o.pgids) {
         b.push(if (o.args) ',' else '(');
-        if (o.pids) b.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{n.pid}) catch "");
+        if (o.pids) b.pushSlice(u.allocPrint(u.alloc, "{d}", .{n.pid}) catch "");
         if (o.pids and o.pgids) b.push(',');
-        if (o.pgids) b.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{n.pgid}) catch "");
+        if (o.pgids) b.pushSlice(u.allocPrint(u.alloc, "{d}", .{n.pgid}) catch "");
         if (!o.args) b.push(')');
     }
     if (o.uids) if (parent_uid) |pu| if (pu != n.uid) {
@@ -312,7 +312,7 @@ const Printer = struct {
     fn dump(self: *Printer, n: *Node, count: usize, cont: []const u8, parent_uid: ?u32, closers: usize) void {
         _ = closers;
         var lab = u.Vec(u8).init(u.alloc);
-        if (count > 1) lab.pushSlice(std.fmt.allocPrint(u.alloc, "{d}*[", .{count}) catch "");
+        if (count > 1) lab.pushSlice(u.allocPrint(u.alloc, "{d}*[", .{count}) catch "");
         lab.pushSlice(label(n, parent_uid, self.o, visLen(self.line.items) + (if (count > 1) @as(usize, 3) else 0)));
         const gs = self.groups(n);
         const close: []const u8 = if (count > 1) "]" else "";
@@ -336,7 +336,7 @@ const Printer = struct {
         }
         if (gs.len == 1) {
             self.line.pushSlice(self.ch.h);
-            const nc = std.fmt.allocPrint(u.alloc, "{s}{s}", .{ cont, spaces(ll + 3) }) catch cont;
+            const nc = u.allocPrint(u.alloc, "{s}{s}", .{ cont, spaces(ll + 3) }) catch cont;
             self.dumpWithClose(gs[0], nc, n.uid, close);
             return;
         }
@@ -348,7 +348,7 @@ const Printer = struct {
                 self.line.pushSlice(spaces(ll + 1));
                 self.line.pushSlice(if (last) self.ch.end else self.ch.tee);
             }
-            const nc = std.fmt.allocPrint(u.alloc, "{s}{s}{s} ", .{ cont, spaces(ll + 1), if (last) " " else vbarOf(self.ch) }) catch cont;
+            const nc = u.allocPrint(u.alloc, "{s}{s}{s} ", .{ cont, spaces(ll + 1), if (last) " " else vbarOf(self.ch) }) catch cont;
             self.dumpWithClose(g, nc, n.uid, close);
         }
     }
@@ -359,7 +359,7 @@ const Printer = struct {
             self.line.pushSlice(cont);
             self.line.pushSlice("  ");
             self.line.pushSlice(if (last) self.ch.end else self.ch.tee);
-            const nc = std.fmt.allocPrint(u.alloc, "{s}  {s} ", .{ cont, if (last) " " else vbarOf(self.ch) }) catch cont;
+            const nc = u.allocPrint(u.alloc, "{s}  {s} ", .{ cont, if (last) " " else vbarOf(self.ch) }) catch cont;
             self.dumpWithClose(g, nc, n.uid, close);
         }
     }
@@ -493,24 +493,24 @@ pub fn run(args: []const []const u8) u8 {
     for (ents.items) |e| {
         const pid = std.fmt.parseInt(i64, e.name, 10) catch continue;
         var pb: [96]u8 = undefined;
-        const st = readSmall(std.fmt.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch continue) orelse continue;
+        const st = readSmall(u.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch continue) orelse continue;
         var ppid: i64 = 0;
         var pgid: i64 = 0;
         var comm: []const u8 = "";
         if (!parseStat(st, &ppid, &pgid, &comm)) continue;
         var uid: u32 = 0;
-        if (u.stat(std.fmt.bufPrint(&pb, "/proc/{d}", .{pid}) catch "", true)) |ps| uid = ps.uid;
+        if (u.stat(u.bufPrint(&pb, "/proc/{d}", .{pid}) catch "", true)) |ps| uid = ps.uid;
         const n = u.alloc.create(Node) catch continue;
         n.* = .{ .pid = pid, .ppid = ppid, .pgid = pgid, .uid = uid, .comm = comm, .args = if (o.args) cmdArgs(pid) else "", .empty_cmd = o.args and cmdEmpty(pid), .thread = false, .kids = u.Vec(*Node).init(u.alloc) };
         nodes.put(pid, n) catch continue;
         order.push(n);
         if (!o.no_threads) {
             var tents = u.Vec(u.DirEnt).init(u.alloc);
-            if (u.listDir(std.fmt.bufPrint(&pb, "/proc/{d}/task", .{pid}) catch "", &tents)) for (tents.items) |te| {
+            if (u.listDir(u.bufPrint(&pb, "/proc/{d}/task", .{pid}) catch "", &tents)) for (tents.items) |te| {
                 const tid = std.fmt.parseInt(i64, te.name, 10) catch continue;
                 if (tid == pid) continue;
                 var tb: [96]u8 = undefined;
-                const tst = readSmall(std.fmt.bufPrint(&tb, "/proc/{d}/task/{d}/stat", .{ pid, tid }) catch continue) orelse continue;
+                const tst = readSmall(u.bufPrint(&tb, "/proc/{d}/task/{d}/stat", .{ pid, tid }) catch continue) orelse continue;
                 var tp: i64 = 0;
                 var tg: i64 = 0;
                 var tc: []const u8 = "";

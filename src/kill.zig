@@ -28,7 +28,7 @@ pub fn sigName(n: u32, buf: []u8) ?[]const u8 {
     for (table) |s| {
         if (s.num == n and s.num != RTMIN and s.num != RTMAX) return s.name;
     }
-    if (n >= RTMIN and n <= RTMAX) return std.fmt.bufPrint(buf, "RT{d}", .{n - RTMIN}) catch null;
+    if (n >= RTMIN and n <= RTMAX) return u.bufPrint(buf, "RT{d}", .{n - RTMIN}) catch null;
     return null;
 }
 
@@ -90,7 +90,7 @@ fn printAll(to_err: bool, pretty: bool) void {
         const per_row = @max(1, width / 11);
         var n: usize = 0;
         for (table) |s| {
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "{d: >2} {s: <8}", .{ s.num, s.name }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "{d: >2} {s: <8}", .{ s.num, s.name }) catch "");
             n += 1;
             if (n % per_row == 0) o.push('\n');
         }
@@ -184,7 +184,7 @@ fn list(args: []const []const u8) u8 {
 
 fn readStatus(pid: i32, key: []const u8) ?u64 {
     var path: [64]u8 = undefined;
-    const p = std.fmt.bufPrint(&path, "/proc/{d}/status", .{pid}) catch return null;
+    const p = u.bufPrint(&path, "/proc/{d}/status", .{pid}) catch return null;
     var f = u.File.open(p, .{ .ACCMODE = .RDONLY }, 0) orelse return null;
     defer f.close();
     var lines = u.Vec([]const u8).init(u.alloc);
@@ -238,11 +238,11 @@ fn findByName(name: []const u8, all: bool, out: *u.Vec(i32)) void {
         if (pid == me) continue;
         var path: [64]u8 = undefined;
         if (!all) {
-            const st = u.stat(std.fmt.bufPrint(&path, "/proc/{d}", .{pid}) catch continue, true) orelse continue;
+            const st = u.stat(u.bufPrint(&path, "/proc/{d}", .{pid}) catch continue, true) orelse continue;
             if (st.uid != uid) continue;
         }
         var buf: [4096]u8 = undefined;
-        const cp = std.fmt.bufPrint(&path, "/proc/{d}/comm", .{pid}) catch continue;
+        const cp = u.bufPrint(&path, "/proc/{d}/comm", .{pid}) catch continue;
         var matched = false;
         if (u.File.open(cp, .{ .ACCMODE = .RDONLY }, 0)) |f0| {
             var f = f0;
@@ -252,7 +252,7 @@ fn findByName(name: []const u8, all: bool, out: *u.Vec(i32)) void {
             if (std.mem.eql(u8, comm, name)) matched = true;
         }
         if (!matched) {
-            const lp = std.fmt.bufPrint(&path, "/proc/{d}/cmdline", .{pid}) catch continue;
+            const lp = u.bufPrint(&path, "/proc/{d}/cmdline", .{pid}) catch continue;
             if (u.File.open(lp, .{ .ACCMODE = .RDONLY }, 0)) |f0| {
                 var f = f0;
                 const n = f.read(&buf);

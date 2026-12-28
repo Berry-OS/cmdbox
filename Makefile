@@ -36,6 +36,8 @@ check: build
 	$(ZIG) test src/crc32.zig
 	$(ZIG) test src/inflate.zig
 	$(ZIG) test src/deflate.zig
+	$(ZIG) test src/x87.zig
+	$(ZIG) test src/fmt.zig
 	python3 tests/compat.py zig-out/bin/cmdbox
 	python3 tests/uniq_cut_compat.py zig-out/bin/cmdbox
 	python3 tests/gnu_compat.py zig-out/bin/cmdbox
@@ -43,6 +45,20 @@ check: build
 	python3 tests/chmod_compat.py zig-out/bin/cmdbox
 	python3 tests/color_compat.py zig-out/bin/cmdbox
 	python3 tests/temp_compat.py zig-out/bin/cmdbox
+	python3 tests/rg_compat.py zig-out/bin/cmdbox
+	python3 tests/rg_parallel.py zig-out/bin/cmdbox
+	python3 tests/pcre_compat.py zig-out/bin/cmdbox
+	python3 tests/tools_compat.py zig-out/bin/cmdbox
+	python3 tests/zstd_compat.py zig-out/bin/cmdbox
+	python3 tests/large_file.py zig-out/bin/cmdbox
+	python3 tests/small_memory.py zig-out/bin/cmdbox
+	python3 tests/split_compat.py zig-out/bin/cmdbox
+	python3 tests/pager_compat.py zig-out/bin/cmdbox
+	python3 tests/tar_compat.py zig-out/bin/cmdbox
+	python3 tests/patch_compat.py zig-out/bin/cmdbox
+	python3 tests/jq_compat.py zig-out/bin/cmdbox
+	python3 tests/ip_compat.py zig-out/bin/cmdbox
+	python3 tests/ss_compat.py zig-out/bin/cmdbox
 	python3 tests/package_layout.py
 	python3 tests/extended_compat.py zig-out/bin/cmdbox
 	python3 tests/compression_compat.py zig-out/bin/cmdbox

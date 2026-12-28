@@ -185,36 +185,36 @@ pub fn time(args: []const []const u8) u8 {
     const sys = @as(f64, @floatFromInt(ru.stime.sec)) + @as(f64, @floatFromInt(ru.stime.usec)) / 1e6;
     var o = u.Vec(u8).init(u.alloc);
     const code: u8 = if (status & 0x7f != 0) @intCast(128 + (status & 0x7f)) else @intCast((status >> 8) & 0xff);
-    if (status & 0x7f != 0 and !(posix)) o.pushSlice(std.fmt.allocPrint(u.alloc, "Command terminated by signal {d}\n", .{status & 0x7f}) catch "") else if (code != 0 and !posix) o.pushSlice(std.fmt.allocPrint(u.alloc, "Command exited with non-zero status {d}\n", .{code}) catch "");
+    if (status & 0x7f != 0 and !(posix)) o.pushSlice(u.allocPrint(u.alloc, "Command terminated by signal {d}\n", .{status & 0x7f}) catch "") else if (code != 0 and !posix) o.pushSlice(u.allocPrint(u.alloc, "Command exited with non-zero status {d}\n", .{code}) catch "");
     const elapsed = struct {
         fn f(secs: f64) []const u8 {
             const total: u64 = @intFromFloat(secs);
             const h = total / 3600;
             const m = (total / 60) % 60;
             const s = secs - @as(f64, @floatFromInt(h * 3600 + m * 60));
-            if (h > 0) return std.fmt.allocPrint(u.alloc, "{d}:{d:0>2}:{d:0>5.2}", .{ h, m, s }) catch "";
-            return std.fmt.allocPrint(u.alloc, "{d}:{d:0>5.2}", .{ m, s }) catch "";
+            if (h > 0) return u.allocPrint(u.alloc, "{d}:{d:0>2}:{d:0>5.2}", .{ h, m, s }) catch "";
+            return u.allocPrint(u.alloc, "{d}:{d:0>5.2}", .{ m, s }) catch "";
         }
     }.f;
     if (posix) {
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "real {d:.2}\nuser {d:.2}\nsys {d:.2}\n", .{ real, user, sys }) catch "");
+        o.pushSlice(u.allocPrint(u.alloc, "real {d:.2}\nuser {d:.2}\nsys {d:.2}\n", .{ real, user, sys }) catch "");
     } else if (fmt) |f| {
         var i: usize = 0;
         while (i < f.len) : (i += 1) {
             if (f[i] == '%' and i + 1 < f.len) {
                 i += 1;
                 switch (f[i]) {
-                    'e' => o.pushSlice(std.fmt.allocPrint(u.alloc, "{d:.2}", .{real}) catch ""),
+                    'e' => o.pushSlice(u.allocPrint(u.alloc, "{d:.2}", .{real}) catch ""),
                     'E' => o.pushSlice(elapsed(real)),
-                    'U' => o.pushSlice(std.fmt.allocPrint(u.alloc, "{d:.2}", .{user}) catch ""),
-                    'S' => o.pushSlice(std.fmt.allocPrint(u.alloc, "{d:.2}", .{sys}) catch ""),
-                    'P' => o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}%", .{if (real > 0) @as(u64, @intFromFloat((user + sys) * 100 / real)) else 0}) catch ""),
-                    'M' => o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{ru.maxrss}) catch ""),
-                    'x' => o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{code}) catch ""),
-                    'F' => o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{ru.majflt}) catch ""),
-                    'R' => o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{ru.minflt}) catch ""),
-                    'c' => o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{ru.nivcsw}) catch ""),
-                    'w' => o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{ru.nvcsw}) catch ""),
+                    'U' => o.pushSlice(u.allocPrint(u.alloc, "{d:.2}", .{user}) catch ""),
+                    'S' => o.pushSlice(u.allocPrint(u.alloc, "{d:.2}", .{sys}) catch ""),
+                    'P' => o.pushSlice(u.allocPrint(u.alloc, "{d}%", .{if (real > 0) @as(u64, @intFromFloat((user + sys) * 100 / real)) else 0}) catch ""),
+                    'M' => o.pushSlice(u.allocPrint(u.alloc, "{d}", .{ru.maxrss}) catch ""),
+                    'x' => o.pushSlice(u.allocPrint(u.alloc, "{d}", .{code}) catch ""),
+                    'F' => o.pushSlice(u.allocPrint(u.alloc, "{d}", .{ru.majflt}) catch ""),
+                    'R' => o.pushSlice(u.allocPrint(u.alloc, "{d}", .{ru.minflt}) catch ""),
+                    'c' => o.pushSlice(u.allocPrint(u.alloc, "{d}", .{ru.nivcsw}) catch ""),
+                    'w' => o.pushSlice(u.allocPrint(u.alloc, "{d}", .{ru.nvcsw}) catch ""),
                     'C' => for (rest, 0..) |a, k| {
                         if (k > 0) o.push(' ');
                         o.pushSlice(a);
@@ -236,12 +236,12 @@ pub fn time(args: []const []const u8) u8 {
         }
         o.push('\n');
     } else if (verbose) {
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "\tCommand being timed: \"{s}\"\n\tUser time (seconds): {d:.2}\n\tSystem time (seconds): {d:.2}\n\tElapsed (wall clock) time (h:mm:ss or m:ss): {s}\n\tMaximum resident set size (kbytes): {d}\n\tExit status: {d}\n", .{ rest[0], user, sys, elapsed(real), ru.maxrss, code }) catch "");
+        o.pushSlice(u.allocPrint(u.alloc, "\tCommand being timed: \"{s}\"\n\tUser time (seconds): {d:.2}\n\tSystem time (seconds): {d:.2}\n\tElapsed (wall clock) time (h:mm:ss or m:ss): {s}\n\tMaximum resident set size (kbytes): {d}\n\tExit status: {d}\n", .{ rest[0], user, sys, elapsed(real), ru.maxrss, code }) catch "");
     } else {
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "{d:.2}user {d:.2}system {s}elapsed {d}%CPU (0avgtext+0avgdata {d}maxresident)k\n{d}inputs+{d}outputs ({d}major+{d}minor)pagefaults 0swaps\n", .{ user, sys, elapsed(real), if (real > 0) @as(u64, @intFromFloat((user + sys) * 100 / real)) else 0, ru.maxrss, ru.inblock, ru.oublock, ru.majflt, ru.minflt }) catch "");
+        o.pushSlice(u.allocPrint(u.alloc, "{d:.2}user {d:.2}system {s}elapsed {d}%CPU (0avgtext+0avgdata {d}maxresident)k\n{d}inputs+{d}outputs ({d}major+{d}minor)pagefaults 0swaps\n", .{ user, sys, elapsed(real), if (real > 0) @as(u64, @intFromFloat((user + sys) * 100 / real)) else 0, ru.maxrss, ru.inblock, ru.oublock, ru.majflt, ru.minflt }) catch "");
     }
     if (outfile) |f| {
-        const fd = linux.open(u.zstr(f), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = append, .TRUNC = !append }, 0o666);
+        const fd = u.open(u.zstr(f), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = append, .TRUNC = !append }, 0o666);
         if (u.ok(fd)) {
             _ = (u.File{ .fd = @intCast(fd) }).write(o.items);
             _ = linux.close(@intCast(fd));
@@ -474,9 +474,9 @@ pub fn logger(args: []const []const u8) u8 {
         var tb = u.Vec(u8).init(u.alloc);
         dt.format("%b %e %H:%M:%S", .{ .sec = ts }, &tm, &tb);
         var line = u.Vec(u8).init(u.alloc);
-        line.pushSlice(std.fmt.allocPrint(u.alloc, "<{d}>{s} {s}", .{ this_pri, tb.items, tag.? }) catch "");
+        line.pushSlice(u.allocPrint(u.alloc, "<{d}>{s} {s}", .{ this_pri, tb.items, tag.? }) catch "");
         if (include_pid) {
-            if (id_text) |idt| line.pushSlice(std.fmt.allocPrint(u.alloc, "[{s}]", .{idt}) catch "") else line.pushSlice(std.fmt.allocPrint(u.alloc, "[{d}]", .{c.getpid()}) catch "");
+            if (id_text) |idt| line.pushSlice(u.allocPrint(u.alloc, "[{s}]", .{idt}) catch "") else line.pushSlice(u.allocPrint(u.alloc, "[{d}]", .{c.getpid()}) catch "");
         }
         line.pushSlice(": ");
         line.pushSlice(m);
@@ -516,8 +516,8 @@ fn sysctlListDir(path: []const u8, rel: []const u8, show_names: bool, quiet: boo
     var ents = u.Vec(u.DirEnt).init(u.alloc);
     if (!u.listDir(path, &ents)) return;
     for (ents.items) |e| {
-        const child = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ path, e.name }) catch continue;
-        const crel = if (rel.len == 0) u.alloc.dupe(u8, e.name) catch continue else std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ rel, e.name }) catch continue;
+        const child = u.allocPrint(u.alloc, "{s}/{s}", .{ path, e.name }) catch continue;
+        const crel = if (rel.len == 0) u.alloc.dupe(u8, e.name) catch continue else u.allocPrint(u.alloc, "{s}/{s}", .{ rel, e.name }) catch continue;
         const st = u.stat(child, true) orelse continue;
         if (st.mode & linux.S.IFMT == linux.S.IFDIR) {
             sysctlListDir(child, crel, show_names, quiet, out);
@@ -596,12 +596,12 @@ pub fn sysctl(args: []const []const u8) u8 {
                 if (!ign) u.errf("sysctl: cannot stat {s}: No such file or directory\n", .{path});
                 return if (ign) 0 else 255;
             }
-            const fd = linux.open(u.zstr(path), .{ .ACCMODE = .WRONLY }, 0);
+            const fd = u.open(u.zstr(path), .{ .ACCMODE = .WRONLY }, 0);
             if (!u.ok(fd)) {
                 u.errf("sysctl: permission denied on key '{s}'\n", .{name});
                 return 255;
             }
-            const data = std.fmt.allocPrint(u.alloc, "{s}\n", .{value}) catch return 255;
+            const data = u.allocPrint(u.alloc, "{s}\n", .{value}) catch return 255;
             const w = linux.write(@intCast(fd), data.ptr, data.len);
             _ = linux.close(@intCast(fd));
             if (!u.ok(w)) {
@@ -609,7 +609,7 @@ pub fn sysctl(args: []const []const u8) u8 {
                 return 255;
             }
             if (!quiet_) {
-                if (vonly) o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}\n", .{value}) catch "") else o.pushSlice(std.fmt.allocPrint(u.alloc, "{s} = {s}\n", .{ name, value }) catch "");
+                if (vonly) o.pushSlice(u.allocPrint(u.alloc, "{s}\n", .{value}) catch "") else o.pushSlice(u.allocPrint(u.alloc, "{s} = {s}\n", .{ name, value }) catch "");
             }
             return 0;
         }
@@ -825,7 +825,7 @@ pub fn lsmod(args: []const []const u8) u8 {
         const size = it.next() orelse continue;
         const refs = it.next() orelse "0";
         const deps = it.next() orelse "-";
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <19} {s: >8}  {s}", .{ name, size, refs }) catch "");
+        o.pushSlice(u.allocPrint(u.alloc, "{s: <19} {s: >8}  {s}", .{ name, size, refs }) catch "");
         if (!std.mem.eql(u8, deps, "-")) {
             o.push(' ');
             o.pushSlice(std.mem.trimEnd(u8, deps, ","));
@@ -850,7 +850,7 @@ pub fn insmod(args: []const []const u8) u8 {
         if (k > 0) params.push(' ');
         params.pushSlice(a);
     }
-    const fd = linux.open(u.zstr(args[0]), .{ .ACCMODE = .RDONLY }, 0);
+    const fd = u.open(u.zstr(args[0]), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(fd)) {
         u.errf("insmod: ERROR: could not load module {s}: {s}\n", .{ args[0], u.strerr(u.errno(fd)) });
         return 1;
@@ -960,7 +960,7 @@ pub fn swapon(args: []const []const u8) u8 {
                     const un = [_][]const u8{ "K", "M", "G", "T" };
                     var e: usize = 0;
                     while (v >= 1024 and e < 3) : (e += 1) v /= 1024;
-                    return if (v < 10 and e > 0) std.fmt.allocPrint(u.alloc, "{d:.1}{s}", .{ v, un[e] }) catch "" else std.fmt.allocPrint(u.alloc, "{d:.0}{s}", .{ v, un[e] }) catch "";
+                    return if (v < 10 and e > 0) u.allocPrint(u.alloc, "{d:.1}{s}", .{ v, un[e] }) catch "" else u.allocPrint(u.alloc, "{d:.0}{s}", .{ v, un[e] }) catch "";
                 }
             }.f;
             var w0: usize = 4;
@@ -969,8 +969,8 @@ pub fn swapon(args: []const []const u8) u8 {
                 w0 = @max(w0, r[0].len);
                 w1 = @max(w1, r[1].len);
             }
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <[2]} {s: <[3]} SIZE USED PRIO\n", .{ "NAME", "TYPE", w0, w1 }) catch "");
-            for (rows.items) |r| o.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <[5]} {s: <[6]} {s: >4} {s: >4} {s: >4}\n", .{ r[0], r[1], humanK(r[2]), humanK(r[3]), r[4], w0, w1 }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "{s: <[2]} {s: <[3]} SIZE USED PRIO\n", .{ "NAME", "TYPE", w0, w1 }) catch "");
+            for (rows.items) |r| o.pushSlice(u.allocPrint(u.alloc, "{s: <[5]} {s: <[6]} {s: >4} {s: >4} {s: >4}\n", .{ r[0], r[1], humanK(r[2]), humanK(r[3]), r[4], w0, w1 }) catch "");
             u.out(o.items);
         }
         return 0;
@@ -1070,10 +1070,10 @@ fn sizeHuman(bytes: u64, o: *u.Vec(u8)) void {
     while (v >= 1024 and e < 5) : (e += 1) v /= 1024;
     var tmp: [48]u8 = undefined;
     if (e == 0) {
-        o.pushSlice(std.fmt.bufPrint(&tmp, "{d} B", .{bytes}) catch "");
+        o.pushSlice(u.bufPrint(&tmp, "{d} B", .{bytes}) catch "");
     } else {
         // one decimal, trailing ".0" dropped like util-linux
-        const s = std.fmt.bufPrint(&tmp, "{d:.1}", .{v}) catch "";
+        const s = u.bufPrint(&tmp, "{d:.1}", .{v}) catch "";
         o.pushSlice(if (std.mem.endsWith(u8, s, ".0")) s[0 .. s.len - 2] else s);
         o.push(' ');
         o.pushSlice(un[e]);
@@ -1208,7 +1208,7 @@ pub fn mkswap(args: []const []const u8) u8 {
     }
     if (page_given and pagesize != sys_page and !quiet) u.errf("mkswap: Using user-specified page size {d}, instead of the system value {d}\n", .{ pagesize, sys_page });
     const dev = ops[0];
-    const fd_rc = linux.open(u.zstr(dev), .{ .ACCMODE = .RDWR, .CREAT = create_file }, 0o600);
+    const fd_rc = u.open(u.zstr(dev), .{ .ACCMODE = .RDWR, .CREAT = create_file }, 0o600);
     if (!u.ok(fd_rc)) {
         u.errf("mkswap: cannot open {s}: {s}\n", .{ dev, u.strerr(u.errno(fd_rc)) });
         return 1;
@@ -1224,7 +1224,7 @@ pub fn mkswap(args: []const []const u8) u8 {
         if (st.mode & linux.S.IFMT == linux.S.IFBLK) {
             is_blk = true;
             var sz: u64 = 0;
-            _ = linux.ioctl(fd, 0x80081272, @intFromPtr(&sz));
+            _ = linux.ioctl(fd, u.BLKGETSIZE64, @intFromPtr(&sz));
             size = sz;
         } else if (st.mode & linux.S.IFMT == linux.S.IFREG) {
             is_reg = true;
@@ -1303,10 +1303,10 @@ pub fn mkswap(args: []const []const u8) u8 {
     @memcpy(hdr[1052 .. 1052 + label.len], label);
     @memcpy(hdr[pagesize - 10 ..], "SWAPSPACE2");
     // wipe the first sector (old signatures) then write the header
-    _ = linux.syscall3(.lseek, @intCast(fd), @intCast(offset), 0);
+    _ = u.seek(@intCast(fd), @intCast(offset), 0);
     var zero: [1024]u8 = [_]u8{0} ** 1024;
     _ = linux.write(fd, &zero, zero.len);
-    _ = linux.syscall3(.lseek, @intCast(fd), @intCast(offset), 0);
+    _ = u.seek(@intCast(fd), @intCast(offset), 0);
     var off: usize = 0;
     while (off < hdr.len) {
         const w = linux.write(fd, hdr.ptr + off, hdr.len - off);
@@ -1322,9 +1322,9 @@ pub fn mkswap(args: []const []const u8) u8 {
     const usable = (@as(u64, last_page)) * pagesize;
     o.pushSlice("Setting up swapspace version 1, size = ");
     sizeHuman(usable, &o);
-    o.pushSlice(std.fmt.allocPrint(u.alloc, " ({d} bytes)\n", .{usable}) catch "");
-    if (label.len > 0) o.pushSlice(std.fmt.allocPrint(u.alloc, "LABEL={s}, ", .{label}) catch "") else o.pushSlice("no label, ");
-    o.pushSlice(std.fmt.allocPrint(u.alloc, "UUID={x:0>2}{x:0>2}{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}\n", .{ uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7], uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15] }) catch "");
+    o.pushSlice(u.allocPrint(u.alloc, " ({d} bytes)\n", .{usable}) catch "");
+    if (label.len > 0) o.pushSlice(u.allocPrint(u.alloc, "LABEL={s}, ", .{label}) catch "") else o.pushSlice("no label, ");
+    o.pushSlice(u.allocPrint(u.alloc, "UUID={x:0>2}{x:0>2}{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}\n", .{ uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7], uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15] }) catch "");
     u.out(o.items);
     return 0;
 }
@@ -1384,7 +1384,7 @@ pub fn killall5(args: []const []const u8) u8 {
         if (skip) continue;
         // kernel threads have no command line and a parent of 2
         var pb: [64]u8 = undefined;
-        const st = readFile(std.fmt.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch continue) orelse continue;
+        const st = readFile(u.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch continue) orelse continue;
         const rp = std.mem.lastIndexOfScalar(u8, st, ')') orelse continue;
         var it = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, st[rp + 1 ..], "\n"), ' ');
         var idx: usize = 3;
@@ -1397,7 +1397,7 @@ pub fn killall5(args: []const []const u8) u8 {
         if (ppid == 2 or pid == 2) continue;
         if (u.ok(my_sid) and sid == @as(i64, @intCast(my_sid))) continue;
         var cb: [64]u8 = undefined;
-        const cl = readFile(std.fmt.bufPrint(&cb, "/proc/{d}/cmdline", .{pid}) catch continue) orelse continue;
+        const cl = readFile(u.bufPrint(&cb, "/proc/{d}/cmdline", .{pid}) catch continue) orelse continue;
         if (cl.len == 0) continue;
         _ = linux.syscall2(.kill, @bitCast(@as(isize, @intCast(pid))), sig);
         any = true;
@@ -1444,7 +1444,7 @@ fn shellsEdit(args: []const []const u8, add: bool) u8 {
             var k: usize = 0;
             while (k < lines.items.len) {
                 if (std.mem.eql(u8, lines.items[k], sh)) {
-                    std.mem.copyForwards([]const u8, lines.items[k .. lines.items.len - 1], lines.items[k + 1 ..]);
+                    u.move([]const u8, lines.items[k .. lines.items.len - 1], lines.items[k + 1 ..]);
                     lines.items.len -= 1;
                     changed = true;
                 } else k += 1;
@@ -1457,7 +1457,7 @@ fn shellsEdit(args: []const []const u8, add: bool) u8 {
             o.pushSlice(l);
             o.push('\n');
         }
-        const fd = linux.open(u.zstr(path), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        const fd = u.open(u.zstr(path), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
         if (!u.ok(fd)) {
             u.errf("{s}: cannot write {s}: {s}\n", .{ prog, path, u.strerr(u.errno(fd)) });
             return 1;

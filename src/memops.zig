@@ -17,6 +17,7 @@ comptime {
         @export(&copy, .{ .name = "memcpy" });
         @export(&set, .{ .name = "memset" });
     }
+    @export(&shift, .{ .name = "memmove" });
 }
 
 inline fn move(comptime T: type, d: [*]u8, s: [*]const u8) void {
@@ -41,6 +42,45 @@ fn copy(noalias dest: ?[*]u8, noalias src: ?[*]const u8, n: usize) callconv(.c) 
         while (i + W < n) : (i += W) move(V, d + i, s + i);
         move(V, d + n - W, s + n - W);
     } else if (n >= 8) ends(u64, d, s, n) else if (n >= 4) ends(u32, d, s, n) else if (n >= 2) ends(u16, d, s, n) else d[0] = s[0];
+    return dest;
+}
+
+/// memmove
+fn shift(dest: ?[*]u8, src: ?[*]const u8, n: usize) callconv(.c) ?[*]u8 {
+    @disableIntrinsics();
+    @setRuntimeSafety(false);
+    if (n == 0 or dest == src) return dest;
+    const d = dest.?;
+    const s = src.?;
+    const T = if (have_simd) V else usize;
+    const w = @sizeOf(T);
+    const P = *align(1) T;
+    const C = *align(1) const T;
+    if (n >= w) {
+        // what the loop does not reach is read before anything is overwritten
+        if (@intFromPtr(d) -% @intFromPtr(s) >= n) {
+            const tail = @as(C, @ptrCast(s + n - w)).*;
+            var i: usize = 0;
+            while (i + w < n) : (i += w) move(T, d + i, s + i);
+            @as(P, @ptrCast(d + n - w)).* = tail;
+        } else {
+            const head = @as(C, @ptrCast(s)).*;
+            var i = n;
+            while (i > w) {
+                i -= w;
+                move(T, d + i, s + i);
+            }
+            @as(P, @ptrCast(d)).* = head;
+        }
+    } else if (@intFromPtr(d) < @intFromPtr(s)) {
+        for (0..n) |i| d[i] = s[i];
+    } else {
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            d[i] = s[i];
+        }
+    }
     return dest;
 }
 
@@ -108,10 +148,91 @@ fn findImpl(comptime fold: bool, hay: []const u8, start: usize, needle: []const 
     }
     return null;
 }
+/// One of several texts to look for at once, with its two rarest bytes.
+pub const Needle = struct {
+    text: []const u8, // in lower case when folded
+    fold: bool,
+    at: [2]usize,
+    byte: [2]u8,
+    mask: [2]u8,
+
+    pub fn init(text: []const u8, fold: bool) Needle {
+        const common = "zqjxkvbywgpfmucdlhrsnioate_ "; // rare ones first
+        var n = Needle{ .text = text, .fold = fold, .at = .{ 0, 0 }, .byte = undefined, .mask = undefined };
+        var best: [2]usize = .{ 99, 99 };
+        for (text, 0..) |c, i| {
+            const rank = std.mem.indexOfScalar(u8, common, std.ascii.toLower(c)) orelse 12;
+            if (rank < best[0]) {
+                best = .{ rank, best[0] };
+                n.at = .{ i, if (i == 0) 0 else n.at[0] };
+            } else if (rank < best[1]) {
+                best[1] = rank;
+                n.at[1] = i;
+            }
+        }
+        for (0..2) |k| {
+            const c = text[n.at[k]];
+            n.mask[k] = if (fold and std.ascii.isAlphabetic(c)) 0x20 else 0;
+            n.byte[k] = c | n.mask[k];
+        }
+        return n;
+    }
+    fn here(self: *const Needle, hay: []const u8, at: usize) bool {
+        if (hay.len - at < self.text.len) return false;
+        const h = hay[at..][0..self.text.len];
+        return if (self.fold) std.ascii.eqlIgnoreCase(h, self.text) else eql(h, self.text);
+    }
+};
+pub const max_needles = 8;
+/// First occurrence of any of the needles at or after `start`.
+pub fn findAny(hay: []const u8, start: usize, needles: []const Needle) ?usize {
+    var longest: usize = 0;
+    for (needles) |*n| longest = @max(longest, n.text.len);
+    var i = start;
+    var wide: [max_needles]struct { byte: [2]V, mask: [2]V } = undefined;
+    for (needles, wide[0..needles.len]) |*n, *w| w.* = .{ .byte = .{ @splat(n.byte[0]), @splat(n.byte[1]) }, .mask = .{ @splat(n.mask[0]), @splat(n.mask[1]) } };
+    if (have_simd) while (i + longest + W <= hay.len) : (i += W) {
+        var any: @Vector(W, bool) = @splat(false);
+        for (needles, wide[0..needles.len]) |*n, *w| {
+            const a = (@as(V, hay[i + n.at[0] ..][0..W].*) | w.mask[0]) == w.byte[0];
+            const b = (@as(V, hay[i + n.at[1] ..][0..W].*) | w.mask[1]) == w.byte[1];
+            any = any | (a & b);
+        }
+        var all: u16 = @bitCast(any);
+        while (all != 0) : (all &= all - 1) {
+            const at = i + @ctz(all);
+            for (needles) |*n| if (n.here(hay, at)) return at;
+        }
+    };
+    while (i < hay.len) : (i += 1) {
+        for (needles) |*n| if (hay[i] | 0x20 == n.text[0] | 0x20 and n.here(hay, i)) return i;
+    }
+    return null;
+}
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+test "findAny agrees with a naive scan" {
+    var prng = std.Random.DefaultPrng.init(2);
+    const r = prng.random();
+    var hay: [90]u8 = undefined;
+    for (0..20000) |_| {
+        const h = hay[0..r.uintAtMost(usize, hay.len)];
+        for (h) |*c| c.* = "abAB_"[r.uintLessThan(usize, 5)];
+        var texts: [3][4]u8 = undefined;
+        var list: [3]Needle = undefined;
+        for (&texts, &list) |*t, *n| {
+            for (t) |*c| c.* = "ab_"[r.uintLessThan(usize, 3)];
+            n.* = .init(t[0..r.intRangeAtMost(usize, 1, 4)], r.boolean());
+        }
+        const from = r.uintAtMost(usize, h.len);
+        const want = for (from..h.len) |i| {
+            if (list[0].here(h, i) or list[1].here(h, i) or list[2].here(h, i)) break i;
+        } else null;
+        try std.testing.expectEqual(want, findAny(h, from, &list));
+    }
+}
 test "find and count agree with a naive scan" {
     var prng = std.Random.DefaultPrng.init(1);
     const r = prng.random();
@@ -144,5 +265,20 @@ test "copy and set touch exactly n bytes" {
         for (dst, 0..) |b, i| try std.testing.expectEqual(if (i < n) src[i] else 0, b);
         _ = set(&dst, 0x1ff, n);
         for (dst, 0..) |b, i| try std.testing.expectEqual(@as(u8, if (i < n) 0xff else 0), b);
+    }
+}
+
+test "moves within a buffer" {
+    var r = std.Random.DefaultPrng.init(2);
+    for (0..20000) |_| {
+        var a: [200]u8 = undefined;
+        r.random().bytes(&a);
+        const n = r.random().uintAtMost(usize, 100);
+        const from = r.random().uintAtMost(usize, 100);
+        const to = r.random().uintAtMost(usize, 100);
+        var want = a;
+        @memcpy(want[to..][0..n], a[from..][0..n]);
+        _ = shift(a[to..].ptr, a[from..].ptr, n);
+        try std.testing.expectEqualSlices(u8, &want, &a);
     }
 }

@@ -84,6 +84,33 @@ cmdbox sh -c "echo \$'\e[32mGreen\e[0m'"
 
 ANSI SGR sequences can express standard, 256-color, and true-color (RGB) text. How they appear depends on your terminal; `printf` can also output cursor movement and screen-clearing sequences.
 
+### 🔎 rg: search a whole directory
+
+```sh
+cmdbox rg 'TODO|FIXME'                   # recursive; skips .gitignore'd, hidden and binary files
+cmdbox rg -t py -w -C2 parse src/        # file type, whole words, two lines of context
+cmdbox rg -g '!*.min.js' -l -S needle    # leave out a glob, file names only, smart case
+cmdbox rg -o '(\w+)@example' -r '$1'     # show a replacement (files are not changed)
+cmdbox rg -U 'struct \{\n.*id' --json    # across lines, JSON output
+```
+
+It takes the options and the regex syntax of [ripgrep](https://github.com/BurntSushi/ripgrep) 14. The Unicode-aware regex engine is our own; its run time is linear in the input, so there is no catastrophic backtracking. `-P` switches to a Perl-compatible engine with look-around and back-references. The search is spread over the processors (`-j N`), and the results still always come sorted by path. See [COMPATIBILITY.md](COMPATIBILITY.md).
+
+### 🧩 jq, tar, patch, zstd, ip, ss and more
+
+```sh
+cmdbox curl -s https://example.com/data.json | cmdbox jq -r '.items[] | [.id, .name] | @tsv'
+cmdbox tar -czf src.tar.gz --exclude=.git src/   # gzip, bzip2, xz, lzma and zstd are built in
+cmdbox zstd -9 big.log                           # big.log.zst; zstd -d, zstdcat
+cmdbox patch -p1 --dry-run < fix.diff
+cmdbox ip -br addr; cmdbox ip route get 1.1.1.1
+cmdbox ss -tlnp                                  # who is listening, on which port
+cmdbox tree -L 2 -h; cmdbox watch -d -n1 'ls -l'
+cmdbox sha512sum -c SHA512SUMS                   # also sha224sum, sha384sum, b2sum
+```
+
+There are also `xxd`, `strings`, `shuf`, `column`, `nc`, `flock` and `setsid`. `tar`, `patch`, `jq`, `zstd`, `ip` and `ss` are written from scratch and compared with the originals; [COMPATIBILITY.md](COMPATIBILITY.md) lists what is missing.
+
 ### 🗜️ Archives: zip, unzip, unrar (Windows-friendly names)
 
 ```sh
@@ -108,9 +135,9 @@ ZIP names are decoded as UTF-8 flag → Info-ZIP Unicode Path field → `-O` cha
 
 | Target | Bytes | Approximate size |
 |---|---:|---:|
-| x86_64-linux-musl | 973,256 | 950 KiB |
-| x86-linux-musl / i686 | 1,109,276 | 1,083 KiB |
-| arm-linux-musleabihf / Cortex-A7 | 1,005,060 | 982 KiB |
+| x86_64-linux-musl | 2,869,216 | 2,802 KiB |
+| x86-linux-musl / i686 | 3,020,908 | 2,951 KiB |
+| arm-linux-musleabihf / Cortex-A7 | 2,981,336 | 2,912 KiB |
 
 Inspect the generated executable with `file zig-out/bin/cmdbox`, `readelf -l zig-out/bin/cmdbox`, and `readelf -d zig-out/bin/cmdbox` to check ELF class, interpreter, and dynamic dependencies. Running a 32-bit x86 binary on an x86-64 Linux machine requires the kernel to support IA32 execution, and such a binary is killed with `SIGSYS` (logged as `fatal signal 31`) inside systemd units that set `SystemCallArchitectures=native`, such as udev rule helpers. Install the package that matches the host architecture. ARM runtime behavior should be checked on the target device.
 

@@ -31,7 +31,7 @@ fn pwriteAll(fd: i32, data: []const u8, off: u64) bool {
 }
 
 fn zeroRange(fd: i32, off: u64, len: u64) bool {
-    var buf: [65536]u8 = @splat(0);
+    const buf = &u.zeros;
     var done: u64 = 0;
     while (done < len) {
         const n: usize = @intCast(@min(buf.len, len - done));
@@ -156,7 +156,7 @@ pub fn mkfsVfat(args: []const []const u8) u8 {
             u.err("mkfs.fat: For -C, the block count must be given\n");
             return 1;
         };
-        const rc = linux.open(u.zstr(target), .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o666);
+        const rc = u.open(u.zstr(target), .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o666);
         if (!u.ok(rc)) {
             u.errf("mkfs.fat: unable to create {s}\n", .{target});
             return 1;
@@ -164,7 +164,7 @@ pub fn mkfsVfat(args: []const []const u8) u8 {
         _ = linux.ftruncate(@intCast(rc), @intCast(b * 1024));
         _ = linux.close(@intCast(rc));
     }
-    const frc = linux.open(u.zstr(target), .{ .ACCMODE = .RDWR }, 0);
+    const frc = u.open(u.zstr(target), .{ .ACCMODE = .RDWR }, 0);
     if (!u.ok(frc)) {
         u.errf("mkfs.fat: unable to open {s}: {s}\n", .{ target, u.strerr(u.errno(frc)) });
         return 1;
@@ -175,7 +175,7 @@ pub fn mkfsVfat(args: []const []const u8) u8 {
     if (u.statFd(fd)) |st| {
         if (st.mode & linux.S.IFMT == linux.S.IFBLK) {
             var sz: u64 = 0;
-            _ = linux.ioctl(fd, 0x80081272, @intFromPtr(&sz));
+            _ = linux.ioctl(fd, u.BLKGETSIZE64, @intFromPtr(&sz));
             size_bytes = sz;
         } else size_bytes = st.size;
     }
@@ -597,7 +597,7 @@ const Ext = struct {
         if (self.failed != null or len == 0) return;
         // PUNCH_HOLE | KEEP_SIZE: a sparse file stays sparse, a disk may do it without the data transfer
         if (u.ok(linux.fallocate(self.fd, 3, @intCast(off), @intCast(len)))) return;
-        const buf: [65536]u8 = @splat(0);
+        const buf = &u.zeros;
         var done: u64 = 0;
         while (done < len and self.failed == null) {
             const n: usize = @intCast(@min(buf.len, len - done));
@@ -892,7 +892,7 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
         return 1;
     }
     const target = ops[0];
-    const frc = linux.open(u.zstr(target), .{ .ACCMODE = .RDWR }, 0);
+    const frc = u.open(u.zstr(target), .{ .ACCMODE = .RDWR }, 0);
     if (!u.ok(frc)) {
         u.errf("mke2fs: {s} while trying to determine filesystem size\n", .{u.strerr(u.errno(frc))});
         return 1;
@@ -904,7 +904,7 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
     if (u.statFd(fd)) |st| {
         if (st.mode & linux.S.IFMT == linux.S.IFBLK) {
             var sz: u64 = 0;
-            _ = linux.ioctl(fd, 0x80081272, @intFromPtr(&sz));
+            _ = linux.ioctl(fd, u.BLKGETSIZE64, @intFromPtr(&sz));
             dev_bytes = sz;
             regular = false;
         } else dev_bytes = st.size;

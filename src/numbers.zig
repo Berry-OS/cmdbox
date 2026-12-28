@@ -146,8 +146,8 @@ pub fn seq(args: []const []const u8) u8 {
         const fixed = std.mem.indexOfAny(u8, first_text, "eEpP") == null and std.mem.indexOfAny(u8, step_text, "eEpP") == null;
         if (equal) {
             const width = @max(first_text.len, last_text.len);
-            spec = std.fmt.bufPrint(&spec_buffer, "%0{d}.{d}f", .{ width, digits }) catch return 1;
-        } else if (fixed) spec = std.fmt.bufPrint(&spec_buffer, "%.{d}f", .{digits}) catch return 1;
+            spec = u.bufPrint(&spec_buffer, "%0{d}.{d}f", .{ width, digits }) catch return 1;
+        } else if (fixed) spec = u.bufPrint(&spec_buffer, "%.{d}f", .{digits}) catch return 1;
     }
     if (format) |custom| {
         var conversions: usize = 0;

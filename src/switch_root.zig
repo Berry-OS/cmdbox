@@ -32,7 +32,7 @@ fn deleteContents(dirfd: i32, root_dev: u64) void {
             const dev = @as(u64, sx.dev_major) << 32 | sx.dev_minor;
             if (dev != root_dev) continue; // another filesystem (a mount point): leave it alone
             if (sx.mode & linux.S.IFMT == linux.S.IFDIR) {
-                const sub = linux.openat(dirfd, name_ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+                const sub = u.openat(dirfd, name_ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
                 if (u.ok(sub)) {
                     deleteContents(@intCast(sub), root_dev);
                     _ = linux.close(@intCast(sub));
@@ -108,7 +108,7 @@ pub fn run(args: []const []const u8) u8 {
         u.errf("switch_root: cannot access {s}\n", .{init});
         return 1;
     }
-    const rootfd = linux.open("/", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    const rootfd = u.open("/", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
     if (!u.ok(rootfd)) {
         u.err("switch_root: failed to open /\n");
         return 1;
@@ -123,7 +123,7 @@ pub fn run(args: []const []const u8) u8 {
     }
     _ = linux.chdir("/");
     if (console) |cn| {
-        const cfd = linux.open(u.zstr(cn), .{ .ACCMODE = .RDWR }, 0);
+        const cfd = u.open(u.zstr(cn), .{ .ACCMODE = .RDWR }, 0);
         if (u.ok(cfd)) {
             _ = linux.dup2(@intCast(cfd), 0);
             _ = linux.dup2(@intCast(cfd), 1);

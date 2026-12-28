@@ -208,7 +208,7 @@ fn pushRedo() void {
 }
 
 fn setMsg(comptime fmt: []const u8, args: anytype) void {
-    msg = std.fmt.bufPrint(&msg_buf, fmt, args) catch "";
+    msg = u.bufPrint(&msg_buf, fmt, args) catch "";
 }
 
 // ---------- word helpers ----------
@@ -734,7 +734,7 @@ fn wrapCount(s: []const u8) usize {
 
 fn push(comptime fmt: []const u8, args: anytype) void {
     var tmp: [256]u8 = undefined;
-    const s = std.fmt.bufPrint(&tmp, fmt, args) catch return;
+    const s = u.bufPrint(&tmp, fmt, args) catch return;
     pushStr(s);
 }
 
@@ -851,7 +851,7 @@ fn render() void {
     var stat: [256]u8 = undefined;
     const pct: usize = if (nlines <= 1) 100 else ((cur + 1) * 100 + nlines / 2) / nlines;
     const left: []const u8 = if (inserting) "-- INSERT --" else if (readonly) "-- VIEW --" else "";
-    const right = std.fmt.bufPrint(&stat, "\"{s}\"{s} {d}L {d}%  {d},{d}", .{
+    const right = u.bufPrint(&stat, "\"{s}\"{s} {d}L {d}%  {d},{d}", .{
         fname, if (modified) " [Modified]" else "", nlines, pct, cur + 1, col + 1,
     }) catch "";
     push("\x1b[7m", .{});
@@ -878,7 +878,7 @@ var prompt_len: usize = 0;
 fn promptLoop(prompt: []const u8) ?[]const u8 {
     prompt_len = 0;
     while (true) {
-        msg = std.fmt.bufPrint(&msg_buf, "{s}{s}", .{ prompt, prompt_text[0..prompt_len] }) catch "";
+        msg = u.bufPrint(&msg_buf, "{s}{s}", .{ prompt, prompt_text[0..prompt_len] }) catch "";
         renderPromptRow(prompt.len + prompt_len + 1);
         const c = readByte();
         switch (c) {
@@ -906,7 +906,7 @@ fn promptLoop(prompt: []const u8) ?[]const u8 {
 
 fn renderPromptRow(ccol: usize) void {
     var b: [64]u8 = undefined;
-    const s = std.fmt.bufPrint(&b, "\x1b[{d};1H\x1b[7m{s}\x1b[0m\x1b[K\x1b[{d};{d}H\x1b[?25h", .{
+    const s = u.bufPrint(&b, "\x1b[{d};1H\x1b[7m{s}\x1b[0m\x1b[K\x1b[{d};{d}H\x1b[?25h", .{
         rows, msg[0..@min(msg.len, cols)], rows, @min(ccol, cols),
     }) catch return;
     u.out(s);

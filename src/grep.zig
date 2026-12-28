@@ -7,6 +7,7 @@ const mem = @import("memops.zig");
 const input = @import("input.zig");
 const re = @import("regex.zig");
 const dfa = @import("dfa.zig");
+const pcre = @import("pcre.zig");
 const wcs = @cImport({
     @cInclude("wchar.h");
     @cInclude("wctype.h");
@@ -17,6 +18,7 @@ const Options = struct {
     colored: bool = false,
     extended: bool = false,
     fixed: bool = false,
+    perl: bool = false,
     insensitive: bool = false,
     invert: bool = false,
     number: bool = false,
@@ -41,7 +43,7 @@ const Options = struct {
     after: usize = 0,
     max: usize = std.math.maxInt(usize),
 };
-const Pattern = struct { text: []const u8, regex: ?re.Regex = null, literal: bool = false, dfa: ?*dfa.Dfa = null };
+const Pattern = struct { text: []const u8, regex: ?re.Regex = null, literal: bool = false, dfa: ?*dfa.Dfa = null, perl: ?*pcre.Regex = null };
 /// With several patterns: one pass over a line for all of them.
 const AnyOf = union(enum) {
     none,
@@ -49,6 +51,7 @@ const AnyOf = union(enum) {
     dfa: *dfa.Dfa,
 
     fn init(patterns: []const Pattern, opts: Options) AnyOf {
+        if (opts.perl) return .none;
         if (patterns.len < 2) return .none;
         for (patterns) |p| {
             if (!opts.fixed and !p.literal) break;
@@ -156,7 +159,7 @@ pub fn run(args: []const []const u8) u8 {
             continue;
         }
         if (options and std.mem.startsWith(u8, arg, "--")) {
-            if (same(arg, "--color") or same(arg, "--colour")) opts.color_mode = .auto else if (std.mem.startsWith(u8, arg, "--color=") or std.mem.startsWith(u8, arg, "--colour=")) opts.color_mode = color.parse(arg[(std.mem.indexOfScalar(u8, arg, '=').? + 1)..]) orelse return bad(arg) else if (same(arg, "--extended-regexp")) opts.extended = true else if (same(arg, "--basic-regexp")) opts.extended = false else if (same(arg, "--fixed-strings")) opts.fixed = true else if (same(arg, "--ignore-case")) opts.insensitive = true else if (same(arg, "--invert-match")) opts.invert = true else if (same(arg, "--line-number")) opts.number = true else if (same(arg, "--count")) opts.count = true else if (same(arg, "--quiet") or same(arg, "--silent")) opts.quiet = true else if (same(arg, "--only-matching")) opts.only = true else if (same(arg, "--word-regexp")) opts.word = true else if (same(arg, "--line-regexp")) opts.whole = true else if (same(arg, "--recursive")) opts.recursive = true else if (same(arg, "--no-filename")) opts.no_filename = true else if (same(arg, "--with-filename")) opts.filename = true else if (same(arg, "--files-with-matches")) opts.list = true else if (same(arg, "--files-without-match")) opts.list_without = true else if (same(arg, "--text")) opts.text = true else if (same(arg, "--no-messages")) opts.silent = true else if (same(arg, "--null-data")) opts.delimiter = 0 else {
+            if (same(arg, "--color") or same(arg, "--colour")) opts.color_mode = .auto else if (std.mem.startsWith(u8, arg, "--color=") or std.mem.startsWith(u8, arg, "--colour=")) opts.color_mode = color.parse(arg[(std.mem.indexOfScalar(u8, arg, '=').? + 1)..]) orelse return bad(arg) else if (same(arg, "--extended-regexp")) opts.extended = true else if (same(arg, "--basic-regexp")) opts.extended = false else if (same(arg, "--perl-regexp")) opts.perl = true else if (same(arg, "--fixed-strings")) opts.fixed = true else if (same(arg, "--ignore-case")) opts.insensitive = true else if (same(arg, "--invert-match")) opts.invert = true else if (same(arg, "--line-number")) opts.number = true else if (same(arg, "--count")) opts.count = true else if (same(arg, "--quiet") or same(arg, "--silent")) opts.quiet = true else if (same(arg, "--only-matching")) opts.only = true else if (same(arg, "--word-regexp")) opts.word = true else if (same(arg, "--line-regexp")) opts.whole = true else if (same(arg, "--recursive")) opts.recursive = true else if (same(arg, "--no-filename")) opts.no_filename = true else if (same(arg, "--with-filename")) opts.filename = true else if (same(arg, "--files-with-matches")) opts.list = true else if (same(arg, "--files-without-match")) opts.list_without = true else if (same(arg, "--text")) opts.text = true else if (same(arg, "--no-messages")) opts.silent = true else if (same(arg, "--null-data")) opts.delimiter = 0 else {
                 const eq = std.mem.indexOfScalar(u8, arg, '=');
                 const name = arg[0 .. eq orelse arg.len];
                 const value = if (eq) |at| arg[at + 1 ..] else blk: {
@@ -182,6 +185,7 @@ pub fn run(args: []const []const u8) u8 {
             while (k < arg.len) : (k += 1) switch (arg[k]) {
                 'E' => opts.extended = true,
                 'G' => opts.extended = false,
+                'P' => opts.perl = true,
                 'F' => opts.fixed = true,
                 'i', 'y' => opts.insensitive = true,
                 'v' => opts.invert = true,
@@ -244,7 +248,23 @@ pub fn run(args: []const []const u8) u8 {
         addPatterns(&patterns, files.items[0]);
         files.items = files.items[1..];
     }
-    for (patterns.items) |*pattern| if (!opts.fixed) {
+    if (opts.fixed) opts.perl = false;
+    if (opts.perl) for (patterns.items) |*pattern| {
+        const wrap: [2][]const u8 = if (opts.whole) .{ "(?m:^)(?:", ")(?m:$)" } else if (opts.word) .{ "(?<!\\w)(?:", ")(?!\\w)" } else .{ "", "" };
+        const utf = u.utf8Locale();
+        pattern.perl = pcre.compile(std.mem.concat(u.alloc, u8, &.{ wrap[0], pattern.text, wrap[1] }) catch return 2, .{
+            .insensitive = opts.insensitive,
+            .multiline = opts.delimiter == 0,
+            .dollar_end = true,
+            .utf = utf,
+            .unicode = utf,
+            .ascii_digits = true,
+        }) orelse {
+            u.errf("grep: {s}\n", .{pcre.problem.text});
+            return 2;
+        };
+    };
+    for (patterns.items) |*pattern| if (!opts.fixed and !opts.perl) {
         // no regex metacharacters (and ASCII when case-folding): use the fast substring search
         pattern.literal = pattern.text.len > 0 and for (pattern.text) |ch| {
             if (std.mem.indexOfScalar(u8, "\\.[]*^$+?(){}|", ch) != null or opts.insensitive and ch >= 0x80) break false;
@@ -261,6 +281,7 @@ pub fn run(args: []const []const u8) u8 {
         if (patterns.items.len != 1 or opts.invert) break :blk null;
         const p = patterns.items[0];
         if (opts.fixed or p.literal) break :blk if (p.text.len > 0) p.text else null;
+        if (p.perl) |x| break :blk if (x.lit.len > 0) x.lit else null;
         if (opts.insensitive) break :blk null;
         break :blk requiredLiteral(p.text, opts.extended);
     };
@@ -376,7 +397,7 @@ pub fn run(args: []const []const u8) u8 {
 /// Ring of the last `before` records (copied, since reader slices are short-lived).
 const Ring = struct {
     slots: u.Vec(Slot) = .{ .a = u.alloc },
-    const Slot = struct { text: []u8 = &.{}, len: usize = 0, offset: usize = 0, terminated: bool = true };
+    const Slot = struct { text: []u8 = &.{}, len: usize = 0, offset: u64 = 0, terminated: bool = true };
     fn push(self: *Ring, idx: usize, rec: input.Record, cap: usize) void {
         const at = idx % cap;
         if (at >= self.slots.items.len) self.slots.push(.{});
@@ -550,7 +571,7 @@ fn expand(name: []const u8, opts: Options, files: *u.Vec([]const u8), failed: *b
             return;
         }
         for (entries.items) |entry| {
-            const child = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ name, entry.name }) catch return;
+            const child = u.allocPrint(u.alloc, "{s}/{s}", .{ name, entry.name }) catch return;
             expand(child, opts, files, failed, false, ancestors);
         }
     } else files.push(name);
@@ -561,6 +582,18 @@ fn word(byte: u8) bool {
 fn find(patterns: []const Pattern, line: []const u8, offset: usize, opts: Options) ?Hit {
     var best: ?Hit = null;
     for (patterns) |*pattern| {
+        if (pattern.perl) |p| {
+            const m = p.exec(line, offset) orelse {
+                if (p.limited) {
+                    u.flush();
+                    u.err("grep: exceeded PCRE's backtracking limit\n");
+                    std.process.exit(2);
+                }
+                continue;
+            };
+            if (best == null or m[0] < best.?.start) best = .{ .start = @min(m[0], m[1]), .end = m[1] };
+            continue;
+        }
         var position = offset;
         while (position <= line.len) {
             const hit0: Hit = if (opts.fixed or pattern.literal) blk: {
@@ -693,16 +726,16 @@ fn filenamePrefix(name: []const u8, separator: u8, opts: Options) void {
     coloredText(displayName(name), "fn", "35", opts);
     if (opts.null_filename) u.out(&.{0}) else coloredText(&.{separator}, "se", "36", opts);
 }
-fn prefix(name: []const u8, number: usize, offset: usize, sep: u8, show_name: bool, opts: Options) void {
+fn prefix(name: []const u8, number: usize, offset: u64, sep: u8, show_name: bool, opts: Options) void {
     if (show_name) filenamePrefix(name, sep, opts);
     var buffer: [32]u8 = undefined;
     if (opts.number) {
-        const text = std.fmt.bufPrint(&buffer, "{d}", .{number}) catch return;
+        const text = u.bufPrint(&buffer, "{d}", .{number}) catch return;
         coloredText(text, "ln", "32", opts);
         coloredText(&.{sep}, "se", "36", opts);
     }
     if (opts.bytes) {
-        const text = std.fmt.bufPrint(&buffer, "{d}", .{offset}) catch return;
+        const text = u.bufPrint(&buffer, "{d}", .{offset}) catch return;
         coloredText(text, "bn", "32", opts);
         coloredText(&.{sep}, "se", "36", opts);
     }

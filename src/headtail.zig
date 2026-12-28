@@ -37,7 +37,7 @@ fn parseAmount(text: []const u8) ?Amount {
 
 fn openFile(name: []const u8, prog: []const u8, silent: bool) ?i32 {
     if (std.mem.eql(u8, name, "-")) return 0;
-    const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY, .NOCTTY = true }, 0);
+    const rc = u.open(u.zstr(name), .{ .ACCMODE = .RDONLY, .NOCTTY = true }, 0);
     if (!u.ok(rc)) {
         if (!silent) u.errf("{s}: cannot open '{s}' for reading: {s}\n", .{ prog, name, u.strerr(u.errno(rc)) });
         return null;
@@ -113,9 +113,9 @@ fn lastUnits(fd: i32, prog: []const u8, name: []const u8, n: u64, bytes: bool, d
         if (len == buf.len) {
             const start = lastStart(buf, n, bytes, delim);
             if (rest) u.out(buf[0..start]);
-            std.mem.copyForwards(u8, buf, buf[start..]);
+            u.move(u8, buf, buf[start..]);
             len -= start;
-            if (len > buf.len / 2) buf = u.alloc.realloc(buf, buf.len * 2) catch @panic("oom");
+            if (len > buf.len / 2) buf = u.alloc.realloc(buf, buf.len *| 2) catch @panic("oom");
         }
         const rc = linux.read(fd, buf[len..].ptr, buf.len - len);
         if (u.errno(rc) == .INTR) continue;
@@ -174,7 +174,7 @@ fn run(args_in: []const []const u8, is_tail: bool) u8 {
                 if (j < a.len and std.mem.indexOfScalar(u8, "bcklmqvz", a[j]) != null and j == a.len - 1) {
                     legacy = parseAmount(a[1..j]);
                     legacy_text = a[1..j];
-                    args.push(std.fmt.allocPrint(u.alloc, "-{c}", .{a[j]}) catch continue);
+                    args.push(u.allocPrint(u.alloc, "-{c}", .{a[j]}) catch continue);
                     continue;
                 }
             }
@@ -382,7 +382,7 @@ fn followFiles(names: []const []const u8, show_header: bool, by_name: bool, retr
         if (fdv) |fd| {
             const st = u.statFd(fd) orelse u.Stat{ .mode = 0, .uid = 0, .gid = 0, .size = 0, .blocks = 0, .mtime = 0, .mtime_nsec = 0, .atime = 0, .atime_nsec = 0, .dev = 0, .nlink = 0, .rdev = 0, .ino = 0 };
             // position at the end (the initial output has been written already)
-            _ = linux.syscall3(.lseek, @as(usize, @intCast(fd)), 0, 2);
+            _ = u.seek(fd, 0, 2);
             fs.push(.{ .name = nm, .fd = fd, .dev = st.dev, .ino = st.ino, .size = st.size, .ok = true });
         } else fs.push(.{ .name = nm, .fd = -1, .dev = 0, .ino = 0, .size = 0, .ok = false });
     }
@@ -432,7 +432,7 @@ fn followFiles(names: []const []const u8, show_header: bool, by_name: bool, retr
             const st = u.statFd(f.fd) orelse continue;
             if (st.size < f.size) {
                 u.errf("tail: {s}: file truncated\n", .{f.name});
-                _ = linux.syscall3(.lseek, @as(usize, @intCast(f.fd)), 0, 0);
+                _ = u.seek(f.fd, 0, 0);
                 f.size = 0;
             }
             var buf: [65536]u8 = undefined;

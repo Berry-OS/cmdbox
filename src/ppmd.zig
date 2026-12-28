@@ -239,7 +239,7 @@ pub const Ppm = struct {
         if (ia == ib) return old_ptr;
         if (self.free_list[ib] != 0) {
             const ptr = self.removeNode(ib);
-            std.mem.copyForwards(u8, self.mem[ptr..][0 .. new_nu * UNIT_SIZE], self.mem[old_ptr..][0 .. new_nu * UNIT_SIZE]);
+            u.move(u8, self.mem[ptr..][0 .. new_nu * UNIT_SIZE], self.mem[old_ptr..][0 .. new_nu * UNIT_SIZE]);
             self.insertNode(old_ptr, ia);
             return ptr;
         }
@@ -466,7 +466,7 @@ pub const Ppm = struct {
                             return;
                         }
                         const old_ptr = self.stats(c);
-                        std.mem.copyForwards(u8, self.mem[ptr..][0 .. old_nu * UNIT_SIZE], self.mem[old_ptr..][0 .. old_nu * UNIT_SIZE]);
+                        u.move(u8, self.mem[ptr..][0 .. old_nu * UNIT_SIZE], self.mem[old_ptr..][0 .. old_nu * UNIT_SIZE]);
                         self.insertNode(old_ptr, i);
                         self.w32(c + 4, ptr);
                     }

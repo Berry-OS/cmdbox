@@ -192,7 +192,7 @@ fn openZip(path: []const u8, charset: cs.Charset) ZipError!Zip {
         var start: u64 = 0;
         var di: u32 = 0;
         while (di < this_disk) : (di += 1) {
-            const vp = std.fmt.allocPrint(u.alloc, "{s}.z{d:0>2}", .{ stem, di + 1 }) catch return error.Corrupt;
+            const vp = u.allocPrint(u.alloc, "{s}.z{d:0>2}", .{ stem, di + 1 }) catch return error.Corrupt;
             const vf = u.File.open(vp, .{ .ACCMODE = .RDONLY }, 0) orelse {
                 u.errf("unzip: cannot open split volume {s}\n", .{vp});
                 return error.Corrupt;
@@ -340,7 +340,7 @@ fn needPassword(entry_name: []const u8, retry: bool) ?[]const u8 {
     if (prompt_tries >= 3) return null;
     prompt_tries += 1;
     var pb: [600]u8 = undefined;
-    const msg = std.fmt.bufPrint(&pb, "[{s}] password: ", .{entry_name}) catch "password: ";
+    const msg = u.bufPrint(&pb, "[{s}] password: ", .{entry_name}) catch "password: ";
     const pw = ac.askPassword(msg) orelse {
         prompt_denied = true;
         return null;
@@ -599,7 +599,7 @@ pub fn unzip(args: []const []const u8) u8 {
     const zf = zipfile orelse return unzipUsage();
     var path = zf;
     if (u.stat(path, true) == null) {
-        const alt = std.fmt.allocPrint(u.alloc, "{s}.zip", .{zf}) catch return 4;
+        const alt = u.allocPrint(u.alloc, "{s}.zip", .{zf}) catch return 4;
         if (u.stat(alt, true) != null) path = alt else {
             u.errf("unzip:  cannot find or open {s}, {s}.zip.\n", .{ zf, zf });
             return 9;
@@ -1174,7 +1174,7 @@ fn collect(o: *const ZOpts, path: []const u8, jobs: *u.Vec(Job), top: bool) bool
         u.errf("zip warning: skipping unsafe name: {s}\n", .{path});
         return false;
     };
-    const lname = if (is_dir) std.fmt.allocPrint(u.alloc, "{s}/", .{nm}) catch return false else nm;
+    const lname = if (is_dir) u.allocPrint(u.alloc, "{s}/", .{nm}) catch return false else nm;
     if (!(top and o.junk and is_dir)) {
         if (passes(o, lname)) {
             if (!(is_dir and o.no_dirs)) jobs.push(.{ .disk = path, .name = lname });
@@ -1184,7 +1184,7 @@ fn collect(o: *const ZOpts, path: []const u8, jobs: *u.Vec(Job), top: bool) bool
         var ents = u.Vec(u.DirEnt).init(u.alloc);
         if (!u.listDir(path, &ents)) return true;
         for (ents.items) |en| {
-            const child = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ std.mem.trimEnd(u8, path, "/"), en.name }) catch return false;
+            const child = u.allocPrint(u.alloc, "{s}/{s}", .{ std.mem.trimEnd(u8, path, "/"), en.name }) catch return false;
             _ = collect(o, child, jobs, false);
         }
     }
@@ -1298,7 +1298,7 @@ pub fn zip(args: []const []const u8) u8 {
     }
     var archive = pos.items[0];
     if (u.stat(archive, true) == null and std.mem.indexOfScalar(u8, u.basename(archive), '.') == null) {
-        archive = std.fmt.allocPrint(u.alloc, "{s}.zip", .{archive}) catch return 4;
+        archive = u.allocPrint(u.alloc, "{s}.zip", .{archive}) catch return 4;
     }
     var names = u.Vec([]const u8).init(u.alloc);
     names.pushSlice(pos.items[1..]);
@@ -1359,7 +1359,7 @@ pub fn zip(args: []const []const u8) u8 {
         if (!collect(&o, n, &jobs, true)) missing = true;
     }
 
-    const tmp_path = std.fmt.allocPrint(u.alloc, "{s}.tmp{d}", .{ archive, linux.getpid() }) catch return 4;
+    const tmp_path = u.allocPrint(u.alloc, "{s}.tmp{d}", .{ archive, linux.getpid() }) catch return 4;
     const ofile = u.File.open(tmp_path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o666) orelse {
         u.errf("zip error: could not create output file {s}\n", .{tmp_path});
         return 15;

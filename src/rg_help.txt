@@ -1,0 +1,93 @@
+Usage: rg [OPTIONS] PATTERN [PATH...]
+       rg [OPTIONS] -e PATTERN... [PATH...]
+       rg [OPTIONS] --files [PATH...]
+       rg --type-list
+
+Search files, and directories recursively, for lines that match a regular
+expression. Files named in .gitignore, .ignore and .rgignore, hidden files and
+binary files are left out. Without a PATH: standard input if it is a pipe or a
+file, otherwise the current directory.
+
+Patterns:
+  -e, --regexp=PATTERN         search for PATTERN (repeatable)
+  -f, --file=FILE              read patterns from FILE, one a line
+  -F, --fixed-strings          patterns are plain text
+  -i, --ignore-case            ignore case
+  -s, --case-sensitive         do not ignore case (default)
+  -S, --smart-case             ignore case if the pattern is all lower case
+  -w, --word-regexp            match whole words
+  -x, --line-regexp            match whole lines
+  -v, --invert-match           select the lines that do not match
+  -P, --pcre2                  Perl syntax: look-around, back-references;
+                               --engine=auto: only if the pattern needs it
+  -U, --multiline              a match may span lines
+      --multiline-dotall       '.' matches line ends too
+      --crlf                   lines may end with CR LF
+      --null-data              lines end with NUL
+      --no-unicode             \w \d \s \b and -i know ASCII only
+
+Files:
+  -g, --glob=GLOB              only files that match; !GLOB leaves them out
+      --iglob=GLOB             the same, ignoring case
+      --glob-case-insensitive  treat every -g like --iglob
+  -t, --type=TYPE              only files of TYPE (see --type-list)
+  -T, --type-not=TYPE          no files of TYPE
+      --type-add=NAME:GLOB     extend a type; NAME:include:TYPE,... combines
+      --type-clear=TYPE        forget the globs of TYPE
+  -., --hidden                 hidden files too
+  -L, --follow                 follow symbolic links
+  -d, --max-depth=N            descend at most N levels
+      --max-filesize=N[KMG]    no files larger than N
+      --one-file-system        stay on one file system
+      --ignore-file=FILE       more rules in the format of .gitignore
+      --no-ignore              use no ignore files; also one kind only:
+                               -dot -exclude -files -global -parent -vcs
+      --no-require-git         .gitignore counts outside of repositories too
+  -u, --unrestricted           --no-ignore; -uu: --hidden too; -uuu: --binary too
+  -a, --text                   treat binary files as text
+      --binary                 search binary files
+  -z, --search-zip             search in gz, bz2, xz, lzma, zst (and lz4, br if
+                               their tools are installed)
+      --pre=COMMAND            search the output of COMMAND FILE
+      --pre-glob=GLOB          only for these files
+  -E, --encoding=NAME          auto, none, utf-8, utf-16le, utf-16be, sjis,
+                               euc-jp, latin1, cp437
+
+Output:
+  -n, --line-number            line numbers (default on a terminal); -N: none
+      --column                 column of the first match
+  -b, --byte-offset            offset of the line
+  -H, --with-filename          always print file names; -I: never
+      --heading                file name above its matches; --no-heading
+  -A, -B, -C, --after-context=N, --before-context=N, --context=N
+      --passthru               print all lines
+  -o, --only-matching          only the matching parts
+  -r, --replace=TEXT           print TEXT instead of the match ($1, ${name})
+  -m, --max-count=N            at most N lines a file
+      --stop-on-nonmatch       stop at the first line without match after one
+  -M, --max-columns=N          leave out longer lines; --max-columns-preview
+      --trim                   no blanks at the start of lines
+      --vimgrep                every match on a line of its own
+  -c, --count                  number of matching lines
+      --count-matches          number of matches; --include-zero
+  -l, --files-with-matches     names of files with a match
+      --files-without-match    names of files without one
+      --files                  names of files that would be searched
+      --json                   JSON Lines
+      --stats                  statistics at the end
+  -j, --threads=N              processes to search with (default: one for each
+                               processor, at most 12); the order stays the same
+  -q, --quiet                  only set the exit status
+  -0, --null                   NUL after file names
+      --color=WHEN             auto, always, ansi or never
+      --colors=SPEC            {path,line,column,match}:{fg,bg,style}:VALUE
+  -p, --pretty                 --color=always --heading --line-number
+      --sort=KEY, --sortr=KEY  path (default), modified, accessed, created
+      --context-separator=S, --field-match-separator=S,
+      --field-context-separator=S, --path-separator=C
+      --line-buffered, --block-buffered
+      --no-messages, --no-ignore-messages
+      --no-config              do not read the file $RIPGREP_CONFIG_PATH names
+
+Exit status: 0 match found, 1 no match, 2 error.
+

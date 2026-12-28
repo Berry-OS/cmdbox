@@ -101,8 +101,8 @@ pub fn sync(args: []const []const u8) u8 {
     }
     var rc: u8 = 0;
     for (p.operands.items) |path| {
-        var fd = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOCTTY = true }, 0);
-        if (!u.ok(fd)) fd = linux.open(u.zstr(path), .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .NOCTTY = true }, 0);
+        var fd = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOCTTY = true }, 0);
+        if (!u.ok(fd)) fd = u.open(u.zstr(path), .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .NOCTTY = true }, 0);
         if (!u.ok(fd)) {
             u.errf("sync: error opening '{s}': {s}\n", .{ path, u.strerr(u.errno(fd)) });
             rc = 1;
@@ -156,7 +156,7 @@ pub fn tee(args: []const []const u8) u8 {
         else
             .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
         const f = u.File.open(name, flags, 0o666) orelse {
-            const probe = linux.open(u.zstr(name), flags, 0o666);
+            const probe = u.open(u.zstr(name), flags, 0o666);
             u.errf("tee: {s}: {s}\n", .{ name, u.strerr(u.errno(probe)) });
             rc = 1;
             continue;
@@ -341,7 +341,7 @@ pub fn which(args: []const []const u8) u8 {
         } else {
             var it = std.mem.splitScalar(u8, path_env, ':');
             while (it.next()) |dir| {
-                const cand = std.fmt.bufPrint(&pathbuf, "{s}/{s}", .{ if (dir.len == 0) "." else dir, name }) catch continue;
+                const cand = u.bufPrint(&pathbuf, "{s}/{s}", .{ if (dir.len == 0) "." else dir, name }) catch continue;
                 if (isExec(cand)) {
                     found = true;
                     if (!silent) u.outf("{s}\n", .{cand});
@@ -479,7 +479,7 @@ fn unset(entries: *u.Vec([]const u8), name: []const u8) void {
     while (k < entries.items.len) {
         const e = entries.items[k];
         if (e.len > name.len and e[name.len] == '=' and std.mem.eql(u8, e[0..name.len], name)) {
-            std.mem.copyForwards([]const u8, entries.items[k .. entries.items.len - 1], entries.items[k + 1 ..]);
+            u.move([]const u8, entries.items[k .. entries.items.len - 1], entries.items[k + 1 ..]);
             entries.items.len -= 1;
         } else k += 1;
     }
@@ -705,7 +705,7 @@ pub fn env(args_in: []const []const u8) u8 {
         var tried = false;
         while (dirs.next()) |dir| {
             var buf: [u.PATH_MAX]u8 = undefined;
-            const cand = std.fmt.bufPrint(&buf, "{s}/{s}", .{ if (dir.len == 0) "." else dir, rest[0] }) catch continue;
+            const cand = u.bufPrint(&buf, "{s}/{s}", .{ if (dir.len == 0) "." else dir, rest[0] }) catch continue;
             const rc = linux.execve(u.zstr(cand), argv, envp);
             const e = u.errno(rc);
             if (e != .NOENT and e != .NOTDIR) {
@@ -796,7 +796,7 @@ pub fn nice(args_in: []const []const u8) u8 {
         var dirs = std.mem.splitScalar(u8, path_env, ':');
         while (dirs.next()) |dir| {
             var buf: [u.PATH_MAX]u8 = undefined;
-            const cand = std.fmt.bufPrint(&buf, "{s}/{s}", .{ if (dir.len == 0) "." else dir, rest[0] }) catch continue;
+            const cand = u.bufPrint(&buf, "{s}/{s}", .{ if (dir.len == 0) "." else dir, rest[0] }) catch continue;
             const e = u.errno(linux.execve(u.zstr(cand), @ptrCast(av.ptr), envp));
             if (e != .NOENT and e != .NOTDIR) {
                 last = e;

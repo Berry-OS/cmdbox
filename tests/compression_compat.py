@@ -64,6 +64,14 @@ with tempfile.TemporaryDirectory() as d:
             results.append((process.returncode,output,values))
         checks+=1
         if results[0]!=results[1]:failures.append(('file options',args,results))
+# .lzma: whether the decoder has to fetch the last byte depends on the data
+import lzma, random
+rnd=random.Random(3)
+for k in range(600):
+    data=rnd.randbytes(rnd.randrange(1,60))*rnd.randrange(1,9)
+    process=run([binary,'xz'],['-dc'],lzma.compress(data,format=lzma.FORMAT_ALONE))
+    checks+=1
+    if process.returncode or process.stdout!=data:failures.append(('lzma',k,process))
 for failure in failures:print('FAIL',repr(failure))
-print(f'{checks-len(failures)}/{checks} gzip interoperability/option checks passed')
+print(f'{checks-len(failures)}/{checks} gzip/lzma interoperability/option checks passed')
 raise SystemExit(bool(failures))

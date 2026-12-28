@@ -93,8 +93,8 @@ fn devMinor(d: u64) u64 {
 
 fn backFile(info: *const LoopInfo64, dev: []const u8) []const u8 {
     // prefer the kernel's view in sysfs (full path), fall back to the 64-byte field
-    const n = std.fmt.allocPrint(u.alloc, "/sys/block/{s}/loop/backing_file", .{u.basename(dev)}) catch return "";
-    const fd = linux.open(u.zstr(n), .{ .ACCMODE = .RDONLY }, 0);
+    const n = u.allocPrint(u.alloc, "/sys/block/{s}/loop/backing_file", .{u.basename(dev)}) catch return "";
+    const fd = u.open(u.zstr(n), .{ .ACCMODE = .RDONLY }, 0);
     if (u.ok(fd)) {
         defer _ = linux.close(@intCast(fd));
         var buf: [4096]u8 = undefined;
@@ -105,8 +105,8 @@ fn backFile(info: *const LoopInfo64, dev: []const u8) []const u8 {
 }
 
 fn sysNum(dev: []const u8, attr: []const u8, default: u64) u64 {
-    const n = std.fmt.allocPrint(u.alloc, "/sys/block/{s}/{s}", .{ u.basename(dev), attr }) catch return default;
-    const fd = linux.open(u.zstr(n), .{ .ACCMODE = .RDONLY }, 0);
+    const n = u.allocPrint(u.alloc, "/sys/block/{s}/{s}", .{ u.basename(dev), attr }) catch return default;
+    const fd = u.open(u.zstr(n), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(fd)) return default;
     defer _ = linux.close(@intCast(fd));
     var buf: [64]u8 = undefined;
@@ -116,7 +116,7 @@ fn sysNum(dev: []const u8, attr: []const u8, default: u64) u64 {
 }
 
 fn getInfo(dev: []const u8) ?LoopInfo64 {
-    const fd = linux.open(u.zstr(dev), .{ .ACCMODE = .RDONLY }, 0);
+    const fd = u.open(u.zstr(dev), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(fd)) return null;
     defer _ = linux.close(@intCast(fd));
     var info: LoopInfo64 = undefined;
@@ -130,20 +130,20 @@ fn cell(col: []const u8, dev: []const u8, info: *const LoopInfo64) []const u8 {
     if (std.mem.eql(u8, col, "NAME")) return dev;
     if (std.mem.eql(u8, col, "AUTOCLEAR")) return if (info.flags & LO_FLAGS_AUTOCLEAR != 0) "1" else "0";
     if (std.mem.eql(u8, col, "BACK-FILE")) return backFile(info, dev);
-    if (std.mem.eql(u8, col, "BACK-INO")) return std.fmt.allocPrint(A, "{d}", .{info.inode}) catch "";
-    if (std.mem.eql(u8, col, "BACK-MAJ:MIN")) return std.fmt.allocPrint(A, "{d}:{d}", .{ devMajor(info.device), devMinor(info.device) }) catch "";
-    if (std.mem.eql(u8, col, "BACK-MAJ")) return std.fmt.allocPrint(A, "{d}", .{devMajor(info.device)}) catch "";
-    if (std.mem.eql(u8, col, "BACK-MIN")) return std.fmt.allocPrint(A, "{d}", .{devMinor(info.device)}) catch "";
-    if (std.mem.eql(u8, col, "MAJ:MIN")) return std.fmt.allocPrint(A, "7:{d}", .{info.number}) catch "";
+    if (std.mem.eql(u8, col, "BACK-INO")) return u.allocPrint(A, "{d}", .{info.inode}) catch "";
+    if (std.mem.eql(u8, col, "BACK-MAJ:MIN")) return u.allocPrint(A, "{d}:{d}", .{ devMajor(info.device), devMinor(info.device) }) catch "";
+    if (std.mem.eql(u8, col, "BACK-MAJ")) return u.allocPrint(A, "{d}", .{devMajor(info.device)}) catch "";
+    if (std.mem.eql(u8, col, "BACK-MIN")) return u.allocPrint(A, "{d}", .{devMinor(info.device)}) catch "";
+    if (std.mem.eql(u8, col, "MAJ:MIN")) return u.allocPrint(A, "7:{d}", .{info.number}) catch "";
     if (std.mem.eql(u8, col, "MAJ")) return "7";
-    if (std.mem.eql(u8, col, "MIN")) return std.fmt.allocPrint(A, "{d}", .{info.number}) catch "";
+    if (std.mem.eql(u8, col, "MIN")) return u.allocPrint(A, "{d}", .{info.number}) catch "";
     if (std.mem.eql(u8, col, "REF")) return backFile(info, dev);
-    if (std.mem.eql(u8, col, "OFFSET")) return std.fmt.allocPrint(A, "{d}", .{info.offset}) catch "";
+    if (std.mem.eql(u8, col, "OFFSET")) return u.allocPrint(A, "{d}", .{info.offset}) catch "";
     if (std.mem.eql(u8, col, "PARTSCAN")) return if (info.flags & LO_FLAGS_PARTSCAN != 0) "1" else "0";
     if (std.mem.eql(u8, col, "RO")) return if (info.flags & LO_FLAGS_READ_ONLY != 0) "1" else "0";
-    if (std.mem.eql(u8, col, "SIZELIMIT")) return std.fmt.allocPrint(A, "{d}", .{info.sizelimit}) catch "";
+    if (std.mem.eql(u8, col, "SIZELIMIT")) return u.allocPrint(A, "{d}", .{info.sizelimit}) catch "";
     if (std.mem.eql(u8, col, "DIO")) return if (info.flags & LO_FLAGS_DIRECT_IO != 0) "1" else "0";
-    if (std.mem.eql(u8, col, "LOG-SEC")) return std.fmt.allocPrint(A, "{d}", .{sysNum(dev, "queue/logical_block_size", 512)}) catch "";
+    if (std.mem.eql(u8, col, "LOG-SEC")) return u.allocPrint(A, "{d}", .{sysNum(dev, "queue/logical_block_size", 512)}) catch "";
     return "";
 }
 
@@ -199,7 +199,7 @@ fn allLoops(devs: *u.Vec([]const u8), infos: *u.Vec(LoopInfo64)) void {
     }
     u.sort(u32, nums.items, {}, std.sort.asc(u32));
     for (nums.items) |num| {
-        const path = std.fmt.allocPrint(u.alloc, "/dev/loop{d}", .{num}) catch continue;
+        const path = u.allocPrint(u.alloc, "/dev/loop{d}", .{num}) catch continue;
         if (getInfo(path)) |info| {
             devs.push(path);
             infos.push(info);
@@ -271,25 +271,25 @@ fn listOldStyle(devs: []const []const u8, infos: []const LoopInfo64) void {
     var o = u.Vec(u8).init(u.alloc);
     for (devs, 0..) |d, i| {
         const info = infos[i];
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "{s}: [{d:0>4}]:{d} ({s})", .{ d, info.device, info.inode, backFile(&info, d) }) catch "");
-        if (info.offset != 0) o.pushSlice(std.fmt.allocPrint(u.alloc, ", offset {d}", .{info.offset}) catch "");
-        if (info.sizelimit != 0) o.pushSlice(std.fmt.allocPrint(u.alloc, ", sizelimit {d}", .{info.sizelimit}) catch "");
+        o.pushSlice(u.allocPrint(u.alloc, "{s}: [{d:0>4}]:{d} ({s})", .{ d, info.device, info.inode, backFile(&info, d) }) catch "");
+        if (info.offset != 0) o.pushSlice(u.allocPrint(u.alloc, ", offset {d}", .{info.offset}) catch "");
+        if (info.sizelimit != 0) o.pushSlice(u.allocPrint(u.alloc, ", sizelimit {d}", .{info.sizelimit}) catch "");
         o.push('\n');
     }
     u.out(o.items);
 }
 
 fn findFree() ?[]const u8 {
-    const cfd = linux.open("/dev/loop-control", .{ .ACCMODE = .RDWR }, 0);
+    const cfd = u.open("/dev/loop-control", .{ .ACCMODE = .RDWR }, 0);
     if (!u.ok(cfd)) return null;
     defer _ = linux.close(@intCast(cfd));
     const r = linux.ioctl(@intCast(cfd), LOOP_CTL_GET_FREE, 0);
     if (!u.ok(r) and @as(isize, @bitCast(r)) < 0) return null;
-    return std.fmt.allocPrint(u.alloc, "/dev/loop{d}", .{@as(u32, @intCast(r))}) catch null;
+    return u.allocPrint(u.alloc, "/dev/loop{d}", .{@as(u32, @intCast(r))}) catch null;
 }
 
 fn detach(dev: []const u8) bool {
-    const fd = linux.open(u.zstr(dev), .{ .ACCMODE = .RDONLY }, 0);
+    const fd = u.open(u.zstr(dev), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(fd)) {
         u.errf("losetup: {s}: detach failed: {s}\n", .{ dev, u.strerr(u.errno(fd)) });
         return false;
@@ -437,7 +437,7 @@ pub fn run(args: []const []const u8) u8 {
             u.err("losetup: no loop device specified\n");
             return 1;
         }
-        const fd = linux.open(u.zstr(ops[0]), .{ .ACCMODE = .RDONLY }, 0);
+        const fd = u.open(u.zstr(ops[0]), .{ .ACCMODE = .RDONLY }, 0);
         if (!u.ok(fd)) {
             u.errf("losetup: {s}: failed to use device: {s}\n", .{ ops[0], u.strerr(u.errno(fd)) });
             return 1;
@@ -518,11 +518,11 @@ pub fn run(args: []const []const u8) u8 {
         dev = ops[0];
         file = ops[1];
     }
-    const ffd = linux.open(u.zstr(file), .{ .ACCMODE = if (ro) .RDONLY else .RDWR }, 0);
+    const ffd = u.open(u.zstr(file), .{ .ACCMODE = if (ro) .RDONLY else .RDWR }, 0);
     var read_only = ro;
     var back_fd: i32 = undefined;
     if (!u.ok(ffd)) {
-        const fd2 = linux.open(u.zstr(file), .{ .ACCMODE = .RDONLY }, 0);
+        const fd2 = u.open(u.zstr(file), .{ .ACCMODE = .RDONLY }, 0);
         if (!u.ok(fd2)) {
             u.errf("losetup: {s}: failed to set up loop device: {s}\n", .{ file, u.strerr(u.errno(fd2)) });
             return 1;
@@ -531,7 +531,7 @@ pub fn run(args: []const []const u8) u8 {
         read_only = true;
     } else back_fd = @intCast(ffd);
     defer _ = linux.close(back_fd);
-    const lfd_rc = linux.open(u.zstr(dev), .{ .ACCMODE = if (read_only) .RDONLY else .RDWR }, 0);
+    const lfd_rc = u.open(u.zstr(dev), .{ .ACCMODE = if (read_only) .RDONLY else .RDWR }, 0);
     if (!u.ok(lfd_rc)) {
         u.errf("losetup: {s}: failed to set up loop device: {s}\n", .{ dev, u.strerr(u.errno(lfd_rc)) });
         return 1;

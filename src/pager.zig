@@ -8,6 +8,7 @@ const std = @import("std");
 const u = @import("util.zig");
 const linux = std.os.linux;
 const input = @import("input.zig");
+const bulk = @import("bulk.zig");
 
 const TCGETS: u32 = 0x5401;
 const TCSETS: u32 = 0x5402;
@@ -35,6 +36,7 @@ fn rawOn() bool {
     var t: linux.termios = undefined;
     if (!u.ok(linux.ioctl(tty_fd, TCGETS, @intFromPtr(&t)))) return false;
     saved = t;
+    bulk.on_fatal = &rawOff;
     t.iflag.IXON = false;
     t.lflag.ICANON = false;
     t.lflag.ECHO = false;
@@ -45,6 +47,7 @@ fn rawOn() bool {
 }
 
 fn rawOff() void {
+    bulk.on_fatal = null;
     _ = linux.ioctl(tty_fd, TCSETS, @intFromPtr(&saved));
 }
 
@@ -70,7 +73,6 @@ fn readKey() ?[]const u8 {
     return u.alloc.dupe(u8, b[0..n]) catch null;
 }
 
-const Row = struct { line: usize, text: []const u8, first: bool };
 
 fn charWidth(cp_len: usize) usize {
     _ = cp_len;
@@ -153,33 +155,88 @@ fn cellsUntil(s: []const u8, i: usize, max_cells: usize) usize {
     return j;
 }
 
-fn buildRows(lines: []const []const u8, o: *const Opts, width: usize, rows: *u.Vec(Row)) void {
-    rows.items.len = 0;
-    const nw: usize = if (o.numbers) 8 else 0;
-    const w = if (width > nw + 1) width - nw else 1;
-    var prev_blank = false;
-    for (lines, 0..) |ln, idx| {
-        if (o.squeeze) {
-            const blank = ln.len == 0;
-            if (blank and prev_blank) continue;
-            prev_blank = blank;
+/// The input as rows of the screen. Only where some of the lines begin is kept (see bulk.Lines);
+/// a line is laid out when it is needed.
+const Rows = struct {
+    lines: bulk.Lines,
+    o: *const Opts,
+    width: usize,
+    marks: u.Vec(usize) = .init(u.alloc), // the first row of the lines that `lines.marks` has
+    count: usize = 0,
+    line: usize = 0, // the line that is laid out, its first row and its rows
+    row: usize = 0,
+    text: u.Vec(u8) = .init(u.alloc),
+    cuts: u.Vec(usize) = .init(u.alloc), // where in `text` they begin, and the end
+
+    fn index(self: *Rows) void {
+        self.lines.index();
+        for (0..self.lines.count) |n| {
+            if (n % self.lines.step == 0) self.marks.push(self.count);
+            const s = self.source(n);
+            // plain text that fits needs no closer look
+            const simple = s.len > 0 and s.len <= self.width and for (s) |ch| {
+                if (ch < 0x20 or ch >= 0x7f) break false;
+            } else true;
+            if (simple) self.count += 1 else {
+                self.layOut(n);
+                self.count += self.cuts.items.len - 1;
+            }
         }
-        var buf = u.Vec(u8).init(u.alloc);
-        expand(ln, o, &buf);
-        if (o.chop or buf.items.len == 0) {
-            rows.push(.{ .line = idx, .text = buf.items, .first = true });
-            continue;
-        }
+        if (self.lines.count > 0) self.layOut(0);
+    }
+    /// Valid until the next call.
+    fn source(self: *Rows, n: usize) []const u8 {
+        const s = self.lines.get(n);
+        return s[0 .. s.len - @intFromBool(s.len > 0 and s[s.len - 1] == '\n')];
+    }
+    fn layOut(self: *Rows, n: usize) void {
+        self.line = n;
+        self.text.items.len = 0;
+        self.cuts.items.len = 0;
+        self.cuts.push(0);
+        const s = self.source(n);
+        if (self.o.squeeze and s.len == 0 and n > 0 and self.source(n - 1).len == 0) return;
+        expand(s, self.o, &self.text);
         var pos: usize = 0;
-        var first = true;
-        while (pos < buf.items.len) {
-            const end = cellsUntil(buf.items, pos, w);
-            rows.push(.{ .line = idx, .text = buf.items[pos..end], .first = first });
-            first = false;
-            pos = end;
+        while (true) {
+            pos = if (self.o.chop) self.text.items.len else cellsUntil(self.text.items, pos, self.width);
+            self.cuts.push(pos);
+            if (pos >= self.text.items.len) break;
         }
     }
-}
+    /// Go to the line that has row `i`; returns which of its rows that is.
+    fn find(self: *Rows, i: usize) usize {
+        var lo: usize = 0;
+        var hi = self.marks.items.len;
+        while (hi - lo > 1) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.marks.items[mid] <= i) lo = mid else hi = mid;
+        }
+        if (i < self.row or lo > self.line / self.lines.step) {
+            self.row = self.marks.items[lo];
+            self.layOut(lo * self.lines.step);
+        }
+        while (i >= self.row + self.cuts.items.len - 1) {
+            self.row += self.cuts.items.len - 1;
+            self.layOut(self.line + 1);
+        }
+        return i - self.row;
+    }
+    fn get(self: *Rows, i: usize) []const u8 {
+        const k = self.find(i);
+        return self.text.items[self.cuts.items[k]..self.cuts.items[k + 1]];
+    }
+    /// The first row of a line.
+    fn ofLine(self: *Rows, n: usize) usize {
+        self.row = self.marks.items[n / self.lines.step];
+        self.layOut(n - n % self.lines.step);
+        while (self.line < n) {
+            self.row += self.cuts.items.len - 1;
+            self.layOut(self.line + 1);
+        }
+        return self.row;
+    }
+};
 
 fn containsAt(hay: []const u8, pat: []const u8, icase: bool) bool {
     if (!icase) return std.mem.indexOf(u8, hay, pat) != null;
@@ -188,8 +245,8 @@ fn containsAt(hay: []const u8, pat: []const u8, icase: bool) bool {
 
 const Pager = struct {
     o: Opts,
-    lines: [][]const u8,
-    rows: u.Vec(Row),
+    rows: Rows,
+    screen: u.Vec(u8) = .init(u.alloc),
     top: usize = 0,
     height: usize = 24,
     width: usize = 80,
@@ -205,23 +262,24 @@ const Pager = struct {
 
     fn maxTop(self: *Pager) usize {
         const b = self.bodyRows();
-        return if (self.rows.items.len > b) self.rows.items.len - b else 0;
+        return if (self.rows.count > b) self.rows.count - b else 0;
     }
 
     fn draw(self: *Pager) void {
-        var out = u.Vec(u8).init(u.alloc);
+        const out = &self.screen;
+        out.items.len = 0;
         out.pushSlice("\x1b[H");
         const b = self.bodyRows();
         var r: usize = 0;
         while (r < b) : (r += 1) {
             const i = self.top + r;
-            if (i < self.rows.items.len) {
-                const row = self.rows.items[i];
+            if (i < self.rows.count) {
+                const text = self.rows.get(i); // chopped rows are cut by the terminal's no-wrap mode
                 if (self.o.numbers) {
-                    if (row.first) out.pushSlice(std.fmt.allocPrint(u.alloc, "{d: >7} ", .{row.line + 1}) catch "") else out.pushSlice("        ");
+                    if (self.rows.row == i) u.putUint(out, self.rows.line + 1, 10, 7, ' ') else out.pushN(' ', 7);
+                    out.push(' ');
                 }
-                out.pushSlice(row.text);
-                if (self.o.chop and row.text.len > 0) {} // chopped rows are cut by the terminal's no-wrap mode
+                out.pushSlice(text);
             } else if (self.o.is_less) out.push('~');
             out.pushSlice("\x1b[K\r\n");
         }
@@ -230,10 +288,10 @@ const Pager = struct {
         var st = u.Vec(u8).init(u.alloc);
         const at_end = self.top >= self.maxTop();
         if (self.msg.len > 0) st.pushSlice(self.msg) else if (self.o.is_less) {
-            if (at_end) st.pushSlice(if (self.name.len > 0) std.fmt.allocPrint(u.alloc, "{s} (END)", .{self.name}) catch "(END)" else "(END)") else if (self.name.len > 0) st.pushSlice(std.fmt.allocPrint(u.alloc, "{s} lines {d}-{d}/{d} {d}%", .{ self.name, self.top + 1, @min(self.top + b, self.rows.items.len), self.rows.items.len, @min(100, (self.top + b) * 100 / @max(self.rows.items.len, 1)) }) catch "") else st.push(':');
+            if (at_end) st.pushSlice(if (self.name.len > 0) u.allocPrint(u.alloc, "{s} (END)", .{self.name}) catch "(END)" else "(END)") else if (self.name.len > 0) st.pushSlice(u.allocPrint(u.alloc, "{s} lines {d}-{d}/{d} {d}%", .{ self.name, self.top + 1, @min(self.top + b, self.rows.count), self.rows.count, @min(100, (self.top + b) * 100 / @max(self.rows.count, 1)) }) catch "") else st.push(':');
         } else {
-            const pct = @min(100, (self.top + b) * 100 / @max(self.rows.items.len, 1));
-            st.pushSlice(std.fmt.allocPrint(u.alloc, "--More--({d}%)", .{pct}) catch "--More--");
+            const pct = @min(100, (self.top + b) * 100 / @max(self.rows.count, 1));
+            st.pushSlice(u.allocPrint(u.alloc, "--More--({d}%)", .{pct}) catch "--More--");
         }
         const sl = @min(st.items.len, self.width);
         out.pushSlice(st.items[0..sl]);
@@ -250,7 +308,7 @@ const Pager = struct {
         _ = self;
         var line = u.Vec(u8).init(u.alloc);
         while (true) {
-            u.out(std.fmt.allocPrint(u.alloc, "\r\x1b[K{c}{s}", .{ ch, line.items }) catch "");
+            u.out(u.allocPrint(u.alloc, "\r\x1b[K{c}{s}", .{ ch, line.items }) catch "");
             const k = readKey() orelse return null;
             if (k.len == 1) switch (k[0]) {
                 '\r', '\n' => return line.items,
@@ -264,40 +322,24 @@ const Pager = struct {
         }
     }
 
-    fn rowHas(self: *Pager, i: usize) bool {
-        return containsAt(self.lines[self.rows.items[i].line], self.pat, self.o.icase or self.smartIcase());
+    fn has(self: *Pager, line: usize) bool {
+        return containsAt(self.rows.source(line), self.pat, self.o.icase);
     }
 
-    fn smartIcase(self: *Pager) bool {
-        _ = self;
-        return false;
-    }
-
-    fn search(self: *Pager, fwd: bool, from_next: bool) void {
+    fn search(self: *Pager, fwd: bool) void {
         if (self.pat.len == 0) {
             self.msg = "No previous regular expression";
             return;
         }
-        const n = self.rows.items.len;
-        if (n == 0) return;
-        var i: usize = self.top;
-        var steps: usize = 0;
-        while (steps < n) : (steps += 1) {
-            if (fwd) {
-                i += 1;
-                if (i >= n) break;
-            } else {
-                if (i == 0) break;
-                i -= 1;
-            }
-            // skip continuation rows of the line we start from
-            if (self.rowHas(i) and self.rows.items[i].first) {
-                self.scrollTo(i);
-                if (!self.o.is_less or true) self.top = @min(i, self.maxTop());
-                return;
-            }
+        if (self.rows.count == 0) return;
+        // from the next line, or back from the one whose first row is above the screen
+        const inside = self.rows.find(self.top) > 0;
+        var n = self.rows.line + @intFromBool(fwd or inside);
+        while (if (fwd) n < self.rows.lines.count else n > 0) {
+            if (!fwd) n -= 1;
+            if (self.has(n)) return self.scrollTo(self.rows.ofLine(n));
+            if (fwd) n += 1;
         }
-        _ = from_next;
         self.msg = "Pattern not found";
     }
 
@@ -324,16 +366,16 @@ const Pager = struct {
                     'u', 0x15 => self.scrollTo(self.top -| (b / 2)),
                     'g', '<' => self.top = 0,
                     'G', '>' => self.top = self.maxTop(),
-                    'n' => self.search(self.pat_fwd, true),
-                    'N' => self.search(!self.pat_fwd, true),
+                    'n' => self.search(self.pat_fwd),
+                    'N' => self.search(!self.pat_fwd),
                     '/', '?' => {
                         if (self.prompt(s[0])) |p| {
                             if (p.len > 0) self.pat = p;
                             self.pat_fwd = s[0] == '/';
-                            self.search(self.pat_fwd, false);
+                            self.search(self.pat_fwd);
                         }
                     },
-                    '=' => self.msg = std.fmt.allocPrint(u.alloc, "{s} lines {d}-{d}/{d}", .{ self.name, self.top + 1, @min(self.top + b, self.rows.items.len), self.rows.items.len }) catch "",
+                    '=' => self.msg = u.allocPrint(u.alloc, "{s} lines {d}-{d}/{d}", .{ self.name, self.top + 1, @min(self.top + b, self.rows.count), self.rows.count }) catch "",
                     'Z' => {
                         const k2 = readKey() orelse return;
                         if (k2.len == 1 and k2[0] == 'Z') return;
@@ -359,40 +401,31 @@ const Pager = struct {
     }
 };
 
-fn splitLines(data: []const u8) [][]const u8 {
-    var ls = u.Vec([]const u8).init(u.alloc);
-    var it = std.mem.splitScalar(u8, data, '\n');
-    while (it.next()) |l| {
-        if (it.peek() == null and l.len == 0) break;
-        ls.push(l);
-    }
-    return ls.items;
-}
-
-fn view(o: *const Opts, name: []const u8, data: []const u8) bool {
+fn view(o: *const Opts, name: []const u8, text: bulk.Text) void {
     var ws: Winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
     _ = linux.ioctl(1, TIOCGWINSZ, @intFromPtr(&ws));
-    const lines = splitLines(data);
-    var p = Pager{ .o = o.*, .lines = lines, .rows = u.Vec(Row).init(u.alloc), .name = name };
+    var p = Pager{ .o = o.*, .rows = undefined, .name = name };
     p.height = if (ws.row > 2) ws.row else 24;
     if (o.page_lines) |pl| p.height = pl + 1;
     p.width = if (ws.col > 4) ws.col else 80;
-    buildRows(lines, o, p.width, &p.rows);
-    if (o.quit_one and p.rows.items.len <= p.bodyRows()) {
-        for (p.rows.items) |r| {
-            u.out(r.text);
+    const numbers: usize = if (o.numbers) 8 else 0;
+    p.rows = .{ .lines = .{ .text = text, .most = bulk.budget() / 64 }, .o = o, .width = @max(1, p.width -| numbers) };
+    p.rows.index();
+    defer p.rows.lines.deinit();
+    if (o.quit_one and p.rows.count <= p.bodyRows()) {
+        for (0..p.rows.count) |i| {
+            u.out(p.rows.get(i));
             u.out("\n");
         }
-        return true;
+        return;
     }
     if (o.start_line > 1) p.scrollTo(o.start_line - 1);
     if (o.start_pat) |sp| {
         p.pat = sp;
         p.top = 0;
         // first match at or after the top
-        var i: usize = 0;
-        while (i < p.rows.items.len) : (i += 1) if (p.rowHas(i)) {
-            p.scrollTo(i);
+        for (0..p.rows.lines.count) |n| if (p.has(n)) {
+            p.scrollTo(p.rows.ofLine(n));
             break;
         };
     }
@@ -403,7 +436,6 @@ fn view(o: *const Opts, name: []const u8, data: []const u8) bool {
     p.run();
     if (o.chop) u.out("\x1b[?7h");
     if (alt) u.out("\x1b[?1049l") else u.out("\r\x1b[K");
-    return false;
 }
 
 fn catAll(files: []const []const u8, o: *const Opts) u8 {
@@ -420,19 +452,27 @@ fn catAll(files: []const []const u8, o: *const Opts) u8 {
         return 0;
     }
     for (files) |f| {
-        const data = readOne(f, o) orelse {
+        var in = openOne(f, o) orelse {
             rc = if (o.is_less) 1 else 0; // util-linux more does not fail on unreadable files
             continue;
         };
         if (header and !std.mem.eql(u8, f, "-")) u.outf("::::::::::::::\n{s}\n::::::::::::::\n", .{f});
-        u.out(data);
+        while (in.fill()) : (in.start = in.end) u.out(in.buf[in.start..in.end]);
+        in.close();
     }
     return rc;
 }
 
-fn readOne(f: []const u8, o: *const Opts) ?[]u8 {
+fn readOne(f: []const u8, o: *const Opts) ?bulk.Text {
+    var in = openOne(f, o) orelse return null;
+    var t = bulk.Text.open(in.fd, bulk.budget() / 4);
+    if (t.fd == in.fd) t.owned = true else in.close();
+    return t;
+}
+
+fn openOne(f: []const u8, o: *const Opts) ?input.Reader {
     const prog: []const u8 = if (o.is_less) "less" else "more";
-    if (std.mem.eql(u8, f, "-")) return input.read("-", true) orelse u.alloc.alloc(u8, 0) catch null;
+    if (std.mem.eql(u8, f, "-")) return input.Reader.open("-", true, 0);
     const st = u.stat(f, true) orelse {
         if (o.is_less) u.errf("{s}: No such file or directory\n", .{f}) else u.errf("{s}: cannot open {s}: No such file or directory\n", .{ prog, f });
         return null;
@@ -441,7 +481,7 @@ fn readOne(f: []const u8, o: *const Opts) ?[]u8 {
         if (o.is_less) u.errf("{s} is a directory\n", .{f}) else u.errf("\n*** {s}: directory ***\n\n", .{f});
         return null;
     }
-    return input.read(f, true) orelse {
+    return input.Reader.open(f, true, 0) orelse {
         if (o.is_less) u.errf("{s}: Permission denied\n", .{f}) else u.errf("{s}: cannot open {s}: Permission denied\n", .{ prog, f });
         return null;
     };
@@ -556,7 +596,7 @@ fn pagerMain(args_in: []const []const u8, is_less: bool) u8 {
     }
     tty_fd = 0;
     if (from_stdin or !u.isTty(0)) {
-        const t = linux.open("/dev/tty", .{ .ACCMODE = .RDWR }, 0);
+        const t = u.open("/dev/tty", .{ .ACCMODE = .RDWR }, 0);
         if (!u.ok(t)) return catAll(files.items, &o);
         tty_fd = @intCast(t);
     }
@@ -565,19 +605,17 @@ fn pagerMain(args_in: []const []const u8, is_less: bool) u8 {
     var idx: usize = 0;
     while (idx < data_files.items.len) : (idx += 1) {
         const f = data_files.items[idx];
-        const data = readOne(f, &o) orelse {
+        var data = readOne(f, &o) orelse {
             rc = 1;
             continue;
         };
         if (!rawOn()) {
-            u.out(data);
+            data.copy(0, data.size);
             continue;
         }
         const label: []const u8 = if (std.mem.eql(u8, f, "-")) "" else f;
-        const quit = view(&o, label, data);
+        view(&o, label, data);
         rawOff();
-        _ = quit;
-        if (!o.is_less and idx + 1 < data_files.items.len) {}
     }
     return rc;
 }

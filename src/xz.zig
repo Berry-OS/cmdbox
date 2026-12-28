@@ -8,6 +8,7 @@ const u = @import("util.zig");
 const Crc32 = @import("crc32.zig").Crc32;
 const g = @import("getopt.zig");
 const lz = @import("lzmacodec.zig");
+const bulk = @import("bulk.zig");
 
 const CheckKind = enum(u8) { none = 0, crc32 = 1, crc64 = 4, sha256 = 10 };
 
@@ -267,6 +268,7 @@ fn decodeLzmaAlone(src: *lz.Source, oc: *OutCtx, info: *StreamInfo) XzError!void
     const got = try dec.run(&rd, limit, &ended);
     try win.flush();
     if (limit) |l| if (got != l) return error.Corrupt;
+    try lz.finishChunk(&rd); // the last byte may not have been needed yet
     oc.total += bo.total;
     info.blocks = 1;
     info.unc = bo.total;
@@ -310,44 +312,79 @@ fn levelParams(level: u8, extreme: bool) Level {
     return l;
 }
 
-fn vecAppend(ctx: *anyopaque, data: []const u8) lz.Error!void {
-    const v: *u.Vec(u8) = @ptrCast(@alignCast(ctx));
-    v.pushSlice(data);
-}
+/// What goes in and out during compression.
+const Pipe = struct {
+    in: i32,
+    out: i32,
+    check: Check,
+    read: u64 = 0,
+    written: u64 = 0,
+    buf: u.Vec(u8) = .init(u.alloc),
+    trouble: []const u8 = "", // why it ended with error.Io
 
-fn compressXz(data: []const u8, level: Level, kind: CheckKind, out: *u.Vec(u8)) XzError!void {
+    fn source(ctx: *anyopaque, buf: []u8) lz.Error!usize {
+        const self: *Pipe = @ptrCast(@alignCast(ctx));
+        while (true) {
+            const rc = linux.read(self.in, buf.ptr, buf.len);
+            if (u.errno(rc) == .INTR) continue;
+            if (!u.ok(rc)) {
+                self.trouble = "Read error";
+                return error.Io;
+            }
+            self.check.update(buf[0..rc]);
+            self.read += rc;
+            return rc;
+        }
+    }
+    fn sink(ctx: *anyopaque, data: []const u8) lz.Error!void {
+        const self: *Pipe = @ptrCast(@alignCast(ctx));
+        self.written += data.len;
+        self.buf.pushSlice(data);
+        if (self.buf.items.len >= 1 << 16) try self.flush();
+    }
+    fn flush(self: *Pipe) lz.Error!void {
+        writeAll(self.out, self.buf.items) catch {
+            self.trouble = "Write error";
+            return error.Io;
+        };
+        self.buf.items.len = 0;
+    }
+};
+
+fn compressXz(pipe: *Pipe, level: Level) XzError!void {
+    const kind = pipe.check.kind;
+    var enc = try lz.Encoder.init(.{ .ctx = pipe, .read = Pipe.source }, .{ .dict_size = level.dict, .nice_len = level.nice, .depth = level.depth, .lazy = level.lazy });
+    defer enc.deinit();
     var hdr = [_]u8{ 0xFD, '7', 'z', 'X', 'Z', 0, 0, @intFromEnum(kind), 0, 0, 0, 0 };
     std.mem.writeInt(u32, hdr[8..12], Crc32.hash(hdr[6..8]), .little);
-    out.pushSlice(&hdr);
+    try Pipe.sink(pipe, &hdr);
     var index = u.Vec(u8).init(u.alloc);
     index.push(0);
-    if (data.len == 0) {
-        pushVli(&index, 0);
-    } else {
-        pushVli(&index, 1);
+    pushVli(&index, @intFromBool(enc.data.len > 0));
+    if (enc.data.len > 0) {
         // block header
-        const dict = if (data.len < level.dict) @max(@as(u32, 4096), std.math.ceilPowerOfTwo(u32, @intCast(@min(data.len, 1 << 30))) catch level.dict) else level.dict;
+        const dict = if (enc.eof and enc.data.len < level.dict) std.math.ceilPowerOfTwoAssert(u32, @intCast(enc.data.len)) else level.dict;
         const dprop = dictToProp(@max(dict, 4096));
         var bh = [_]u8{ 2, 0, 0x21, 1, dprop, 0, 0, 0, 0, 0, 0, 0 };
         std.mem.writeInt(u32, bh[8..12], Crc32.hash(bh[0..8]), .little);
-        out.pushSlice(&bh);
-        const start = out.items.len;
-        try lz.lzma2Encode(data, .{ .dict_size = @intCast(dictFromProp(dprop).?), .nice_len = level.nice, .depth = level.depth, .lazy = level.lazy }, out, vecAppend);
-        const comp_len = out.items.len - start;
-        out.pushN(0, (4 - (comp_len % 4)) % 4);
-        var chk = Check{ .kind = kind };
-        chk.update(data);
+        try Pipe.sink(pipe, &bh);
+        const start = pipe.written;
+        enc.opt.dict_size = @intCast(dictFromProp(dprop).?);
+        try enc.begin();
+        try lz.lzma2Encode(&enc, pipe, Pipe.sink);
+        const comp_len = pipe.written - start;
+        try Pipe.sink(pipe, u.zeros[0..@intCast((4 - (comp_len % 4)) % 4)]);
         var cb: [32]u8 = undefined;
-        const n = chk.final(&cb);
-        out.pushSlice(cb[0..n]);
+        const n = pipe.check.final(&cb);
+        try Pipe.sink(pipe, cb[0..n]);
         pushVli(&index, bh.len + comp_len + Check.size(kind));
-        pushVli(&index, data.len);
+        pushVli(&index, pipe.read);
     }
     index.pushN(0, (4 - (index.items.len % 4)) % 4);
     var c: [4]u8 = undefined;
     std.mem.writeInt(u32, &c, Crc32.hash(index.items), .little);
     index.pushSlice(&c);
-    out.pushSlice(index.items);
+    try Pipe.sink(pipe, index.items);
     var ft: [12]u8 = undefined;
     std.mem.writeInt(u32, ft[4..8], @intCast(index.items.len / 4 - 1), .little);
     ft[8] = 0;
@@ -355,17 +392,22 @@ fn compressXz(data: []const u8, level: Level, kind: CheckKind, out: *u.Vec(u8)) 
     std.mem.writeInt(u32, ft[0..4], Crc32.hash(ft[4..10]), .little);
     ft[10] = 'Y';
     ft[11] = 'Z';
-    out.pushSlice(&ft);
+    try Pipe.sink(pipe, &ft);
+    try pipe.flush();
 }
 
-fn compressLzma(data: []const u8, level: Level, out: *u.Vec(u8)) XzError!void {
+fn compressLzma(pipe: *Pipe, level: Level) XzError!void {
     const props = lz.Props{};
+    var enc = try lz.Encoder.init(.{ .ctx = pipe, .read = Pipe.source }, .{ .dict_size = level.dict, .nice_len = level.nice, .depth = level.depth, .lazy = level.lazy, .props = props });
+    defer enc.deinit();
+    try enc.begin();
     var h: [13]u8 = undefined;
     h[0] = props.byte();
     std.mem.writeInt(u32, h[1..5], level.dict, .little);
     std.mem.writeInt(u64, h[5..13], std.math.maxInt(u64), .little);
-    out.pushSlice(&h);
-    try lz.lzmaEncode(data, .{ .dict_size = level.dict, .nice_len = level.nice, .depth = level.depth, .lazy = level.lazy, .props = props }, out, vecAppend);
+    try Pipe.sink(pipe, &h);
+    try lz.lzmaEncode(&enc, pipe, Pipe.sink);
+    try pipe.flush();
 }
 
 // ---------------------------------------------------------------- CLI
@@ -398,7 +440,6 @@ fn wmsg(cfg: *const Cfg, comptime fmt: []const u8, args: anytype) void {
     u.errf("{s}: " ++ fmt ++ "\n", .{cfg.prog} ++ args);
 }
 
-const readAllFd = @import("input.zig").readFd;
 
 /// Decode everything readable from `in_fd` to `out_fd` (or discard). Returns error on bad data.
 fn decodeAll(cfg: *const Cfg, in_fd: i32, out_fd: i32, discard: bool, info_out: ?*StreamInfo) XzError!void {
@@ -445,7 +486,7 @@ fn decodeAll(cfg: *const Cfg, in_fd: i32, out_fd: i32, discard: bool, info_out: 
             if (src.end - src.pos < 13) {
                 // make sure the header bytes are buffered
                 if (src.pos > 0) {
-                    std.mem.copyForwards(u8, src.buf[0 .. src.end - src.pos], src.buf[src.pos..src.end]);
+                    u.move(u8, src.buf[0 .. src.end - src.pos], src.buf[src.pos..src.end]);
                     src.end -= src.pos;
                     src.pos = 0;
                 }
@@ -479,7 +520,7 @@ fn applySuffix(cfg: *const Cfg, name: []const u8) ?[]const u8 {
     const map = [_][2][]const u8{ .{ ".xz", "" }, .{ ".txz", ".tar" }, .{ ".lzma", "" }, .{ ".tlz", ".tar" } };
     for (map) |m| {
         if (std.mem.endsWith(u8, name, m[0]) and name.len > m[0].len) {
-            return std.fmt.allocPrint(u.alloc, "{s}{s}", .{ name[0 .. name.len - m[0].len], m[1] }) catch null;
+            return u.allocPrint(u.alloc, "{s}{s}", .{ name[0 .. name.len - m[0].len], m[1] }) catch null;
         }
     }
     return null;
@@ -499,8 +540,48 @@ fn verboseLine(name: []const u8, comp: u64, unc: u64) void {
     fmtSize(unc, &b);
     var rb: [16]u8 = undefined;
     const ratio: f64 = if (unc == 0) 0 else @as(f64, @floatFromInt(comp)) / @as(f64, @floatFromInt(unc));
-    const rs = if (unc == 0) "---" else (std.fmt.bufPrint(&rb, "{d:.3}", .{ratio}) catch "");
+    const rs = if (unc == 0) "---" else (u.bufPrint(&rb, "{d:.3}", .{ratio}) catch "");
     u.errf("{s}: {s} / {s} {s} {s}\n", .{ name, a.items, b.items, if (ratio > 9.999) ">" else "=", if (ratio > 9.999) "9.999" else rs });
+}
+
+// ---------- the output file: removed unless it gets finished ----------
+var partial: ?[*:0]const u8 = null;
+
+fn interrupted(sig: linux.SIG) callconv(.c) void {
+    if (partial) |p| _ = linux.unlink(p);
+    // the handler was good for one signal: now the default action
+    _ = linux.kill(linux.getpid(), sig);
+}
+fn create(cfg: *const Cfg, dest: []const u8) ?i32 {
+    if (u.stat(dest, false) != null) {
+        if (!cfg.force) {
+            msg(cfg, "{s}: File exists", .{dest});
+            return null;
+        }
+        _ = linux.unlink(u.zstr(dest));
+    }
+    const rc = u.open(u.zstr(dest), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+    if (!u.ok(rc)) {
+        msg(cfg, "{s}: {s}", .{ dest, u.strerr(u.errno(rc)) });
+        return null;
+    }
+    partial = u.zstr(dest);
+    for ([_]linux.SIG{ .INT, .TERM, .HUP, .PIPE, .XFSZ }) |sig| {
+        var old: linux.Sigaction = undefined;
+        _ = linux.sigaction(sig, null, &old);
+        if (old.handler.handler == linux.SIG.IGN) continue;
+        const act = linux.Sigaction{ .handler = .{ .handler = interrupted }, .mask = linux.sigemptyset(), .flags = linux.SA.RESETHAND };
+        _ = linux.sigaction(sig, &act, null);
+    }
+    return @intCast(rc);
+}
+fn finished(fd: i32) void {
+    _ = linux.close(fd);
+    partial = null;
+}
+fn abandon(fd: i32) void {
+    if (partial) |p| _ = linux.unlink(p);
+    finished(fd);
 }
 
 fn processFile(cfg: *const Cfg, name: []const u8) u8 {
@@ -535,7 +616,7 @@ fn processFile(cfg: *const Cfg, name: []const u8) u8 {
             warned = true;
             return 0;
         }
-        const rc = linux.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
+        const rc = u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0);
         if (!u.ok(rc)) {
             msg(cfg, "{s}: {s}", .{ name, u.strerr(u.errno(rc)) });
             return 1;
@@ -580,19 +661,7 @@ fn processFile(cfg: *const Cfg, name: []const u8) u8 {
             var out_fd: i32 = 1;
             var created = false;
             if (dest) |d| {
-                if (u.stat(d, false) != null) {
-                    if (!cfg.force) {
-                        msg(cfg, "{s}: File exists", .{d});
-                        return 1;
-                    }
-                    _ = linux.unlink(u.zstr(d));
-                }
-                const rc = linux.open(u.zstr(d), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
-                if (!u.ok(rc)) {
-                    msg(cfg, "{s}: {s}", .{ d, u.strerr(u.errno(rc)) });
-                    return 1;
-                }
-                out_fd = @intCast(rc);
+                out_fd = create(cfg, d) orelse return 1;
                 created = true;
             }
             var di = StreamInfo{};
@@ -601,23 +670,17 @@ fn processFile(cfg: *const Cfg, name: []const u8) u8 {
                 // an empty input file is not a valid compressed file
                 if (di.blocks == 0 and di.unc == 0 and st != null and st.?.size == 0) {
                     msg(cfg, "{s}: File format not recognized", .{disp});
-                    if (created) {
-                        _ = linux.close(out_fd);
-                        _ = linux.unlink(u.zstr(dest.?));
-                    }
+                    if (created) abandon(out_fd);
                     return 1;
                 }
             } else |e| {
                 msg(cfg, "{s}: {s}", .{ disp, errText(e) });
-                if (created) {
-                    _ = linux.close(out_fd);
-                    _ = linux.unlink(u.zstr(dest.?));
-                }
+                if (created) abandon(out_fd);
                 return 1;
             }
             if (created) {
                 if (st) |s| copyMeta(s, out_fd, dest.?);
-                _ = linux.close(out_fd);
+                finished(out_fd);
                 if (!cfg.keep) _ = linux.unlink(u.zstr(name));
             }
             if (cfg.verbose and !is_stdin) verboseLine(disp, if (st) |s0| s0.size else 0, di.unc);
@@ -641,49 +704,23 @@ fn processFile(cfg: *const Cfg, name: []const u8) u8 {
                 msg(cfg, "Compressed data cannot be written to a terminal", .{});
                 return 1;
             }
-            const data = readAllFd(in_fd) orelse {
-                msg(cfg, "{s}: Read error", .{disp});
-                return 1;
-            };
-            var out = u.Vec(u8).init(u.alloc);
             const lvl = levelParams(cfg.level, cfg.extreme);
-            const r = if (fmt == .lzma) compressLzma(data, lvl, &out) else compressXz(data, lvl, cfg.check, &out);
+            var pipe = Pipe{ .in = in_fd, .out = 1, .check = .{ .kind = if (fmt == .lzma) .none else cfg.check } };
+            defer pipe.buf.deinit();
+            const dest = u.allocPrint(u.alloc, "{s}{s}", .{ name, suffix }) catch return 1;
+            if (!to_stdout) pipe.out = create(cfg, dest) orelse return 1;
+            const r = if (fmt == .lzma) compressLzma(&pipe, lvl) else compressXz(&pipe, lvl);
             r catch |e| {
-                msg(cfg, "{s}: {s}", .{ disp, errText(e) });
+                msg(cfg, "{s}: {s}", .{ if (pipe.trouble.len > 0 and pipe.trouble[0] == 'W') (if (to_stdout) "(stdout)" else dest) else disp, if (pipe.trouble.len > 0) pipe.trouble else errText(e) });
+                if (!to_stdout) abandon(pipe.out);
                 return 1;
             };
-            if (to_stdout) {
-                writeAll(1, out.items) catch {
-                    msg(cfg, "Write error", .{});
-                    return 1;
-                };
-                if (cfg.verbose and !is_stdin) verboseLine(disp, out.items.len, data.len);
-                return 0;
+            if (!to_stdout) {
+                copyMeta(st.?, pipe.out, dest);
+                finished(pipe.out);
+                if (!cfg.keep) _ = linux.unlink(u.zstr(name));
             }
-            const dest = std.fmt.allocPrint(u.alloc, "{s}{s}", .{ name, suffix }) catch return 1;
-            if (u.stat(dest, false) != null) {
-                if (!cfg.force) {
-                    msg(cfg, "{s}: File exists", .{dest});
-                    return 1;
-                }
-                _ = linux.unlink(u.zstr(dest));
-            }
-            const rc = linux.open(u.zstr(dest), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
-            if (!u.ok(rc)) {
-                msg(cfg, "{s}: {s}", .{ dest, u.strerr(u.errno(rc)) });
-                return 1;
-            }
-            const ofd: i32 = @intCast(rc);
-            writeAll(ofd, out.items) catch {
-                msg(cfg, "{s}: Write error", .{dest});
-                _ = linux.close(ofd);
-                _ = linux.unlink(u.zstr(dest));
-                return 1;
-            };
-            copyMeta(st.?, ofd, dest);
-            _ = linux.close(ofd);
-            if (!cfg.keep) _ = linux.unlink(u.zstr(name));
-            if (cfg.verbose) verboseLine(disp, out.items.len, data.len);
+            if (cfg.verbose and !is_stdin) verboseLine(disp, pipe.written, pipe.read);
             return 0;
         },
         .list => {
@@ -703,7 +740,7 @@ fn fmtSize(n: u64, o: *u.Vec(u8)) void {
     // xz style: bytes below 10000, otherwise one decimal in the first unit whose value is below 10000
     var buf: [48]u8 = undefined;
     if (n < 10000) {
-        o.pushSlice(std.fmt.bufPrint(&buf, "{d} B", .{n}) catch "");
+        o.pushSlice(u.bufPrint(&buf, "{d} B", .{n}) catch "");
         return;
     }
     const units = [_][]const u8{ "KiB", "MiB", "GiB", "TiB", "PiB" };
@@ -711,7 +748,7 @@ fn fmtSize(n: u64, o: *u.Vec(u8)) void {
     var k: usize = 0;
     v /= 1024.0;
     while (v >= 9999.95 and k < 4) : (k += 1) v /= 1024.0;
-    o.pushSlice(std.fmt.bufPrint(&buf, "{d:.1} {s}", .{ v, units[k] }) catch "");
+    o.pushSlice(u.bufPrint(&buf, "{d:.1} {s}", .{ v, units[k] }) catch "");
 }
 
 var list_hdr_done = false;
@@ -726,7 +763,7 @@ fn listTotals() void {
     fmtSize(list_tot.unc, &c2);
     const ratio: f64 = if (list_tot.unc == 0) 0 else @as(f64, @floatFromInt(list_tot.comp)) / @as(f64, @floatFromInt(list_tot.unc));
     var rb: [16]u8 = undefined;
-    const rs = if (list_tot.unc == 0) "---" else if (ratio > 9.999) "> 9.999" else (std.fmt.bufPrint(&rb, "{d:.3}", .{ratio}) catch "");
+    const rs = if (list_tot.unc == 0) "---" else if (ratio > 9.999) "> 9.999" else (u.bufPrint(&rb, "{d:.3}", .{ratio}) catch "");
     const chk_name: []const u8 = switch (list_check) {
         .none => "None",
         .crc32 => "CRC32",
@@ -739,12 +776,13 @@ fn listTotals() void {
 
 fn listFile(cfg: *const Cfg, name: []const u8, in_fd: i32) u8 {
     _ = cfg;
-    const data = readAllFd(in_fd) orelse return 1;
-    if (data.len == 0) {
+    var data = bulk.Text.open(in_fd, 0);
+    defer data.deinit();
+    if (data.size == 0) {
         u.errf("xz: {s}: File is empty\n", .{name});
         return 1;
     }
-    if (data.len < 24 or !std.mem.eql(u8, data[0..6], "\xFD7zXZ\x00")) {
+    if (data.size < 24 or !std.mem.eql(u8, data.slice(0, 6), "\xFD7zXZ\x00")) {
         u.errf("xz: {s}: File format not recognized\n", .{name});
         return 1;
     }
@@ -752,20 +790,21 @@ fn listFile(cfg: *const Cfg, name: []const u8, in_fd: i32) u8 {
     var strms: u64 = 0;
     var blocks: u64 = 0;
     var unc: u64 = 0;
-    var end = data.len;
+    var end = data.size;
     var check: CheckKind = .none;
     while (end >= 24) {
         // skip stream padding
-        while (end >= 4 and std.mem.readInt(u32, data[end - 4 ..][0..4], .little) == 0) end -= 4;
+        while (end >= 4 and std.mem.readInt(u32, data.slice(end - 4, 4)[0..4], .little) == 0) end -= 4;
         if (end < 24) break;
-        const ft = data[end - 12 .. end];
+        var ft: [12]u8 = undefined;
+        @memcpy(&ft, data.slice(end - 12, 12));
         if (!std.mem.eql(u8, ft[10..12], "YZ")) {
             u.errf("xz: {s}: File format not recognized\n", .{name});
             return 1;
         }
-        const back = (@as(usize, std.mem.readInt(u32, ft[4..8][0..4], .little)) + 1) * 4;
+        const back = (@as(u64, std.mem.readInt(u32, ft[4..8], .little)) + 1) * 4;
         if (end < 12 + back + 12) return 1;
-        const idx = data[end - 12 - back .. end - 12];
+        const idx = data.slice(end - 12 - back, std.math.cast(usize, back) orelse return 1);
         var p: usize = 1;
         const rd = struct {
             fn f(b: []const u8, o: *usize) u64 {
@@ -793,16 +832,16 @@ fn listFile(cfg: *const Cfg, name: []const u8, in_fd: i32) u8 {
         const stream_len = 12 + back + 12;
         // the stream begins stream_len + compressed blocks earlier; use header search by walking back is complex,
         // so account for it by scanning blocks sizes in the index
-        var total_blocks: usize = 0;
+        var total_blocks: u64 = 0;
         var q: usize = 1;
         _ = rd(idx, &q);
         var j: u64 = 0;
         while (j < n) : (j += 1) {
             const unp = rd(idx, &q);
             _ = rd(idx, &q);
-            total_blocks += @intCast((unp + 3) / 4 * 4);
+            total_blocks +|= (unp +| 3) / 4 * 4;
         }
-        if (end < stream_len + total_blocks) return 1;
+        if (end < stream_len +| total_blocks) return 1;
         end -= stream_len + total_blocks;
         if (end == 0) break;
     }
@@ -812,14 +851,14 @@ fn listFile(cfg: *const Cfg, name: []const u8, in_fd: i32) u8 {
     list_tot.files += 1;
     list_tot.strms += strms;
     list_tot.blocks += blocks;
-    list_tot.comp += data.len;
+    list_tot.comp += data.size;
     list_tot.unc += unc;
     list_check = check;
     var c1 = u.Vec(u8).init(u.alloc);
-    fmtSize(data.len, &c1);
+    fmtSize(data.size, &c1);
     var c2 = u.Vec(u8).init(u.alloc);
     fmtSize(unc, &c2);
-    const ratio: f64 = if (unc == 0) 0 else @as(f64, @floatFromInt(data.len)) / @as(f64, @floatFromInt(unc));
+    const ratio: f64 = if (unc == 0) 0 else @as(f64, @floatFromInt(data.size)) / @as(f64, @floatFromInt(unc));
     const chk_name: []const u8 = switch (check) {
         .none => "None",
         .crc32 => "CRC32",
@@ -827,8 +866,8 @@ fn listFile(cfg: *const Cfg, name: []const u8, in_fd: i32) u8 {
         .sha256 => "SHA-256",
     };
     var rb: [16]u8 = undefined;
-    const rs = if (unc == 0) "---" else if (ratio > 9.999) "> 9.999" else (std.fmt.bufPrint(&rb, "{d:.3}", .{ratio}) catch "");
-    o.pushSlice(std.fmt.allocPrint(u.alloc, "{d: >5} {d: >7} {s: >12} {s: >12} {s: >6}  {s: <7} {s}\n", .{ strms, blocks, c1.items, c2.items, rs, chk_name, name }) catch "");
+    const rs = if (unc == 0) "---" else if (ratio > 9.999) "> 9.999" else (u.bufPrint(&rb, "{d:.3}", .{ratio}) catch "");
+    o.pushSlice(u.allocPrint(u.alloc, "{d: >5} {d: >7} {s: >12} {s: >12} {s: >6}  {s: <7} {s}\n", .{ strms, blocks, c1.items, c2.items, rs, chk_name, name }) catch "");
     u.out(o.items);
     return 0;
 }

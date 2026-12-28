@@ -540,7 +540,7 @@ pub fn rdate(args: []const []const u8) u8 {
 fn whoisQuery(server: []const u8, port: u16, query: []const u8) ?[]const u8 {
     const fd = (tcpConnect(server, port, 10000) orelse return null).fd;
     defer _ = linux.close(fd);
-    const q = std.fmt.allocPrint(u.alloc, "{s}\r\n", .{query}) catch return null;
+    const q = u.allocPrint(u.alloc, "{s}\r\n", .{query}) catch return null;
     if (!writeAllFd(fd, q)) return null;
     var out = u.Vec(u8).init(u.alloc);
     readAll(fd, &out, 15000);
@@ -992,7 +992,7 @@ fn traceRun(args: []const []const u8, family: inet.Family) u8 {
     var reached = false;
     while (ttl <= max_ttl and !reached) : (ttl += 1) {
         var line = u.Vec(u8).init(u.alloc);
-        line.pushSlice(std.fmt.allocPrint(u.alloc, "{d: >2} ", .{ttl}) catch "");
+        line.pushSlice(u.allocPrint(u.alloc, "{d: >2} ", .{ttl}) catch "");
         var last_ip: ?inet.Addr = null;
         var q: u32 = 0;
         while (q < nq) : (q += 1) {
@@ -1032,13 +1032,13 @@ fn traceRun(args: []const []const u8, family: inet.Family) u8 {
                 const fip = from.addr();
                 const rtt = n2.nowUs() - t0;
                 if (last_ip == null or !last_ip.?.eql(fip)) {
-                    if (numeric) line.pushSlice(std.fmt.allocPrint(u.alloc, " {s}", .{fip.text()}) catch "") else {
+                    if (numeric) line.pushSlice(u.allocPrint(u.alloc, " {s}", .{fip.text()}) catch "") else {
                         const nm = n2.reverseName(fip);
-                        line.pushSlice(std.fmt.allocPrint(u.alloc, " {s} ({s})", .{ nm orelse fip.text(), fip.text() }) catch "");
+                        line.pushSlice(u.allocPrint(u.alloc, " {s} ({s})", .{ nm orelse fip.text(), fip.text() }) catch "");
                     }
                     last_ip = fip;
                 }
-                line.pushSlice(std.fmt.allocPrint(u.alloc, "  {d}.{d:0>3} ms", .{ @as(u64, @intCast(@divTrunc(rtt, 1000))), @as(u64, @intCast(@mod(rtt, 1000))) }) catch "");
+                line.pushSlice(u.allocPrint(u.alloc, "  {d}.{d:0>3} ms", .{ @as(u64, @intCast(@divTrunc(rtt, 1000))), @as(u64, @intCast(@mod(rtt, 1000))) }) catch "");
                 line.pushSlice(hop.note);
                 if (hop.dest) reached = true;
                 got = true;
@@ -1085,7 +1085,7 @@ fn ftpReply(fd: i32, verbose: bool) ?FtpRep {
 
 fn ftpCmd(fd: i32, verbose: bool, cmd: []const u8) ?FtpRep {
     if (verbose) u.errf("---> {s}\n", .{cmd});
-    const m = std.fmt.allocPrint(u.alloc, "{s}\r\n", .{cmd}) catch return null;
+    const m = u.allocPrint(u.alloc, "{s}\r\n", .{cmd}) catch return null;
     if (!writeAllFd(fd, m)) return null;
     return ftpReply(fd, verbose);
 }
@@ -1131,9 +1131,9 @@ pub fn ftpput(args: []const []const u8) u8 {
         u.errf("ftpput: unexpected server response to (null): {d} {s}\n", .{ greet.code, greet.text });
         return 1;
     }
-    var rep = ftpCmd(fd, verbose, std.fmt.allocPrint(u.alloc, "USER {s}", .{user}) catch return 1) orelse return 1;
+    var rep = ftpCmd(fd, verbose, u.allocPrint(u.alloc, "USER {s}", .{user}) catch return 1) orelse return 1;
     if (rep.code == 331) {
-        rep = ftpCmd(fd, verbose, std.fmt.allocPrint(u.alloc, "PASS {s}", .{pass}) catch return 1) orelse return 1;
+        rep = ftpCmd(fd, verbose, u.allocPrint(u.alloc, "PASS {s}", .{pass}) catch return 1) orelse return 1;
     }
     if (rep.code != 230) {
         u.errf("ftpput: unexpected server response to PASS: {d} {s}\n", .{ rep.code, rep.text });
@@ -1174,7 +1174,7 @@ pub fn ftpput(args: []const []const u8) u8 {
         u.err("ftpput: can't connect to data port\n");
         return 1;
     };
-    rep = ftpCmd(fd, verbose, std.fmt.allocPrint(u.alloc, "STOR {s}", .{remote}) catch return 1) orelse return 1;
+    rep = ftpCmd(fd, verbose, u.allocPrint(u.alloc, "STOR {s}", .{remote}) catch return 1) orelse return 1;
     if (rep.code != 150 and rep.code != 125) {
         u.errf("ftpput: unexpected server response to STOR: {d} {s}\n", .{ rep.code, rep.text });
         _ = linux.close(dfd);
@@ -1182,7 +1182,7 @@ pub fn ftpput(args: []const []const u8) u8 {
     }
     var src_fd: i32 = 0;
     if (!std.mem.eql(u8, local, "-")) {
-        const frc = linux.open(u.zstr(local), .{ .ACCMODE = .RDONLY }, 0);
+        const frc = u.open(u.zstr(local), .{ .ACCMODE = .RDONLY }, 0);
         if (!u.ok(frc)) {
             u.errf("ftpput: can't open '{s}': {s}\n", .{ local, u.strerr(u.errno(frc)) });
             _ = linux.close(dfd);
@@ -1377,7 +1377,7 @@ fn runNtpScript(script: []const u8, stratum: u8) void {
         }
         return;
     }
-    u.setEnv("stratum", std.fmt.allocPrint(u.alloc, "{d}", .{stratum}) catch "");
+    u.setEnv("stratum", u.allocPrint(u.alloc, "{d}", .{stratum}) catch "");
     u.setEnv("freq_drift_ppm", "0");
     u.setEnv("poll_interval", "64");
     var av = [_]?[*:0]const u8{ u.zstr(script).ptr, "step", null };

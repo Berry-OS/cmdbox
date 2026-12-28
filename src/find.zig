@@ -60,7 +60,7 @@ const Entry = struct { path: []const u8, name_off: usize, depth: usize, st: u.St
 fn openOut(file: []const u8) ?i32 {
     if (std.mem.eql(u8, file, "/dev/stdout")) return 1;
     if (std.mem.eql(u8, file, "/dev/stderr")) return 2;
-    const rc = linux.open(u.zstr(file), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666);
+    const rc = u.open(u.zstr(file), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666);
     if (!u.ok(rc)) return null;
     return @intCast(rc);
 }
@@ -364,7 +364,7 @@ fn baseOf(path: []const u8) []const u8 {
 
 fn regexMatches(pat: []const u8, text: []const u8, icase: bool) bool {
     var re: c.regex_t = undefined;
-    const anchored = std.fmt.allocPrint(u.alloc, "^({s})$", .{pat}) catch return false;
+    const anchored = u.allocPrint(u.alloc, "^({s})$", .{pat}) catch return false;
     if (c.regcomp(&re, u.zstr(anchored).ptr, c.REG_EXTENDED | c.REG_NOSUB | (if (icase) c.REG_ICASE else 0)) != 0) return false;
     defer c.regfree(&re);
     return c.regexec(&re, u.zstr(text).ptr, 0, null, 0) == 0;
@@ -440,9 +440,9 @@ fn formatPrintf(fmt: []const u8, e: *const Entry, o: *u.Vec(u8)) void {
             'p' => o.pushSlice(e.path),
             'f' => o.pushSlice(baseOf(e.path)),
             'h' => o.pushSlice(std.fs.path.dirname(e.path) orelse "."),
-            's' => o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{e.st.size}) catch ""),
-            'd' => o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{e.depth}) catch ""),
-            'm' => o.pushSlice(std.fmt.bufPrint(&tmp, "{o}", .{e.st.mode & 0o7777}) catch ""),
+            's' => o.pushSlice(u.bufPrint(&tmp, "{d}", .{e.st.size}) catch ""),
+            'd' => o.pushSlice(u.bufPrint(&tmp, "{d}", .{e.depth}) catch ""),
+            'm' => o.pushSlice(u.bufPrint(&tmp, "{o}", .{e.st.mode & 0o7777}) catch ""),
             'M' => {
                 const t = typeChar(e.st.mode);
                 o.push(if (t == 'f') '-' else t);
@@ -451,13 +451,13 @@ fn formatPrintf(fmt: []const u8, e: *const Entry, o: *u.Vec(u8)) void {
             },
             'u' => o.pushSlice(userNameOf(e.st.uid)),
             'g' => o.pushSlice(groupNameOf(e.st.gid)),
-            'U' => o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{e.st.uid}) catch ""),
-            'G' => o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{e.st.gid}) catch ""),
-            'i' => o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{e.st.ino}) catch ""),
-            'n' => o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{e.st.nlink}) catch ""),
+            'U' => o.pushSlice(u.bufPrint(&tmp, "{d}", .{e.st.uid}) catch ""),
+            'G' => o.pushSlice(u.bufPrint(&tmp, "{d}", .{e.st.gid}) catch ""),
+            'i' => o.pushSlice(u.bufPrint(&tmp, "{d}", .{e.st.ino}) catch ""),
+            'n' => o.pushSlice(u.bufPrint(&tmp, "{d}", .{e.st.nlink}) catch ""),
             'y' => o.push(typeChar(e.st.mode)),
-            'b' => o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{e.st.blocks}) catch ""),
-            'k' => o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{(e.st.blocks + 1) / 2}) catch ""),
+            'b' => o.pushSlice(u.bufPrint(&tmp, "{d}", .{e.st.blocks}) catch ""),
+            'k' => o.pushSlice(u.bufPrint(&tmp, "{d}", .{(e.st.blocks + 1) / 2}) catch ""),
             'l' => {
                 var buf: [u.PATH_MAX]u8 = undefined;
                 const rl = linux.readlink(u.zstr(e.path), &buf, buf.len);
@@ -487,7 +487,7 @@ fn formatPrintf(fmt: []const u8, e: *const Entry, o: *u.Vec(u8)) void {
                 var year: [16]u8 = undefined;
                 const n2 = dt.c.strftime(&year, year.len, "%Y", &tm);
                 o.pushSlice(head[0..n1]);
-                o.pushSlice(std.fmt.bufPrint(&tmp, ".{d:0>9}0 ", .{nsec}) catch "");
+                o.pushSlice(u.bufPrint(&tmp, ".{d:0>9}0 ", .{nsec}) catch "");
                 o.pushSlice(year[0..n2]);
             },
             'Y' => {
@@ -505,7 +505,7 @@ fn formatPrintf(fmt: []const u8, e: *const Entry, o: *u.Vec(u8)) void {
                 if (i + 1 < fmt.len) {
                     i += 1;
                     if (fmt[i] == '@') {
-                        o.pushSlice(std.fmt.bufPrint(&tmp, "{d}.{d:0>9}0", .{ secs, switch (which) {
+                        o.pushSlice(u.bufPrint(&tmp, "{d}.{d:0>9}0", .{ secs, switch (which) {
                             'A' => e.st.atime_nsec,
                             'C' => e.st.ctime_nsec,
                             else => e.st.mtime_nsec,
@@ -551,7 +551,7 @@ fn escapeName(name: []const u8) []const u8 {
         11 => out.pushSlice("\\v"),
         12 => out.pushSlice("\\f"),
         13 => out.pushSlice("\\r"),
-        else => if (b < 0x20 or b == 0x7f) out.pushSlice(std.fmt.allocPrint(u.alloc, "\\{o:0>3}", .{b}) catch "") else out.push(b),
+        else => if (b < 0x20 or b == 0x7f) out.pushSlice(u.allocPrint(u.alloc, "\\{o:0>3}", .{b}) catch "") else out.push(b),
     };
     return out.items;
 }
@@ -567,9 +567,9 @@ fn lsLine(e: *const Entry) []const u8 {
     var gbuf: [16]u8 = undefined;
     var uname = userNameOf(e.st.uid);
     var gname = groupNameOf(e.st.gid);
-    if (uname.len == 0) uname = std.fmt.bufPrint(&ubuf, "{d}", .{e.st.uid}) catch "";
-    if (gname.len == 0) gname = std.fmt.bufPrint(&gbuf, "{d}", .{e.st.gid}) catch "";
-    out.pushSlice(std.fmt.allocPrint(u.alloc, "{d: >9} {d: >6} {s} {d: >3} {s: <8} {s: <8} {d: >8} {s} {s}", .{ e.st.ino, (e.st.blocks + 1) / 2, modeString(e.st.mode, &mb), e.st.nlink, uname, gname, e.st.size, tm.items, escapeName(e.path) }) catch "");
+    if (uname.len == 0) uname = u.bufPrint(&ubuf, "{d}", .{e.st.uid}) catch "";
+    if (gname.len == 0) gname = u.bufPrint(&gbuf, "{d}", .{e.st.gid}) catch "";
+    out.pushSlice(u.allocPrint(u.alloc, "{d: >9} {d: >6} {s} {d: >3} {s: <8} {s: <8} {d: >8} {s} {s}", .{ e.st.ino, (e.st.blocks + 1) / 2, modeString(e.st.mode, &mb), e.st.nlink, uname, gname, e.st.size, tm.items, escapeName(e.path) }) catch "");
     if (e.st.mode & linux.S.IFMT == linux.S.IFLNK) {
         var buf: [u.PATH_MAX]u8 = undefined;
         const rl = linux.readlink(u.zstr(e.path), &buf, buf.len);
@@ -807,7 +807,7 @@ fn walk(root: *Node, path: []const u8, depth: usize, dev0: u64, is_cmd: bool) vo
         defer u.freeDir(&ents);
         if (u.listDirRaw(path, &ents)) {
             for (ents.items) |en| {
-                const child = if (std.mem.endsWith(u8, path, "/")) std.fmt.allocPrint(u.alloc, "{s}{s}", .{ path, en.name }) catch continue else std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ path, en.name }) catch continue;
+                const child = if (std.mem.endsWith(u8, path, "/")) u.allocPrint(u.alloc, "{s}{s}", .{ path, en.name }) catch continue else u.allocPrint(u.alloc, "{s}/{s}", .{ path, en.name }) catch continue;
                 defer u.alloc.free(child);
                 walk(root, child, depth + 1, if (depth == 0) st.dev else dev0, false);
                 if (quit_flag) return;
@@ -981,7 +981,7 @@ pub fn xargs(args: []const []const u8) u8 {
     in.by_line = repl != null;
     if (in.delim != null) in.eof_text = null;
     if (argfile) |f| {
-        const rc = linux.open(u.zstr(f), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        const rc = u.open(u.zstr(f), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
         if (!u.ok(rc)) {
             u.errf("xargs: {s}: {s}\n", .{ f, u.strerr(u.errno(rc)) });
             return 1;
@@ -1186,7 +1186,7 @@ fn shellQuote(text: []const u8, o: *u.Vec(u8)) void {
         if (control) {
             const name = std.mem.indexOfScalar(u8, "\x07\x08\t\n\x0b\x0c\r", ch);
             var buf: [4]u8 = undefined;
-            o.pushSlice(if (name) |k| &.{ '\\', "abtnvfr"[k] } else std.fmt.bufPrint(&buf, "\\{o:0>3}", .{ch}) catch unreachable);
+            o.pushSlice(if (name) |k| &.{ '\\', "abtnvfr"[k] } else u.bufPrint(&buf, "\\{o:0>3}", .{ch}) catch unreachable);
         } else if (ch == '\'') o.pushSlice("'\\''") else o.push(ch);
     }
     o.push('\'');
@@ -1284,7 +1284,7 @@ const XargsCommand = struct {
     /// Read a line from the terminal: does it start with y or Y?
     fn confirmed(self: *XargsCommand) bool {
         if (self.tty < 0) {
-            const rc = linux.open("/dev/tty", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+            const rc = u.open("/dev/tty", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
             if (!u.ok(rc)) return self.giveUp("/dev/tty", u.strerr(u.errno(rc)));
             self.tty = @intCast(rc);
         }
@@ -1336,7 +1336,7 @@ const XargsCommand = struct {
     /// where several run at a time only the first one is started like this.
     fn spawn(self: *XargsCommand, name: []const u8) linux.E {
         if (self.input) |from| if (self.input_fd < 0) {
-            const rc = linux.open(from, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+            const rc = u.open(from, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
             if (!u.ok(rc)) return u.errno(rc);
             self.input_fd = @intCast(rc);
         };

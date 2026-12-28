@@ -41,17 +41,16 @@ fn runApplet(applet: []const u8, path: []const u8) ?[]u8 {
 }
 
 fn zstdDecode(d: []const u8) ?[]u8 {
-    const window: u32 = 1 << 26;
-    const buf = u.alloc.alloc(u8, window + std.compress.zstd.block_size_max) catch return null;
-    var in = std.Io.Reader.fixed(d);
-    var dec = std.compress.zstd.Decompress.init(&in, buf, .{ .window_len = window });
+    const z = @import("zstdcodec.zig");
     var out = u.Vec(u8).init(u.alloc);
-    var tmp: [1 << 16]u8 = undefined;
-    while (true) {
-        const n = dec.reader.readSliceShort(&tmp) catch return null;
-        if (n == 0) break;
-        out.pushSlice(tmp[0..n]);
-    }
+    var src = z.Source.memory(d);
+    const dec = z.Decoder.create(&src, .{ .ctx = &out, .put = struct {
+        fn f(ctx: *anyopaque, data: []const u8) z.Error!void {
+            @as(*u.Vec(u8), @ptrCast(@alignCast(ctx))).pushSlice(data);
+        }
+    }.f });
+    defer dec.destroy();
+    dec.run() catch return null;
     return out.items;
 }
 
@@ -173,22 +172,22 @@ const Mod = struct { path: []const u8, name: []const u8 };
 
 fn lookup(base: []const u8, kver: []const u8, arg: []const u8, use_alias: bool) []Mod {
     var out = u.Vec(Mod).init(u.alloc);
-    const dir = std.fmt.allocPrint(u.alloc, "{s}/lib/modules/{s}", .{ if (base.len > 0) std.mem.trimEnd(u8, base, "/") else "", kver }) catch return out.items;
-    if (readFile(std.fmt.allocPrint(u.alloc, "{s}/modules.dep", .{dir}) catch "")) |dep| {
+    const dir = u.allocPrint(u.alloc, "{s}/lib/modules/{s}", .{ if (base.len > 0) std.mem.trimEnd(u8, base, "/") else "", kver }) catch return out.items;
+    if (readFile(u.allocPrint(u.alloc, "{s}/modules.dep", .{dir}) catch "")) |dep| {
         const want = normName(arg);
         var lines = std.mem.splitScalar(u8, dep, '\n');
         while (lines.next()) |l| {
             const colon = std.mem.indexOfScalar(u8, l, ':') orelse continue;
             const rel = l[0..colon];
             if (std.mem.eql(u8, modNameOf(rel), want)) {
-                const full = if (rel.len > 0 and rel[0] == '/') rel else (std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ dir, rel }) catch rel);
+                const full = if (rel.len > 0 and rel[0] == '/') rel else (u.allocPrint(u.alloc, "{s}/{s}", .{ dir, rel }) catch rel);
                 out.push(.{ .path = full, .name = modNameOf(rel) });
             }
         }
     }
     if (out.items.len == 0 and use_alias) {
         // aliases: "alias <pattern> <module>"
-        if (readFile(std.fmt.allocPrint(u.alloc, "{s}/modules.alias", .{dir}) catch "")) |al| {
+        if (readFile(u.allocPrint(u.alloc, "{s}/modules.alias", .{dir}) catch "")) |al| {
             var seen = u.Vec([]const u8).init(u.alloc);
             var lines = std.mem.splitScalar(u8, al, '\n');
             while (lines.next()) |l| {
@@ -220,7 +219,7 @@ fn absPath(p: []const u8) []const u8 {
     const cwd = std.mem.sliceTo(&buf, 0);
     var rel = p;
     while (std.mem.startsWith(u8, rel, "./")) rel = rel[2..];
-    return std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ cwd, rel }) catch p;
+    return u.allocPrint(u.alloc, "{s}/{s}", .{ cwd, rel }) catch p;
 }
 
 fn isPathLike(arg: []const u8) bool {
@@ -390,11 +389,11 @@ fn parmLines(entries: []const Entry, field_mode: bool) [][]const u8 {
         i -= 1;
         const it = items.items[i];
         const line = if (it.desc) |d|
-            (if (it.ty) |t| std.fmt.allocPrint(u.alloc, "{s}:{s} ({s})", .{ it.name, d, t }) else std.fmt.allocPrint(u.alloc, "{s}:{s}", .{ it.name, d }))
+            (if (it.ty) |t| u.allocPrint(u.alloc, "{s}:{s} ({s})", .{ it.name, d, t }) else u.allocPrint(u.alloc, "{s}:{s}", .{ it.name, d }))
         else if (field_mode)
-            std.fmt.allocPrint(u.alloc, "{s}: ({s})", .{ it.name, it.ty orelse "" })
+            u.allocPrint(u.alloc, "{s}: ({s})", .{ it.name, it.ty orelse "" })
         else
-            std.fmt.allocPrint(u.alloc, "{s}:{s}", .{ it.name, it.ty orelse "" });
+            u.allocPrint(u.alloc, "{s}:{s}", .{ it.name, it.ty orelse "" });
         out.push(line catch continue);
     }
     return out.items;

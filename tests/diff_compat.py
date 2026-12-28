@@ -163,6 +163,13 @@ for it in range(8):
     w('big2', '\n'.join(new) + '\n')
     for st in (['-u'], [], ['-e'], ['-y'], ['-d', '-u']):
         check(st + ['big1', 'big2'], ['big', it, st])
+# side by side: tabs at the place where a line is cut off
+for it in range(iters // 3):
+    lines = [''.join(random.choice('ab \t\t') for _ in range(random.choice([4, 40, 90]))) for _ in range(12)]
+    w('tab1', '\n'.join(lines) + '\n')
+    w('tab2', '\n'.join(l if random.random() < .6 else l[1:] + 'x' for l in lines) + '\n')
+    for st in ([], ['-t'], ['-W33'], ['-tW41'], ['--tabsize=4'], ['--tabsize=3', '-W50'], ['-W5']):
+        check(['-y'] + st + ['tab1', 'tab2'], ['tabs', it, st])
 print(f'{total - fail}/{total} diff comparisons passed')
 shutil.rmtree(work, ignore_errors=True)
 sys.exit(1 if fail else 0)

@@ -84,6 +84,33 @@ cmdbox sh -c "echo \$'\e[32mGreen\e[0m'"
 
 ANSI SGRシーケンスで通常色・256色・RGB（True Color）を出力できます。実際の色の表示は端末側の対応に依存します。`printf`からカーソル移動や画面消去のシーケンスも出力できます。
 
+### 🔎 rg: ディレクトリをまとめて検索
+
+```sh
+cmdbox rg 'TODO|FIXME'                   # 再帰検索。.gitignore・隠しファイル・バイナリは除外
+cmdbox rg -t py -w -C2 parse src/        # 種類・単語単位・前後2行
+cmdbox rg -g '!*.min.js' -l -S needle    # glob で除外、ファイル名だけ、スマートケース
+cmdbox rg -o '(\w+)@example' -r '$1'     # 置換して表示（ファイルは変更しません）
+cmdbox rg -U 'struct \{\n.*id' --json    # 複数行、JSON 出力
+```
+
+[ripgrep](https://github.com/BurntSushi/ripgrep) 14 と同じオプションと正規表現構文を使えます。Unicode 対応の正規表現エンジンは独自実装で、実行時間は入力長に比例し、破滅的なバックトラックは起きません。`-P`を付けると、先読み・後読みや後方参照を使えるPerl互換エンジンに切り替わります。検索は複数のCPUに分担させ（`-j N`）、結果は常にパス順に並びます。詳細は[COMPATIBILITY.md](COMPATIBILITY.md)をご覧ください。
+
+### 🧩 jq・tar・patch・zstd・ip・ss など
+
+```sh
+cmdbox curl -s https://example.com/data.json | cmdbox jq -r '.items[] | [.id, .name] | @tsv'
+cmdbox tar -czf src.tar.gz --exclude=.git src/   # gzip・bzip2・xz・lzma・zstd を内蔵
+cmdbox zstd -9 big.log                           # big.log.zst を作成。展開は zstd -d、zstdcat
+cmdbox patch -p1 --dry-run < fix.diff
+cmdbox ip -br addr; cmdbox ip route get 1.1.1.1
+cmdbox ss -tlnp                                  # どのプロセスがどのポートで待ち受けているか
+cmdbox tree -L 2 -h; cmdbox watch -d -n1 'ls -l'
+cmdbox sha512sum -c SHA512SUMS                   # sha224sum・sha384sum・b2sum も
+```
+
+`xxd`、`strings`、`shuf`、`column`、`nc`、`flock`、`setsid`もあります。`tar`・`patch`・`jq`・`zstd`・`ip`・`ss`は独自実装で、本家の出力と比較しながら作りました。未対応の機能は[COMPATIBILITY.md](COMPATIBILITY.md)にまとめています。
+
 ### 🗜️ アーカイブ: zip / unzip / unrar（Windows のファイル名に対応）
 
 ```sh
@@ -108,9 +135,9 @@ ZIPのファイル名はUTF-8フラグ → Info-ZIP Unicode Path 拡張 → `-O`
 
 | ターゲット | バイト数 | 約 |
 |---|---:|---:|
-| x86_64-linux-musl | 973,256 | 950 KiB |
-| x86-linux-musl / i686 | 1,109,276 | 1,083 KiB |
-| arm-linux-musleabihf / Cortex-A7 | 1,005,060 | 982 KiB |
+| x86_64-linux-musl | 2,869,216 | 2,802 KiB |
+| x86-linux-musl / i686 | 3,020,908 | 2,951 KiB |
+| arm-linux-musleabihf / Cortex-A7 | 2,981,336 | 2,912 KiB |
 
 生成物は`file zig-out/bin/cmdbox`、`readelf -l zig-out/bin/cmdbox`、`readelf -d zig-out/bin/cmdbox`で確認できます。ELFのビット数、インタープリター、共有ライブラリ依存を調べられます。x86-64 Linuxで32bit x86版を実行するには、カーネルのIA32実行対応が必要です。また、`SystemCallArchitectures=native`を設定したsystemdユニット（udevルールのヘルパーなど）の中では、32bit版は`SIGSYS`で強制終了されます（カーネルログには`fatal signal 31`と記録されます）。ホストと同じアーキテクチャのパッケージを導入してください。ARM版は実機でも動作を確認してください。
 

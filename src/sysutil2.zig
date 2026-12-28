@@ -29,19 +29,19 @@ const VT_OPENQRY = 0x5600;
 
 fn openConsole(dev: ?[]const u8) ?i32 {
     if (dev) |d| {
-        const rc = linux.open(u.zstr(d), .{ .ACCMODE = .RDWR }, 0);
+        const rc = u.open(u.zstr(d), .{ .ACCMODE = .RDWR }, 0);
         if (u.ok(rc)) return @intCast(rc);
-        const rc2 = linux.open(u.zstr(d), .{ .ACCMODE = .RDONLY }, 0);
+        const rc2 = u.open(u.zstr(d), .{ .ACCMODE = .RDONLY }, 0);
         if (u.ok(rc2)) return @intCast(rc2);
         return null;
     }
     const names = [_][]const u8{ "/dev/tty", "/dev/tty0", "/dev/vc/0", "/dev/console" };
     for (names) |nm| {
-        const rc = linux.open(u.zstr(nm), .{ .ACCMODE = .RDWR }, 0);
+        const rc = u.open(u.zstr(nm), .{ .ACCMODE = .RDWR }, 0);
         if (u.ok(rc)) return @intCast(rc);
     }
     for (names) |nm| {
-        const rc = linux.open(u.zstr(nm), .{ .ACCMODE = .RDONLY }, 0);
+        const rc = u.open(u.zstr(nm), .{ .ACCMODE = .RDONLY }, 0);
         if (u.ok(rc)) return @intCast(rc);
     }
     for ([_]i32{ 0, 1, 2 }) |fd| {
@@ -177,10 +177,10 @@ fn humanSize(a: std.mem.Allocator, bytes: u64) []const u8 {
         v /= 1024;
         idx += 1;
     }
-    if (idx == 0 or rem == 0) return std.fmt.allocPrint(a, "{d} {s}", .{ v, suffix[idx] }) catch "";
+    if (idx == 0 or rem == 0) return u.allocPrint(a, "{d} {s}", .{ v, suffix[idx] }) catch "";
     const dec = rem * 10 / 1024;
-    if (dec == 0) return std.fmt.allocPrint(a, "{d} {s}", .{ v, suffix[idx] }) catch "";
-    return std.fmt.allocPrint(a, "{d}.{d} {s}", .{ v, dec, suffix[idx] }) catch "";
+    if (dec == 0) return u.allocPrint(a, "{d} {s}", .{ v, suffix[idx] }) catch "";
+    return u.allocPrint(a, "{d}.{d} {s}", .{ v, dec, suffix[idx] }) catch "";
 }
 
 const FITRIM: u32 = 0xC0185879;
@@ -262,7 +262,7 @@ pub fn fstrim(args: []const []const u8) u8 {
                 if (!std.mem.startsWith(u8, m.source, "/dev/")) continue;
                 if (types) |t| if (!typeFilter(t, m.fstype)) continue;
                 var dup = false;
-                const key = std.fmt.allocPrint(u.alloc, "{d}:{d}", .{ m.maj, m.min }) catch "";
+                const key = u.allocPrint(u.alloc, "{d}:{d}", .{ m.maj, m.min }) catch "";
                 for (seen.items) |sk| if (std.mem.eql(u8, sk, key)) {
                     dup = true;
                 };
@@ -272,9 +272,9 @@ pub fn fstrim(args: []const []const u8) u8 {
                 var devname: []const u8 = m.source;
                 if (std.mem.eql(u8, m.source, "/dev/root")) {
                     var lb: [256]u8 = undefined;
-                    const lp = std.fmt.allocPrint(u.alloc, "/sys/dev/block/{d}:{d}", .{ m.maj, m.min }) catch "";
+                    const lp = u.allocPrint(u.alloc, "/sys/dev/block/{d}:{d}", .{ m.maj, m.min }) catch "";
                     const rl = linux.readlink(u.zstr(lp), &lb, lb.len);
-                    if (u.ok(rl)) devname = std.fmt.allocPrint(u.alloc, "/dev/{s}", .{u.basename(lb[0..rl])}) catch m.source;
+                    if (u.ok(rl)) devname = u.allocPrint(u.alloc, "/dev/{s}", .{u.basename(lb[0..rl])}) catch m.source;
                 }
                 targets.push(.{ .path = m.target, .dev = devname });
             }
@@ -298,7 +298,7 @@ pub fn fstrim(args: []const []const u8) u8 {
             u.errf("fstrim: stat of {s} failed: {s}\n", .{ t.path, u.strerr(.NOENT) });
             return 1;
         }
-        const fd_rc = linux.open(u.zstr(t.path), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+        const fd_rc = u.open(u.zstr(t.path), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
         if (!u.ok(fd_rc)) {
             if (all or from_fstab) {
                 failed += 1;
@@ -376,9 +376,9 @@ fn ejectDevice(name: []const u8) ?[]const u8 {
     var cand = u.Vec([]const u8).init(u.alloc);
     cand.push(name);
     if (!std.mem.startsWith(u8, name, "/")) {
-        cand.push(std.fmt.allocPrint(u.alloc, "/dev/{s}", .{name}) catch name);
-        cand.push(std.fmt.allocPrint(u.alloc, "/media/{s}", .{name}) catch name);
-        cand.push(std.fmt.allocPrint(u.alloc, "/mnt/{s}", .{name}) catch name);
+        cand.push(u.allocPrint(u.alloc, "/dev/{s}", .{name}) catch name);
+        cand.push(u.allocPrint(u.alloc, "/media/{s}", .{name}) catch name);
+        cand.push(u.allocPrint(u.alloc, "/mnt/{s}", .{name}) catch name);
     }
     for (cand.items) |c0| {
         const rp = mnt.realpath(c0) orelse continue;
@@ -478,7 +478,7 @@ pub fn eject(args: []const []const u8) u8 {
             }
         }
     }
-    const fd_rc = linux.open(u.zstr(dev), .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
+    const fd_rc = u.open(u.zstr(dev), .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
     if (!u.ok(fd_rc)) {
         u.errf("eject: unable to open `{s}'\n", .{dev});
         return 1;
@@ -541,12 +541,12 @@ fn trimNul(s: []const u8) []const u8 {
 }
 
 fn fmtUuid(a: std.mem.Allocator, b: []const u8) []const u8 {
-    return std.fmt.allocPrint(a, "{x:0>2}{x:0>2}{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{ b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15] }) catch "";
+    return u.allocPrint(a, "{x:0>2}{x:0>2}{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{ b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15] }) catch "";
 }
 
 fn probeDev(dev: []const u8) ?Probe {
     const fstype = mnt.detectFs(dev) orelse return null;
-    const fd_rc = linux.open(u.zstr(dev), .{ .ACCMODE = .RDONLY }, 0);
+    const fd_rc = u.open(u.zstr(dev), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(fd_rc)) return null;
     const fd: i32 = @intCast(fd_rc);
     defer _ = linux.close(fd);
@@ -578,7 +578,7 @@ fn probeDev(dev: []const u8) ?Probe {
     } else if (std.mem.eql(u8, fstype, "vfat") and got >= 90) {
         const fat32 = std.mem.eql(u8, b[0x52..][0..5], "FAT32");
         const serial = std.mem.readInt(u32, b[if (fat32) 67 else 39 ..][0..4], .little);
-        pr.uuid = std.fmt.allocPrint(u.alloc, "{X:0>4}-{X:0>4}", .{ serial >> 16, serial & 0xffff }) catch null;
+        pr.uuid = u.allocPrint(u.alloc, "{X:0>4}-{X:0>4}", .{ serial >> 16, serial & 0xffff }) catch null;
         const l = trimNul(b[if (fat32) 71 else 43 ..][0..11]);
         if (l.len > 0 and !std.mem.eql(u8, l, "NO NAME")) pr.label = u.alloc.dupe(u8, l) catch null;
     } else if (std.mem.eql(u8, fstype, "iso9660") and got >= 0x8028 + 32) {
@@ -598,7 +598,7 @@ fn probeAll(key: []const u8, val: []const u8) ?[]const u8 {
         _ = it.next() orelse continue;
         _ = it.next() orelse continue;
         const nm = it.next() orelse continue;
-        const dev = std.fmt.allocPrint(u.alloc, "/dev/{s}", .{nm}) catch continue;
+        const dev = u.allocPrint(u.alloc, "/dev/{s}", .{nm}) catch continue;
         const pr = probeDev(dev) orelse continue;
         if (std.mem.eql(u8, key, "LABEL")) {
             if (pr.label) |lb| if (std.mem.eql(u8, lb, val)) return dev;
@@ -648,7 +648,7 @@ pub fn findfs(args: []const []const u8) u8 {
         return 0;
     }
     var tag_src: []const u8 = undefined;
-    tag_src = std.fmt.allocPrint(u.alloc, "{s}={s}", .{ key, val }) catch spec;
+    tag_src = u.allocPrint(u.alloc, "{s}={s}", .{ key, val }) catch spec;
     if (mnt.resolveTag(tag_src)) |d| {
         u.outf("{s}\n", .{d});
         return 0;
@@ -665,16 +665,16 @@ pub fn findfs(args: []const []const u8) u8 {
 fn findFsck(fstype: []const u8) ?[]const u8 {
     const dirs = [_][]const u8{ "/sbin", "/sbin/fs.d", "/sbin/fs", "/etc/fs", "/etc" };
     var buf: [128]u8 = undefined;
-    const name = std.fmt.bufPrint(&buf, "fsck.{s}", .{fstype}) catch return null;
+    const name = u.bufPrint(&buf, "fsck.{s}", .{fstype}) catch return null;
     for (dirs) |d| {
-        const pth = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ d, name }) catch continue;
-        if (u.ok(linux.access(u.zstr(pth), 1))) return std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ mnt.realpath(d) orelse d, name }) catch pth;
+        const pth = u.allocPrint(u.alloc, "{s}/{s}", .{ d, name }) catch continue;
+        if (u.ok(linux.access(u.zstr(pth), 1))) return u.allocPrint(u.alloc, "{s}/{s}", .{ mnt.realpath(d) orelse d, name }) catch pth;
     }
     if (std.c.getenv("PATH")) |pe| {
         var it = std.mem.splitScalar(u8, std.mem.span(pe), ':');
         while (it.next()) |d| {
-            const pth = std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ if (d.len == 0) "." else d, name }) catch continue;
-            if (u.ok(linux.access(u.zstr(pth), 1))) return std.fmt.allocPrint(u.alloc, "{s}/{s}", .{ mnt.realpath(d) orelse d, name }) catch pth;
+            const pth = u.allocPrint(u.alloc, "{s}/{s}", .{ if (d.len == 0) "." else d, name }) catch continue;
+            if (u.ok(linux.access(u.zstr(pth), 1))) return u.allocPrint(u.alloc, "{s}/{s}", .{ mnt.realpath(d) orelse d, name }) catch pth;
         }
     }
     return null;
@@ -742,7 +742,7 @@ pub fn fsck(args: []const []const u8) u8 {
                     },
                     else => {
                         // everything else is passed to the checker (-a -p -n -y -f -v ...)
-                        passthru.push(std.fmt.allocPrint(u.alloc, "-{c}", .{a[k]}) catch a);
+                        passthru.push(u.allocPrint(u.alloc, "-{c}", .{a[k]}) catch a);
                     },
                 }
             }
@@ -816,8 +816,8 @@ pub fn fsck(args: []const []const u8) u8 {
         const hname = std.fs.path.basename(helper);
         if (noexec or verbose) {
             var line = u.Vec(u8).init(u.alloc);
-            line.pushSlice(std.fmt.allocPrint(u.alloc, "[{s} (1) -- {s}] ", .{ helper, t.dev }) catch "");
-            line.pushSlice(std.fmt.allocPrint(u.alloc, "fsck.{s} ", .{t.fstype}) catch "");
+            line.pushSlice(u.allocPrint(u.alloc, "[{s} (1) -- {s}] ", .{ helper, t.dev }) catch "");
+            line.pushSlice(u.allocPrint(u.alloc, "fsck.{s} ", .{t.fstype}) catch "");
             if (progress != null and std.mem.startsWith(u8, t.fstype, "ext")) {
                 line.pushSlice(if (progress.?.len > 2) progress.? else "-C0");
                 line.push(' ');

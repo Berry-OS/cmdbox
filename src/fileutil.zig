@@ -5,6 +5,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
+const bulk = @import("bulk.zig");
 const rmops = @import("rmops.zig");
 const g = @import("getopt.zig");
 const dt = @import("datetime.zig");
@@ -82,11 +83,6 @@ fn quoteName(name: []const u8, o: *u.Vec(u8)) void {
     o.push('\'');
 }
 
-const Statfs = extern struct {
-    type: i64, bsize: i64, blocks: u64, bfree: u64, bavail: u64, files: u64, ffree: u64,
-    fsid: [2]i32, namelen: i64, frsize: i64, flags: i64, spare: [4]i64,
-};
-
 fn fsTypeName(t: i64) []const u8 {
     const m = [_]struct { t: i64, n: []const u8 }{
         .{ .t = 0xEF53, .n = "ext2/ext3" }, .{ .t = 0x01021994, .n = "tmpfs" }, .{ .t = 0x9fa0, .n = "proc" }, .{ .t = 0x62656572, .n = "sysfs" },
@@ -97,19 +93,7 @@ fn fsTypeName(t: i64) []const u8 {
         .{ .t = 0xff534d42, .n = "cifs" }, .{ .t = 0x4244, .n = "hfs" }, .{ .t = 0x15013346, .n = "udf" }, .{ .t = 0x9660, .n = "iso9660" },
     };
     for (m) |e| if (e.t == t) return e.n;
-    return std.fmt.allocPrint(u.alloc, "UNKNOWN (0x{x})", .{t}) catch "UNKNOWN";
-}
-
-fn doStatfs(path: []const u8) ?Statfs {
-    var s: Statfs = undefined;
-    if (@sizeOf(usize) == 4) {
-        const rc = linux.syscall3(.statfs64, @intFromPtr(u.zstr(path).ptr), @sizeOf(Statfs), @intFromPtr(&s));
-        if (!u.ok(rc)) return null;
-        return s;
-    }
-    const rc = linux.syscall2(.statfs, @intFromPtr(u.zstr(path).ptr), @intFromPtr(&s));
-    if (!u.ok(rc)) return null;
-    return s;
+    return u.allocPrint(u.alloc, "UNKNOWN (0x{x})", .{t}) catch "UNKNOWN";
 }
 
 fn applyWidth(out: *u.Vec(u8), piece: []const u8, left: bool, zero: bool, width: usize) void {
@@ -177,18 +161,18 @@ fn formatOne(fmt: []const u8, name: []const u8, st: u.Stat, target: ?[]const u8,
         i += 1;
         switch (sp) {
             '%' => piece.push('%'),
-            'a' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{o}", .{st.mode & 0o7777}) catch ""),
+            'a' => piece.pushSlice(u.bufPrint(&tmp, "{o}", .{st.mode & 0o7777}) catch ""),
             'A' => piece.pushSlice(&modeStr(st.mode)),
-            'b' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.blocks}) catch ""),
+            'b' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.blocks}) catch ""),
             'B' => piece.pushSlice("512"),
-            'd' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.dev}) catch ""),
-            'D' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{x}", .{st.dev}) catch ""),
-            'f' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{x}", .{st.mode}) catch ""),
+            'd' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.dev}) catch ""),
+            'D' => piece.pushSlice(u.bufPrint(&tmp, "{x}", .{st.dev}) catch ""),
+            'f' => piece.pushSlice(u.bufPrint(&tmp, "{x}", .{st.mode}) catch ""),
             'F' => piece.pushSlice(rmops.typeName(st)),
-            'g' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.gid}) catch ""),
+            'g' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.gid}) catch ""),
             'G' => piece.pushSlice(groupName(st.gid)),
-            'h' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.nlink}) catch ""),
-            'i' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.ino}) catch ""),
+            'h' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.nlink}) catch ""),
+            'i' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.ino}) catch ""),
             'm' => piece.pushSlice("/"),
             'n' => piece.pushSlice(name),
             'N' => {
@@ -198,22 +182,22 @@ fn formatOne(fmt: []const u8, name: []const u8, st: u.Stat, target: ?[]const u8,
                     quoteName(t, &piece);
                 }
             },
-            'o' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.blksize}) catch ""),
-            's' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.size}) catch ""),
-            't' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{x}", .{devMajor(st.rdev)}) catch ""),
-            'T' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{x}", .{devMinor(st.rdev)}) catch ""),
-            'r' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{devMajor(st.rdev)}) catch ""),
-            'R' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{devMinor(st.rdev)}) catch ""),
-            'u' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.uid}) catch ""),
+            'o' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.blksize}) catch ""),
+            's' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.size}) catch ""),
+            't' => piece.pushSlice(u.bufPrint(&tmp, "{x}", .{devMajor(st.rdev)}) catch ""),
+            'T' => piece.pushSlice(u.bufPrint(&tmp, "{x}", .{devMinor(st.rdev)}) catch ""),
+            'r' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{devMajor(st.rdev)}) catch ""),
+            'R' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{devMinor(st.rdev)}) catch ""),
+            'u' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.uid}) catch ""),
             'U' => piece.pushSlice(userName(st.uid)),
             'w' => if (st.btime < 0) piece.push('-') else timeStr(st.btime, st.btime_nsec, &piece),
-            'W' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{if (st.btime < 0) 0 else st.btime}) catch ""),
+            'W' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{if (st.btime < 0) 0 else st.btime}) catch ""),
             'x' => timeStr(st.atime, st.atime_nsec, &piece),
-            'X' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.atime}) catch ""),
+            'X' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.atime}) catch ""),
             'y' => timeStr(st.mtime, st.mtime_nsec, &piece),
-            'Y' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.mtime}) catch ""),
+            'Y' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.mtime}) catch ""),
             'z' => timeStr(st.ctime, st.ctime_nsec, &piece),
-            'Z' => piece.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{st.ctime}) catch ""),
+            'Z' => piece.pushSlice(u.bufPrint(&tmp, "{d}", .{st.ctime}) catch ""),
             'C' => piece.push('?'),
             else => {
                 piece.push('?');
@@ -223,7 +207,7 @@ fn formatOne(fmt: []const u8, name: []const u8, st: u.Stat, target: ?[]const u8,
     }
 }
 
-fn formatFs(fmt: []const u8, name: []const u8, sf: Statfs, out: *u.Vec(u8), escapes: bool) void {
+fn formatFs(fmt: []const u8, name: []const u8, sf: u.Statfs, out: *u.Vec(u8), escapes: bool) void {
     var i: usize = 0;
     while (i < fmt.len) {
         const ch = fmt[i];
@@ -258,17 +242,17 @@ fn formatFs(fmt: []const u8, name: []const u8, sf: Statfs, out: *u.Vec(u8), esca
         const fr: u64 = if (sf.frsize > 0) @intCast(sf.frsize) else @intCast(sf.bsize);
         const piece: []const u8 = switch (sp) {
             '%' => "%",
-            'a' => std.fmt.bufPrint(&tmp, "{d}", .{sf.bavail}) catch "",
-            'b' => std.fmt.bufPrint(&tmp, "{d}", .{sf.blocks}) catch "",
-            'c' => std.fmt.bufPrint(&tmp, "{d}", .{sf.files}) catch "",
-            'd' => std.fmt.bufPrint(&tmp, "{d}", .{sf.ffree}) catch "",
-            'f' => std.fmt.bufPrint(&tmp, "{d}", .{sf.bfree}) catch "",
-            'i' => std.fmt.bufPrint(&tmp, "{x:0>8}{x:0>8}", .{ @as(u32, @bitCast(sf.fsid[0])), @as(u32, @bitCast(sf.fsid[1])) }) catch "",
-            'l' => std.fmt.bufPrint(&tmp, "{d}", .{sf.namelen}) catch "",
+            'a' => u.bufPrint(&tmp, "{d}", .{sf.bavail}) catch "",
+            'b' => u.bufPrint(&tmp, "{d}", .{sf.blocks}) catch "",
+            'c' => u.bufPrint(&tmp, "{d}", .{sf.files}) catch "",
+            'd' => u.bufPrint(&tmp, "{d}", .{sf.ffree}) catch "",
+            'f' => u.bufPrint(&tmp, "{d}", .{sf.bfree}) catch "",
+            'i' => u.bufPrint(&tmp, "{x:0>8}{x:0>8}", .{ @as(u32, @bitCast(sf.fsid[0])), @as(u32, @bitCast(sf.fsid[1])) }) catch "",
+            'l' => u.bufPrint(&tmp, "{d}", .{sf.namelen}) catch "",
             'n' => name,
-            's' => std.fmt.bufPrint(&tmp, "{d}", .{sf.bsize}) catch "",
-            'S' => std.fmt.bufPrint(&tmp, "{d}", .{fr}) catch "",
-            't' => std.fmt.bufPrint(&tmp, "{x}", .{sf.type}) catch "",
+            's' => u.bufPrint(&tmp, "{d}", .{sf.bsize}) catch "",
+            'S' => u.bufPrint(&tmp, "{d}", .{fr}) catch "",
+            't' => u.bufPrint(&tmp, "{x}", .{sf.type}) catch "",
             'T' => fsTypeName(sf.type),
             else => "?",
         };
@@ -313,7 +297,7 @@ pub fn stat(args: []const []const u8) u8 {
     for (p.operands.items) |path| {
         var o = u.Vec(u8).init(u.alloc);
         if (fsmode) {
-            const sf = doStatfs(path) orelse {
+            const sf = u.statfs(path) orelse {
                 u.errf("stat: cannot read file system information for '{s}': {s}\n", .{ path, u.strerr(u.errno(linux.statx(std.posix.AT.FDCWD, u.zstr(path), 0, .{}, undefined))) });
                 rc = 1;
                 continue;
@@ -356,17 +340,17 @@ pub fn stat(args: []const []const u8) u8 {
                 quoteIfNeeded(t, &o);
             }
             o.push('\n');
-            const dev_s = std.fmt.allocPrint(u.alloc, "{d},{d}", .{ devMajor(st.dev), devMinor(st.dev) }) catch "";
-            const sizeline = std.fmt.allocPrint(u.alloc, "  Size: {d: <10}\tBlocks: {d: <10} IO Block: {d: <6} {s}\n", .{ st.size, st.blocks, st.blksize, rmops.typeName(st) }) catch "";
+            const dev_s = u.allocPrint(u.alloc, "{d},{d}", .{ devMajor(st.dev), devMinor(st.dev) }) catch "";
+            const sizeline = u.allocPrint(u.alloc, "  Size: {d: <10}\tBlocks: {d: <10} IO Block: {d: <6} {s}\n", .{ st.size, st.blocks, st.blksize, rmops.typeName(st) }) catch "";
             o.pushSlice(sizeline);
             if (st.mode & linux.S.IFMT == linux.S.IFCHR or st.mode & linux.S.IFMT == linux.S.IFBLK) {
-                o.pushSlice(std.fmt.allocPrint(u.alloc, "Device: {s}\tInode: {d: <11} Links: {d: <5} Device type: {d},{d}\n", .{ dev_s, st.ino, st.nlink, devMajor(st.rdev), devMinor(st.rdev) }) catch "");
+                o.pushSlice(u.allocPrint(u.alloc, "Device: {s}\tInode: {d: <11} Links: {d: <5} Device type: {d},{d}\n", .{ dev_s, st.ino, st.nlink, devMajor(st.rdev), devMinor(st.rdev) }) catch "");
             } else {
-                o.pushSlice(std.fmt.allocPrint(u.alloc, "Device: {s}\tInode: {d: <11} Links: {d}\n", .{ dev_s, st.ino, st.nlink }) catch "");
+                o.pushSlice(u.allocPrint(u.alloc, "Device: {s}\tInode: {d: <11} Links: {d}\n", .{ dev_s, st.ino, st.nlink }) catch "");
             }
             line = u.Vec(u8).init(u.alloc);
             const ms = modeStr(st.mode);
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "Access: ({o:0>4}/{s})  Uid: ({d: >5}/{s: >8})   Gid: ({d: >5}/{s: >8})\n", .{ st.mode & 0o7777, &ms, st.uid, userName(st.uid), st.gid, groupName(st.gid) }) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "Access: ({o:0>4}/{s})  Uid: ({d: >5}/{s: >8})   Gid: ({d: >5}/{s: >8})\n", .{ st.mode & 0o7777, &ms, st.uid, userName(st.uid), st.gid, groupName(st.gid) }) catch "");
             o.pushSlice("Access: ");
             timeStr(st.atime, st.atime_nsec, &o);
             o.pushSlice("\nModify: ");
@@ -434,7 +418,7 @@ fn humanDu(n: u64, o: *u.Vec(u8), base: u64) void {
     while (e < 8 and n >= pw * base) : (e += 1) pw *= base;
     var tmp: [64]u8 = undefined;
     if (e == 0) {
-        o.pushSlice(std.fmt.bufPrint(&tmp, "{d}", .{n}) catch "");
+        o.pushSlice(u.bufPrint(&tmp, "{d}", .{n}) catch "");
         return;
     }
     var tenths = (@as(u128, n) * 10 + pw - 1) / pw;
@@ -443,7 +427,7 @@ fn humanDu(n: u64, o: *u.Vec(u8), base: u64) void {
         pw *= base;
         tenths = (@as(u128, n) * 10 + pw - 1) / pw;
     }
-    if (tenths < 100) o.pushSlice(std.fmt.bufPrint(&tmp, "{d}.{d}{s}", .{ tenths / 10, tenths % 10, sfx[e] }) catch "") else o.pushSlice(std.fmt.bufPrint(&tmp, "{d}{s}", .{ (@as(u128, n) + pw - 1) / pw, sfx[e] }) catch "");
+    if (tenths < 100) o.pushSlice(u.bufPrint(&tmp, "{d}.{d}{s}", .{ tenths / 10, tenths % 10, sfx[e] }) catch "") else o.pushSlice(u.bufPrint(&tmp, "{d}{s}", .{ (@as(u128, n) + pw - 1) / pw, sfx[e] }) catch "");
 }
 
 fn duPrint(ctx: *DuCtx, bytes: u64, path: []const u8, st: u.Stat) void {
@@ -655,7 +639,7 @@ pub fn du(args: []const []const u8) u8 {
     }
     if (ctx.total) {
         var o = u.Vec(u8).init(u.alloc);
-        if (ctx.human != 0) humanDu(ctx.grand, &o, if (ctx.human == 'H') 1000 else 1024) else if (ctx.inodes) o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}", .{ctx.grand}) catch "") else o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}{s}", .{ (ctx.grand + ctx.block - 1) / ctx.block, ctx.block_sfx }) catch "");
+        if (ctx.human != 0) humanDu(ctx.grand, &o, if (ctx.human == 'H') 1000 else 1024) else if (ctx.inodes) o.pushSlice(u.allocPrint(u.alloc, "{d}", .{ctx.grand}) catch "") else o.pushSlice(u.allocPrint(u.alloc, "{d}{s}", .{ (ctx.grand + ctx.block - 1) / ctx.block, ctx.block_sfx }) catch "");
         o.pushSlice("\ttotal");
         o.push(if (ctx.zero) 0 else '\n');
         u.out(o.items);
@@ -677,14 +661,14 @@ fn readFdAll(fd: i32) ?[]u8 {
 }
 
 fn readWhole(path: []const u8) ?[]u8 {
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
+    const rc = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(rc)) return null;
     defer _ = linux.close(@intCast(rc));
     return readFdAll(@intCast(rc));
 }
 
 // ===================== dd =====================
-fn parseNumberDd(s: []const u8) ?u64 {
+pub fn parseNumberDd(s: []const u8) ?u64 {
     // N[bcEGKkMPTwYZ][B|iB] possibly joined with 'x' products
     var total: u64 = 1;
     var it = std.mem.splitScalar(u8, s, 'x');
@@ -716,7 +700,7 @@ fn humanSi(v: f64, base: f64, iec: bool, o: *u.Vec(u8)) void {
     while (x >= base and e < 6) : (e += 1) x /= base;
     var tmp: [48]u8 = undefined;
     const unit = if (iec) ie[e] else si[e];
-    if (e == 0) o.pushSlice(std.fmt.bufPrint(&tmp, "{d:.0} {s}", .{ x, unit }) catch "") else if (x < 10) o.pushSlice(std.fmt.bufPrint(&tmp, "{d:.1} {s}", .{ x, unit }) catch "") else o.pushSlice(std.fmt.bufPrint(&tmp, "{d:.0} {s}", .{ x, unit }) catch "");
+    if (e == 0) o.pushSlice(u.bufPrint(&tmp, "{d:.0} {s}", .{ x, unit }) catch "") else if (x < 10) o.pushSlice(u.bufPrint(&tmp, "{d:.1} {s}", .{ x, unit }) catch "") else o.pushSlice(u.bufPrint(&tmp, "{d:.0} {s}", .{ x, unit }) catch "");
 }
 
 pub fn dd(args: []const []const u8) u8 {
@@ -814,7 +798,7 @@ pub fn dd(args: []const []const u8) u8 {
     }
     var in_fd: i32 = 0;
     if (ifile) |f| {
-        const rc = linux.open(u.zstr(f), .{ .ACCMODE = .RDONLY, .NOCTTY = true }, 0);
+        const rc = u.open(u.zstr(f), .{ .ACCMODE = .RDONLY, .NOCTTY = true }, 0);
         if (!u.ok(rc)) {
             u.errf("dd: failed to open '{s}': {s}\n", .{ f, u.strerr(u.errno(rc)) });
             return 1;
@@ -827,7 +811,7 @@ pub fn dd(args: []const []const u8) u8 {
         var flags: std.posix.O = .{ .ACCMODE = .WRONLY, .CREAT = !nocreat, .NOCTTY = true };
         if (excl) flags.EXCL = true;
         if (seek == 0 and !notrunc) flags.TRUNC = true;
-        const rc = linux.open(u.zstr(f), flags, 0o666);
+        const rc = u.open(u.zstr(f), flags, 0o666);
         if (!u.ok(rc)) {
             u.errf("dd: failed to open '{s}': {s}\n", .{ f, u.strerr(u.errno(rc)) });
             return 1;
@@ -836,21 +820,19 @@ pub fn dd(args: []const []const u8) u8 {
         if (u.statFd(out_fd)) |st| out_regular = st.mode & linux.S.IFMT == linux.S.IFREG;
         if (seek > 0) {
             const off: u64 = if (seek_bytes) seek else seek * obs;
-            if (out_regular and !notrunc) _ = linux.syscall2(.ftruncate, @as(usize, @intCast(out_fd)), @intCast(off));
-            const r = linux.syscall3(.lseek, @as(usize, @intCast(out_fd)), @intCast(off), 0);
-            if (!u.ok(r)) {
-                u.errf("dd: cannot seek in '{s}': {s}\n", .{ f, u.strerr(u.errno(r)) });
+            if (out_regular and !notrunc) _ = u.truncate(out_fd, off);
+            if (off > std.math.maxInt(i64) or u.seek(out_fd, @intCast(off), 0) == null) {
+                u.errf("dd: cannot seek in '{s}': {s}\n", .{ f, u.strerr(if (off > std.math.maxInt(i64)) .INVAL else .SPIPE) });
                 return 1;
             }
         }
     } else if (seek > 0) {
-        _ = linux.syscall3(.lseek, 1, @intCast(seek * obs), 0);
+        _ = u.seek(1, @intCast(if (seek_bytes) seek else seek * obs), 0);
     }
     // skip input
     if (skip > 0) {
         const off: u64 = if (skip_bytes) skip else skip * ibs;
-        const r = linux.syscall3(.lseek, @as(usize, @intCast(in_fd)), @intCast(off), 1);
-        if (!u.ok(r)) {
+        if (off > std.math.maxInt(i64) or u.seek(in_fd, @intCast(off), 1) == null) {
             // not seekable: read and discard
             var left = off;
             var junk: [65536]u8 = undefined;
@@ -965,9 +947,9 @@ pub fn dd(args: []const []const u8) u8 {
         _ = linux.clock_gettime(.MONOTONIC, &ts1);
         const secs = @as(f64, @floatFromInt(ts1.sec - ts0.sec)) + @as(f64, @floatFromInt(ts1.nsec - ts0.nsec)) / 1e9;
         var o = u.Vec(u8).init(u.alloc);
-        o.pushSlice(std.fmt.allocPrint(u.alloc, "{d}+{d} records in\n{d}+{d} records out\n", .{ in_full, in_part, out_full, out_part }) catch "");
+        o.pushSlice(u.allocPrint(u.alloc, "{d}+{d} records in\n{d}+{d} records out\n", .{ in_full, in_part, out_full, out_part }) catch "");
         if (status != .noxfer) {
-            o.pushSlice(std.fmt.allocPrint(u.alloc, "{d} bytes", .{bytes_out}) catch "");
+            o.pushSlice(u.allocPrint(u.alloc, "{d} bytes", .{bytes_out}) catch "");
             if (bytes_out >= 1000) {
                 o.pushSlice(" (");
                 humanSi(@floatFromInt(bytes_out), 1000, false, &o);
@@ -981,7 +963,7 @@ pub fn dd(args: []const []const u8) u8 {
             }
             o.pushSlice(" copied, ");
             var tmp: [64]u8 = undefined;
-            o.pushSlice(std.fmt.bufPrint(&tmp, "{d:.6} s", .{secs}) catch "");
+            o.pushSlice(u.bufPrint(&tmp, "{d:.6} s", .{secs}) catch "");
             if (secs > 0) {
                 o.pushSlice(", ");
                 humanSi(@as(f64, @floatFromInt(bytes_out)) / secs, 1000, false, &o);
@@ -1007,241 +989,6 @@ fn writeAll(fd: i32, data: []const u8) bool {
     }
     return true;
 }
-
-// ===================== split =====================
-pub fn split(args: []const []const u8) u8 {
-    const opts = [_]g.Opt{
-        .{ .name = "suffix-length", .key = 'a', .arg = .req },
-        .{ .name = "bytes", .key = 'b', .arg = .req },
-        .{ .name = "line-bytes", .key = 'C', .arg = .req },
-        .{ .key = 'd', .arg = .opt },
-        .{ .name = "numeric-suffixes", .key = 130, .arg = .opt },
-        .{ .name = "hex-suffixes", .key = 131, .arg = .opt },
-        .{ .key = 'x' },
-        .{ .name = "elide-empty-files", .key = 'e' },
-        .{ .name = "lines", .key = 'l', .arg = .req },
-        .{ .name = "number", .key = 'n', .arg = .req },
-        .{ .name = "additional-suffix", .key = 132, .arg = .req },
-        .{ .name = "unbuffered", .key = 'u' },
-        .{ .name = "verbose", .key = 133 },
-        .{ .name = "separator", .key = 't', .arg = .req },
-    } ++ hv;
-    var p = g.Parser.init("split", args, &opts);
-    var suffix_len: usize = 2;
-    var suffix_set = false;
-    var bytes: ?u64 = null;
-    var line_bytes: ?u64 = null;
-    var lines: ?u64 = 1000;
-    var chunks: ?u64 = null;
-    var numeric = false;
-    var hex = false;
-    var elide = false;
-    var extra: []const u8 = "";
-    var verbose = false;
-    var sep: u8 = '\n';
-    while (p.next() catch return 1) |it| {
-        if (common("split", it.key, "Usage: split [OPTION]... [FILE [PREFIX]]\nOutput pieces of FILE to PREFIXaa, PREFIXab, ...; default size is 1000 lines, and default PREFIX is 'x'.\n")) |r| return r;
-        switch (it.key) {
-            'a' => {
-                suffix_len = std.fmt.parseInt(usize, it.val.?, 10) catch {
-                    u.errf("split: invalid suffix length: '{s}'\n", .{it.val.?});
-                    return 1;
-                };
-                suffix_set = true;
-            },
-            'b' => {
-                bytes = parseNumberDd(it.val.?);
-                if (bytes orelse 0 == 0) {
-                    u.errf("split: invalid number of bytes: '{s}'\n", .{it.val.?});
-                    return 1;
-                }
-                lines = null;
-            },
-            'C' => {
-                line_bytes = parseNumberDd(it.val.?);
-                if (line_bytes orelse 0 == 0) {
-                    u.errf("split: invalid number of bytes: '{s}'\n", .{it.val.?});
-                    return 1;
-                }
-                lines = null;
-            },
-            'd', 130 => numeric = true,
-            'x', 131 => hex = true,
-            'e' => elide = true,
-            'l' => {
-                lines = std.fmt.parseInt(u64, it.val.?, 10) catch {
-                    u.errf("split: invalid number of lines: '{s}'\n", .{it.val.?});
-                    return 1;
-                };
-                if (lines.? == 0) {
-                    u.errf("split: invalid number of lines: '0'\n", .{});
-                    return 1;
-                }
-            },
-            'n' => {
-                chunks = std.fmt.parseInt(u64, it.val.?, 10) catch {
-                    u.errf("split: invalid number of chunks: '{s}'\n", .{it.val.?});
-                    return 1;
-                };
-                if (chunks.? == 0) {
-                    u.errf("split: invalid number of chunks: '0'\n", .{});
-                    return 1;
-                }
-                lines = null;
-            },
-            132 => extra = it.val.?,
-            133 => verbose = true,
-            't' => sep = if (it.val.?.len > 0) it.val.?[0] else '\n',
-            else => {},
-        }
-    }
-    const ops = p.operands.items;
-    if (ops.len > 2) {
-        u.errf("split: extra operand '{s}'\nTry 'split --help' for more information.\n", .{ops[2]});
-        return 1;
-    }
-    const infile = if (ops.len > 0) ops[0] else "-";
-    const prefix = if (ops.len > 1) ops[1] else "x";
-    if (chunks != null and !suffix_set) {
-        // enough digits for the chunk count
-        const base: u64 = if (numeric) 10 else if (hex) 16 else 26;
-        var need: usize = 1;
-        var cap = base;
-        while (cap < chunks.?) : (need += 1) cap *= base;
-        suffix_len = @max(2, need);
-    }
-    var out = SplitOut{ .prefix = prefix, .extra = extra, .suffix_len = suffix_len, .kind = if (hex) .hex else if (numeric) .numeric else .letters, .verbose = verbose };
-    const fd: i32 = if (std.mem.eql(u8, infile, "-")) 0 else blk: {
-        const rc = linux.open(u.zstr(infile), .{ .ACCMODE = .RDONLY }, 0);
-        break :blk if (u.ok(rc)) @intCast(rc) else -1;
-    };
-    if (chunks != null or line_bytes != null) {
-        // these need to look ahead
-        const data = (if (fd < 0) null else readFdAll(fd)) orelse return splitUnreadable(infile);
-        if (chunks) |n| {
-            const size = data.len / n;
-            var at: usize = 0;
-            var k: u64 = 0;
-            while (k < n) : (k += 1) {
-                const len: usize = @intCast(size + @intFromBool(k < data.len % n));
-                if (elide and len == 0) out.index += 1 else {
-                    if (!out.begin()) return 1;
-                    out.write(data[at..][0..len]);
-                    out.end();
-                }
-                at += len;
-            }
-            return out.status;
-        }
-        var rest: []const u8 = data;
-        while (rest.len > 0) {
-            var len: usize = @intCast(@min(rest.len, line_bytes.?));
-            // whole lines, unless a line does not fit
-            if (len == line_bytes.?) if (std.mem.lastIndexOfScalar(u8, rest[0..len], sep)) |at| {
-                len = at + 1;
-            };
-            if (!out.begin()) return 1;
-            out.write(rest[0..len]);
-            out.end();
-            rest = rest[len..];
-        }
-        return out.status;
-    }
-    const each = bytes orelse lines orelse 1000;
-    var left = each; // bytes or lines until the next file
-    const buf = u.alloc.alloc(u8, 128 * 1024) catch @panic("oom");
-    while (true) {
-        const rc = if (fd < 0) return splitUnreadable(infile) else linux.read(fd, buf.ptr, buf.len);
-        if (u.errno(rc) == .INTR) continue;
-        if (!u.ok(rc)) return splitUnreadable(infile);
-        if (rc == 0) break;
-        var rest: []const u8 = buf[0..rc];
-        while (rest.len > 0) {
-            if (!out.open and !out.begin()) return 1;
-            var len: usize = 0;
-            if (bytes != null) {
-                len = @intCast(@min(left, rest.len));
-                left -= len;
-            } else while (left > 0) {
-                len = if (std.mem.indexOfScalarPos(u8, rest, len, sep)) |at| at + 1 else {
-                    len = rest.len;
-                    break;
-                };
-                left -= 1;
-            }
-            out.write(rest[0..len]);
-            rest = rest[len..];
-            if (left == 0) {
-                out.end();
-                left = each;
-            }
-        }
-    }
-    if (out.open) out.end();
-    return out.status;
-}
-
-fn splitUnreadable(name: []const u8) u8 {
-    u.errf("split: cannot open '{s}' for reading: No such file or directory\n", .{name});
-    return 1;
-}
-
-/// The numbered output files of split, one after the other.
-const SplitOut = struct {
-    prefix: []const u8,
-    extra: []const u8,
-    suffix_len: usize,
-    kind: enum { letters, numeric, hex },
-    verbose: bool,
-    index: u64 = 0,
-    open: bool = false,
-    fd: i32 = -1, // -1: could not be created, its part of the input is dropped
-    status: u8 = 0,
-
-    fn begin(self: *SplitOut) bool {
-        const digits: []const u8 = switch (self.kind) {
-            .letters => "abcdefghijklmnopqrstuvwxyz",
-            .numeric => "0123456789",
-            .hex => "0123456789abcdef",
-        };
-        var name = u.Vec(u8).init(u.alloc);
-        defer name.deinit();
-        name.pushSlice(self.prefix);
-        const start = name.items.len;
-        name.pushN(0, self.suffix_len);
-        var v = self.index;
-        var i = name.items.len;
-        while (i > start) {
-            i -= 1;
-            name.items[i] = digits[@intCast(v % digits.len)];
-            v /= digits.len;
-        }
-        if (v > 0) {
-            u.err("split: output file suffixes exhausted\n");
-            return false;
-        }
-        name.pushSlice(self.extra);
-        if (self.verbose) u.outf("creating file '{s}'\n", .{name.items});
-        var z = u.PathZ{};
-        defer z.deinit();
-        const rc = linux.open(z.set(name.items), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666);
-        self.open = true;
-        self.fd = if (u.ok(rc)) @intCast(rc) else -1;
-        if (self.fd < 0) {
-            u.errf("split: {s}: {s}\n", .{ name.items, u.strerr(u.errno(rc)) });
-            self.status = 1;
-        }
-        return true;
-    }
-    fn write(self: *SplitOut, data: []const u8) void {
-        if (self.fd >= 0) _ = writeAll(self.fd, data);
-    }
-    fn end(self: *SplitOut) void {
-        if (self.fd >= 0) _ = linux.close(self.fd);
-        self.open = false;
-        self.index += 1;
-    }
-};
 
 // ===================== install =====================
 pub fn install(args: []const []const u8) u8 {
@@ -1414,18 +1161,18 @@ pub fn install(args: []const []const u8) u8 {
         }
         var backup_name: ?[]const u8 = null;
         if (backup and u.stat(dst, false) != null) {
-            backup_name = std.fmt.allocPrint(u.alloc, "{s}{s}", .{ dst, suffix }) catch null;
+            backup_name = u.allocPrint(u.alloc, "{s}{s}", .{ dst, suffix }) catch null;
             if (backup_name) |b| _ = linux.rename(u.zstr(dst), u.zstr(b));
         } else if (u.stat(dst, false) != null) {
             _ = linux.unlink(u.zstr(dst));
         }
-        const sfd = linux.open(u.zstr(src), .{ .ACCMODE = .RDONLY }, 0);
+        const sfd = u.open(u.zstr(src), .{ .ACCMODE = .RDONLY }, 0);
         if (!u.ok(sfd)) {
             u.errf("install: cannot open '{s}' for reading: {s}\n", .{ src, u.strerr(u.errno(sfd)) });
             rc = 1;
             continue;
         }
-        const dfd = linux.open(u.zstr(dst), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        const dfd = u.open(u.zstr(dst), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
         if (!u.ok(dfd)) {
             u.errf("install: cannot create regular file '{s}': {s}\n", .{ dst, u.strerr(u.errno(dfd)) });
             _ = linux.close(@intCast(sfd));

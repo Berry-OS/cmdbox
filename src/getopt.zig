@@ -244,7 +244,7 @@ pub fn normalize(spec: Spec, args: []const []const u8) Normalized {
                 u.errf("{s}: option '--{s}' doesn't allow an argument\nTry '{s} --help' for more information.\n", .{ spec.prog, full, spec.prog });
                 return .{ .exit = 1 };
             }
-            if (val) |v| out.push(std.fmt.allocPrint(u.alloc, "--{s}={s}", .{ full, v }) catch a) else out.push(std.fmt.allocPrint(u.alloc, "--{s}", .{full}) catch a);
+            if (val) |v| out.push(u.allocPrint(u.alloc, "--{s}={s}", .{ full, v }) catch a) else out.push(u.allocPrint(u.alloc, "--{s}", .{full}) catch a);
             continue;
         }
         // short cluster

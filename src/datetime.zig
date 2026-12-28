@@ -756,12 +756,12 @@ pub fn format(fmt: []const u8, ts: Ts, tm_in: *const c.struct_tm, out: *u.Vec(u8
             '%' => piece = "%",
             'n' => piece = "\n",
             't' => piece = "\t",
-            's' => piece = std.fmt.bufPrint(&tmp, "{d}", .{ts.sec}) catch "",
-            'k' => piece = std.fmt.bufPrint(&tmp, "{d: >2}", .{@as(u32, @intCast(tm.tm_hour))}) catch "",
+            's' => piece = u.bufPrint(&tmp, "{d}", .{ts.sec}) catch "",
+            'k' => piece = u.bufPrint(&tmp, "{d: >2}", .{@as(u32, @intCast(tm.tm_hour))}) catch "",
             'l' => {
                 var h12: u32 = @as(u32, @intCast(tm.tm_hour)) % 12;
                 if (h12 == 0) h12 = 12;
-                piece = std.fmt.bufPrint(&tmp, "{d: >2}", .{h12}) catch "";
+                piece = u.bufPrint(&tmp, "{d: >2}", .{h12}) catch "";
             },
             'P' => {
                 const n = c.strftime(&tmp, tmp.len, "%p", &tm);
@@ -770,7 +770,7 @@ pub fn format(fmt: []const u8, ts: Ts, tm_in: *const c.struct_tm, out: *u.Vec(u8
             },
             'N' => {
                 var tb: [64]u8 = undefined;
-                const base = std.fmt.bufPrint(&tb, "{d:0>9}", .{@as(u64, @intCast(ts.nsec))}) catch "000000000";
+                const base = u.bufPrint(&tb, "{d:0>9}", .{@as(u64, @intCast(ts.nsec))}) catch "000000000";
                 const w = if (have_width) width else 9;
                 var k: usize = 0;
                 while (k < w) : (k += 1) out.push(if (k < 9) base[k] else '0');
@@ -784,13 +784,13 @@ pub fn format(fmt: []const u8, ts: Ts, tm_in: *const c.struct_tm, out: *u.Vec(u8
                 const mm = (a % 3600) / 60;
                 const ss = a % 60;
                 piece = switch (colons) {
-                    0 => std.fmt.bufPrint(&tmp, "{c}{d:0>2}{d:0>2}", .{ sign, hh, mm }) catch "",
-                    1 => std.fmt.bufPrint(&tmp, "{c}{d:0>2}:{d:0>2}", .{ sign, hh, mm }) catch "",
-                    2 => std.fmt.bufPrint(&tmp, "{c}{d:0>2}:{d:0>2}:{d:0>2}", .{ sign, hh, mm, ss }) catch "",
+                    0 => u.bufPrint(&tmp, "{c}{d:0>2}{d:0>2}", .{ sign, hh, mm }) catch "",
+                    1 => u.bufPrint(&tmp, "{c}{d:0>2}:{d:0>2}", .{ sign, hh, mm }) catch "",
+                    2 => u.bufPrint(&tmp, "{c}{d:0>2}:{d:0>2}:{d:0>2}", .{ sign, hh, mm, ss }) catch "",
                     else => blk: {
-                        if (ss != 0) break :blk std.fmt.bufPrint(&tmp, "{c}{d:0>2}:{d:0>2}:{d:0>2}", .{ sign, hh, mm, ss }) catch "";
-                        if (mm != 0) break :blk std.fmt.bufPrint(&tmp, "{c}{d:0>2}:{d:0>2}", .{ sign, hh, mm }) catch "";
-                        break :blk std.fmt.bufPrint(&tmp, "{c}{d:0>2}", .{ sign, hh }) catch "";
+                        if (ss != 0) break :blk u.bufPrint(&tmp, "{c}{d:0>2}:{d:0>2}:{d:0>2}", .{ sign, hh, mm, ss }) catch "";
+                        if (mm != 0) break :blk u.bufPrint(&tmp, "{c}{d:0>2}:{d:0>2}", .{ sign, hh, mm }) catch "";
+                        break :blk u.bufPrint(&tmp, "{c}{d:0>2}", .{ sign, hh }) catch "";
                     },
                 };
                 numeric = false;

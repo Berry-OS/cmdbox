@@ -39,7 +39,7 @@ pub const Regex = struct {
     fn scratchZ(s: []const u8) [*:0]const u8 {
         if (s.len + 1 > scratch.len) {
             if (scratch.len > 0) u.alloc.free(scratch);
-            scratch = u.alloc.alloc(u8, @max(s.len + 1, scratch.len * 2, 4096)) catch @panic("oom");
+            scratch = u.alloc.alloc(u8, @max(s.len + 1, scratch.len *| 2, 4096)) catch @panic("oom");
         }
         @memcpy(scratch[0..s.len], s);
         scratch[s.len] = 0;

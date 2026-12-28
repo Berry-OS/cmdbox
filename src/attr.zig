@@ -43,7 +43,7 @@ fn openFor(path: []const u8) union(enum) { fd: i32, err: linux.E } {
     const st = u.stat(path, false) orelse return .{ .err = .NOENT };
     const t = st.mode & linux.S.IFMT;
     if (t != linux.S.IFDIR and t != linux.S.IFREG) return .{ .err = .OPNOTSUPP };
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true }, 0);
+    const rc = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true }, 0);
     if (!u.ok(rc)) return .{ .err = u.errno(rc) };
     return .{ .fd = @intCast(rc) };
 }
@@ -95,12 +95,12 @@ fn lsOne(path: []const u8, shown: []const u8, o: LsOpts) u8 {
         },
         .flags => |f| {
             var out = u.Vec(u8).init(u.alloc);
-            if (o.ver) out.pushSlice(std.fmt.allocPrint(u.alloc, "{d: >5} ", .{version}) catch "");
+            if (o.ver) out.pushSlice(u.allocPrint(u.alloc, "{d: >5} ", .{version}) catch "");
             if (o.proj) {
                 out.pushSlice("    0 ");
             }
             if (o.long) {
-                out.pushSlice(std.fmt.allocPrint(u.alloc, "{s: <28} ", .{shown}) catch "");
+                out.pushSlice(u.allocPrint(u.alloc, "{s: <28} ", .{shown}) catch "");
                 pushFlags(&out, f, true);
             } else {
                 pushFlags(&out, f, false);
@@ -212,7 +212,7 @@ fn chOne(path: []const u8, o: *const ChOpts, rc: *u8) void {
         pushFlags(&b, nf, false);
         u.outf("{s}\n", .{b.items});
     }
-    const rc_open = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true }, 0);
+    const rc_open = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true }, 0);
     if (!u.ok(rc_open)) {
         if (!o.force) u.errf("chattr: {s} while setting flags on {s}\n", .{ u.strerr(u.errno(rc_open)), path });
         rc.* = 1;

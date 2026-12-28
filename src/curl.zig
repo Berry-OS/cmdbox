@@ -4,6 +4,7 @@
 // compression, skip_to, progress meter).
 const std = @import("std");
 const u = @import("util.zig");
+const bulk = @import("bulk.zig");
 const flate = @import("inflate.zig");
 const linux = std.os.linux;
 const wget = @import("wget.zig");
@@ -96,11 +97,11 @@ var g_last: i64 = 0;
 fn human(n: u64, buf: []u8) []const u8 {
     const units = "kMGT";
     var v: f64 = @floatFromInt(n);
-    if (n < 1024) return std.fmt.bufPrint(buf, "{d}", .{n}) catch "";
+    if (n < 1024) return u.bufPrint(buf, "{d}", .{n}) catch "";
     var idx: usize = 0;
     v /= 1024;
     while (v >= 1024 and idx + 1 < units.len) : (idx += 1) v /= 1024;
-    return std.fmt.bufPrint(buf, "{d:.1}{c}", .{ v, units[idx] }) catch "";
+    return u.bufPrint(buf, "{d:.1}{c}", .{ v, units[idx] }) catch "";
 }
 fn tick(force: bool) void {
     if (!g_meter) return;
@@ -177,7 +178,7 @@ fn fmtHttpDate(t: i64) []const u8 {
     const d = doy - @divFloor(153 * mp + 2, 5) + 1;
     const m = if (mp < 10) mp + 3 else mp - 9;
     const y = yoe + era * 400 + (if (m <= 2) @as(i64, 1) else 0);
-    return std.fmt.allocPrint(u.alloc, "{s}, {d:0>2} {s} {d} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{ wdays[@intCast(@mod(days, 7))], d, months[@intCast(m - 1)], y, @divFloor(rem, 3600), @divFloor(@mod(rem, 3600), 60), @mod(rem, 60) }) catch "";
+    return u.allocPrint(u.alloc, "{s}, {d:0>2} {s} {d} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{ wdays[@intCast(@mod(days, 7))], d, months[@intCast(m - 1)], y, @divFloor(rem, 3600), @divFloor(@mod(rem, 3600), 60), @mod(rem, 60) }) catch "";
 }
 
 // ---------- cookies ----------
@@ -290,7 +291,7 @@ fn proxyFor(url: Url, o: Opts) !?Url {
     const v = o.proxy orelse (if (url.https) u.getEnv("https_proxy") orelse u.getEnv("HTTPS_PROXY") else u.getEnv("http_proxy")) orelse u.getEnv("all_proxy") orelse u.getEnv("ALL_PROXY");
     const text = v orelse return null;
     if (text.len == 0) return null;
-    const full = if (std.mem.indexOf(u8, text, "://") == null) try std.fmt.allocPrint(u.alloc, "http://{s}", .{text}) else text;
+    const full = if (std.mem.indexOf(u8, text, "://") == null) try u.allocPrint(u.alloc, "http://{s}", .{text}) else text;
     const p = try Url.parse(full);
     if (p.https) return error.UnsupportedProxy;
     return p;
@@ -329,9 +330,11 @@ fn readHead(reader: *Reader) !Head {
     }
 }
 
-fn request(conn: *Connection, url: Url, proxy: ?Url, o: Opts, method: []const u8, send_auth: bool, body: ?[]const u8, range: ?[]const u8) !void {
+var upload_body: bulk.Text = .{}; // what is sent if there is a body
+
+fn request(conn: *Connection, url: Url, proxy: ?Url, o: Opts, method: []const u8, send_auth: bool, body: bool, range: ?[]const u8) !void {
     var b = List.empty;
-    const path = if (proxy != null and !url.https) try std.fmt.allocPrint(u.alloc, "http://{s}{s}", .{ url.authority, url.path }) else url.path;
+    const path = if (proxy != null and !url.https) try u.allocPrint(u.alloc, "http://{s}{s}", .{ url.authority, url.path }) else url.path;
     try b.print(u.alloc, "{s} {s} HTTP/1.1\r\nHost: {s}\r\n", .{ method, path, url.authority });
     if (!hasHeader(o, "User-Agent")) try b.print(u.alloc, "User-Agent: {s}\r\n", .{o.user_agent});
     if (!hasHeader(o, "Accept")) try b.appendSlice(u.alloc, if (o.json) "Accept: application/json\r\n" else "Accept: */*\r\n");
@@ -357,13 +360,13 @@ fn request(conn: *Connection, url: Url, proxy: ?Url, o: Opts, method: []const u8
         if (std.mem.endsWith(u8, h, ":")) continue;
         try b.print(u.alloc, "{s}\r\n", .{h});
     }
-    if (body) |data| {
+    if (body) {
         if (!hasHeader(o, "Content-Type")) try b.print(u.alloc, "Content-Type: {s}\r\n", .{o.content_type orelse if (o.json) "application/json" else "application/x-www-form-urlencoded"});
-        try b.print(u.alloc, "Content-Length: {d}\r\n\r\n", .{data.len});
+        try b.print(u.alloc, "Content-Length: {d}\r\n\r\n", .{upload_body.size});
     } else if (!same(method, "GET") and !same(method, "HEAD")) try b.appendSlice(u.alloc, "Content-Length: 0\r\n\r\n") else try b.appendSlice(u.alloc, "\r\n");
     if (o.verbose) verbose(">", b.items);
     try conn.writer.writeAll(b.items);
-    if (body) |data| try conn.writer.writeAll(data);
+    if (body) try upload_body.send(conn.writer, 0);
     try conn.writer.flush();
     try conn.output.writer.flush();
 }
@@ -451,18 +454,18 @@ fn meterOn(o: Opts, out_name: ?[]const u8) bool {
     return o.progress or (out_name != null and !same(out_name.?, "-"));
 }
 
-fn transfer(original: []const u8, o: Opts, out_name: ?[]const u8, body_data: ?[]const u8, dump: ?u.File) Result {
+fn transfer(original: []const u8, o: Opts, out_name: ?[]const u8, body_data: bool, dump: ?u.File) Result {
     const t0 = u.nowMonoNanos();
     var r = transferInner(original, o, out_name, body_data, dump);
     r.seconds = @as(f64, @floatFromInt(u.nowMonoNanos() - t0)) / 1e9;
     return r;
 }
-fn transferInner(original: []const u8, o: Opts, out_name: ?[]const u8, body_data: ?[]const u8, dump: ?u.File) Result {
+fn transferInner(original: []const u8, o: Opts, out_name: ?[]const u8, body_data: bool, dump: ?u.File) Result {
     if (std.ascii.startsWithIgnoreCase(original, "file://")) return fileTransfer(original[7..], o, out_name);
     if (std.ascii.startsWithIgnoreCase(original, "ftp://")) return ftpTransfer(original[6..], o, out_name);
     var url = Url.parse(original) catch |err| return .{ .code = if (err == error.UnsupportedScheme) fail(1, "Protocol not supported or disabled in libcurl", .{}, o) else fail(3, "URL rejected: Malformed input to a URL function", .{}, o) };
     const initial = url;
-    var method: []const u8 = o.method orelse if (o.head) "HEAD" else if (body_data != null or o.upload != null) (if (o.upload != null) "PUT" else "POST") else "GET";
+    var method: []const u8 = o.method orelse if (o.head) "HEAD" else if (body_data or o.upload != null) (if (o.upload != null) "PUT" else "POST") else "GET";
     var body = body_data;
     var redirects: usize = 0;
     var skip_to: u64 = 0;
@@ -478,7 +481,7 @@ fn transferInner(original: []const u8, o: Opts, out_name: ?[]const u8, body_data
         defer conn.close();
         if (proxy != null and url.https) {
             const v6 = std.mem.indexOfScalar(u8, url.host, ':') != null;
-            const target = std.fmt.allocPrint(u.alloc, "{s}{s}{s}:{d}", .{ if (v6) "[" else "", url.host, if (v6) "]" else "", url.port }) catch return .{ .code = 27 };
+            const target = u.allocPrint(u.alloc, "{s}{s}{s}:{d}", .{ if (v6) "[" else "", url.host, if (v6) "]" else "", url.port }) catch return .{ .code = 27 };
             conn.writer.print("CONNECT {s} HTTP/1.1\r\nHost: {s}\r\n", .{ target, target }) catch return .{ .code = fail(7, "proxy connect failed", .{}, o) };
             if (proxy.?.user) |user| conn.writer.print("Proxy-Authorization: Basic {s}\r\n", .{wget.auth(user, proxy.?.password orelse "") catch return .{ .code = 27 }}) catch return .{ .code = 56 };
             conn.writer.writeAll("\r\n") catch return .{ .code = 56 };
@@ -494,12 +497,12 @@ fn transferInner(original: []const u8, o: Opts, out_name: ?[]const u8, body_data
         };
         const same_host = std.ascii.eqlIgnoreCase(initial.host, url.host) and initial.port == url.port and initial.https == url.https;
         if (o.verbose) u.errf("* Connected to {s} port {d}\n", .{ url.host, url.port });
-        const range: ?[]const u8 = if (skip_to > 0) std.fmt.allocPrint(u.alloc, "{d}-", .{skip_to}) catch null else o.range;
+        const range: ?[]const u8 = if (skip_to > 0) u.allocPrint(u.alloc, "{d}-", .{skip_to}) catch null else o.range;
         request(conn, url, proxy, o, method, same_host, body, range) catch return .{ .code = fail(55, "Failed sending data to the peer", .{}, o) };
         const head = readHead(conn.reader) catch return .{ .code = fail(if (o.max_time > 0) 28 else 52, "Empty reply from server or bad response", .{}, o) };
         if (o.verbose) verbose("<", head.raw);
         if (jar_on) for (head.cookies) |ck| jarSet(url, ck);
-        const eff = std.fmt.allocPrint(u.alloc, "{s}://{s}{s}", .{ if (url.https) "https" else "http", url.authority, url.path }) catch "";
+        const eff = u.allocPrint(u.alloc, "{s}://{s}{s}", .{ if (url.https) "https" else "http", url.authority, url.path }) catch "";
         const is_redirect = head.status == 301 or head.status == 302 or head.status == 303 or head.status == 307 or head.status == 308;
         if (o.follow and is_redirect and head.location != null) {
             if (redirects >= o.max_redirs) return .{ .code = fail(47, "Maximum ({d}) redirects followed", .{o.max_redirs}, o), .status = head.status };
@@ -509,7 +512,7 @@ fn transferInner(original: []const u8, o: Opts, out_name: ?[]const u8, body_data
             if (o.verbose) u.errf("* Issue another request to this URL: '{s}'\n", .{next});
             if ((head.status == 303 and !same(method, "HEAD")) or ((head.status == 301 or head.status == 302) and same(method, "POST") and o.method == null)) {
                 method = "GET";
-                body = null;
+                body = false;
             }
             continue;
         }
@@ -619,19 +622,29 @@ fn fileTransfer(rest: []const u8, o: Opts, out_name: ?[]const u8) Result {
     if (std.ascii.startsWithIgnoreCase(path, "localhost/")) path = path[9..];
     if (path.len == 0 or path[0] != '/') return .{ .code = fail(3, "URL rejected: Bad file:// URL", .{}, o) };
     const decoded = wget.percent(path) catch path;
-    const data = @import("input.zig").read(decoded, true) orelse return .{ .code = fail(37, "Couldn't open file {s}", .{decoded}, o) };
-    var start: usize = 0;
-    var end: usize = data.len;
-    if (o.resume_at) |v| start = @min(@as(usize, @intCast(v)), data.len);
+    const file = u.File.open(decoded, .{ .ACCMODE = .RDONLY }, 0);
+    if (file == null or u.isDir(decoded)) return .{ .code = fail(37, "Couldn't open file {s}", .{decoded}, o) };
+    var data = bulk.Text.open(file.?.fd, 1 << 20);
+    defer data.deinit();
+    defer file.?.close();
+    var start: u64 = 0;
+    var end = data.size;
+    if (o.resume_at) |v| start = @min(v, data.size);
     const sink = openOut(out_name, false) orelse return .{ .code = fail(23, "Failure writing output to destination", .{}, o) };
     defer if (sink.opened) sink.out.file.close();
     if (o.range) |rg| {
         const dash = std.mem.indexOfScalar(u8, rg, '-') orelse rg.len;
-        start = @min(std.fmt.parseInt(usize, rg[0..dash], 10) catch 0, data.len);
-        if (dash + 1 < rg.len) end = @min(data.len, (std.fmt.parseInt(usize, rg[dash + 1 ..], 10) catch data.len) + 1);
+        start = @min(std.fmt.parseInt(u64, rg[0..dash], 10) catch 0, data.size);
+        if (dash + 1 < rg.len) end = @min(data.size, (std.fmt.parseInt(u64, rg[dash + 1 ..], 10) catch data.size) +| 1);
     }
     if (start > end) start = end;
-    if (!sink.out.write(data[start..end])) return .{ .code = fail(23, "Failure writing output to destination", .{}, o) };
+    var at = start;
+    while (at < end) {
+        const d = data.get(at, 1);
+        const part = d[0..@intCast(@min(d.len, end - at))];
+        at += part.len;
+        if (!sink.out.write(part)) return .{ .code = fail(23, "Failure writing output to destination", .{}, o) };
+    }
     return .{ .code = 0, .size = end - start, .url = rest };
 }
 
@@ -757,11 +770,12 @@ fn ftpSession(conn: *Connection, host: []const u8, user: []const u8, pass: []con
         };
     } else if (o.resume_at) |v| skip_to = v;
     if (upload) {
-        const content = @import("input.zig").read(o.upload.?, false) orelse return error.Upload;
+        var content = bulk.Text.openNamed(o.upload.?, 1 << 20) orelse return error.Upload;
+        defer content.deinit();
         if (skip_to > 0) _ = try ftpCmd(conn, o, "REST {d}", .{skip_to});
         const st = try ftpCmd(conn, o, "STOR {s}", .{path});
         if (st.code != 150 and st.code != 125) return error.Upload;
-        data.writer.writeAll(content[@min(content.len, skip_to)..]) catch return error.Upload;
+        content.send(data.writer, skip_to) catch return error.Upload;
         data.writer.flush() catch return error.Upload;
         data.output.writer.flush() catch return error.Upload;
         data.close();
@@ -769,7 +783,7 @@ fn ftpSession(conn: *Connection, host: []const u8, user: []const u8, pass: []con
         const fin = try ftpRead(conn.reader);
         if (fin.code != 226 and fin.code != 250) return error.Upload;
         _ = ftpCmd(conn, o, "QUIT", .{}) catch {};
-        return .{ .code = 0, .size = content.len };
+        return .{ .code = 0, .size = content.size };
     }
     if (skip_to > 0 and !listing) {
         const rr = try ftpCmd(conn, o, "REST {d}", .{skip_to});
@@ -794,24 +808,25 @@ fn ftpSession(conn: *Connection, host: []const u8, user: []const u8, pass: []con
 }
 
 // ---------- options ----------
-fn encodeForm(out: *List, text: []const u8) !void {
-    for (text) |b| {
-        if (std.ascii.isAlphanumeric(b) or std.mem.indexOfScalar(u8, "-._~", b) != null) try out.append(u.alloc, b) else try out.print(u.alloc, "%{X:0>2}", .{b});
-    }
+fn encodeForm(out: *bulk.Spool, text: []const u8) void {
+    const hex = "0123456789ABCDEF";
+    for (text) |b| out.add(if (std.ascii.isAlphanumeric(b) or std.mem.indexOfScalar(u8, "-._~", b) != null) &.{b} else &.{ '%', hex[b >> 4], hex[b & 15] });
 }
 fn bad(msg: []const u8) u8 {
     u.errf("curl: option {s}: is unknown or missing/invalid argument\ncurl: try 'curl --help' for more information\n", .{msg});
     return 2;
 }
-fn buildMultipart(forms: []const []const u8, boundary: []const u8) ?[]const u8 {
-    var b = List.empty;
+fn buildMultipart(out: *bulk.Spool, forms: []const []const u8, boundary: []const u8) bool {
     for (forms) |f| {
-        const eq = std.mem.indexOfScalar(u8, f, '=') orelse return null;
+        var b = List.empty;
+        defer b.deinit(u.alloc);
+        const eq = std.mem.indexOfScalar(u8, f, '=') orelse return false;
         const name = f[0..eq];
         var val = f[eq + 1 ..];
         var ctype: ?[]const u8 = null;
         var fname: ?[]const u8 = null;
         var content: []const u8 = val;
+        var from: ?[]const u8 = null;
         var is_file = false;
         if (val.len > 0 and (val[0] == '@' or val[0] == '<')) {
             const as_file = val[0] == '@';
@@ -821,7 +836,7 @@ fn buildMultipart(forms: []const []const u8, boundary: []const u8) ?[]const u8 {
             while (segs.next()) |s| {
                 if (std.mem.startsWith(u8, s, "type=")) ctype = s[5..] else if (std.mem.startsWith(u8, s, "filename=")) fname = std.mem.trim(u8, s[9..], "\"");
             }
-            content = @import("input.zig").read(p, false) orelse return null;
+            from = p;
             if (as_file) {
                 is_file = true;
                 if (fname == null) fname = u.basename(p);
@@ -831,16 +846,40 @@ fn buildMultipart(forms: []const []const u8, boundary: []const u8) ?[]const u8 {
             ctype = val[t + 6 ..];
             content = val[0..t];
         }
-        b.print(u.alloc, "--{s}\r\nContent-Disposition: form-data; name=\"{s}\"", .{ boundary, name }) catch return null;
-        if (is_file) b.print(u.alloc, "; filename=\"{s}\"", .{fname.?}) catch return null;
-        b.appendSlice(u.alloc, "\r\n") catch return null;
-        if (ctype) |t| b.print(u.alloc, "Content-Type: {s}\r\n", .{t}) catch return null;
-        b.appendSlice(u.alloc, "\r\n") catch return null;
-        b.appendSlice(u.alloc, content) catch return null;
-        b.appendSlice(u.alloc, "\r\n") catch return null;
+        b.print(u.alloc, "--{s}\r\nContent-Disposition: form-data; name=\"{s}\"", .{ boundary, name }) catch return false;
+        if (is_file) b.print(u.alloc, "; filename=\"{s}\"", .{fname.?}) catch return false;
+        b.appendSlice(u.alloc, "\r\n") catch return false;
+        if (ctype) |t| b.print(u.alloc, "Content-Type: {s}\r\n", .{t}) catch return false;
+        b.appendSlice(u.alloc, "\r\n") catch return false;
+        out.add(b.items);
+        if (from) |p| {
+            if (!addFile(out, p, .plain)) return false;
+        } else out.add(content);
+        out.add("\r\n");
     }
-    b.print(u.alloc, "--{s}--\r\n", .{boundary}) catch return null;
-    return b.items;
+    for ([_][]const u8{ "--", boundary, "--\r\n" }) |x| out.add(x);
+    return true;
+}
+
+/// The contents of a file, without line ends or in the encoding of a form if asked for.
+fn addFile(out: *bulk.Spool, name: []const u8, how: enum { plain, joined, encoded }) bool {
+    var t = bulk.Text.openNamed(name, 1 << 20) orelse return false;
+    defer t.deinit();
+    var at: u64 = 0;
+    while (at < t.size) {
+        const all = t.get(at, 1);
+        const part = all[0..@min(all.len, 1 << 16)];
+        at += part.len;
+        switch (how) {
+            .plain => out.add(part),
+            .joined => {
+                var it = std.mem.tokenizeAny(u8, part, "\r\n");
+                while (it.next()) |x| out.add(x);
+            },
+            .encoded => encodeForm(out, part),
+        }
+    }
+    return true;
 }
 
 const long_opts = [_]struct { []const u8, u8 }{
@@ -868,7 +907,7 @@ pub fn run(args: []const []const u8) u8 {
     var urls = u.Vec([]const u8).init(u.alloc);
     var hdrs = u.Vec([]const u8).init(u.alloc);
     var forms = u.Vec([]const u8).init(u.alloc);
-    var data = List.empty;
+    var data = bulk.Spool{};
     var have_data = false;
     var outputs = u.Vec(?[]const u8).init(u.alloc);
     var st = State{ .o = &o, .urls = &urls, .hdrs = &hdrs, .forms = &forms, .data = &data, .have_data = &have_data, .outputs = &outputs };
@@ -889,7 +928,7 @@ pub fn run(args: []const []const u8) u8 {
             };
             const c = code orelse return bad(arg);
             var value: ?[]const u8 = if (eq) |e| arg[e + 1 ..] else null;
-            if (std.mem.indexOfScalar(u8, short_with_arg ++ "YKQMNVp", c) != null and value == null) {
+            if (std.mem.indexOfScalar(u8, short_with_arg ++ "BUJYKQMNVp", c) != null and value == null) {
                 i += 1;
                 if (i >= args.len) return bad(arg);
                 value = args[i];
@@ -922,21 +961,28 @@ pub fn run(args: []const []const u8) u8 {
         return 2;
     }
     o.headers = hdrs.items;
-    var body: ?[]const u8 = if (have_data) data.items else null;
+    var body = have_data;
     if (forms.items.len > 0) {
-        const boundary = std.fmt.allocPrint(u.alloc, "------------------------cmdbox{x}", .{@as(u64, @bitCast(u.nowMonoNanos()))}) catch return 27;
-        body = buildMultipart(forms.items, boundary) orelse return bad("--form");
-        o.content_type = std.fmt.allocPrint(u.alloc, "multipart/form-data; boundary={s}", .{boundary}) catch return 27;
+        const boundary = u.allocPrint(u.alloc, "------------------------cmdbox{x}", .{@as(u64, @bitCast(u.nowMonoNanos()))}) catch return 27;
+        body = true;
+        data = .{};
+        if (!buildMultipart(&data, forms.items, boundary)) return bad("--form");
+        o.content_type = u.allocPrint(u.alloc, "multipart/form-data; boundary={s}", .{boundary}) catch return 27;
     }
+    if (body) upload_body = data.text();
     const is_ftp = urls.items.len > 0 and std.ascii.startsWithIgnoreCase(urls.items[0], "ftp://");
-    if (o.upload != null and !is_ftp) body = @import("input.zig").read(o.upload.?, false) orelse return 26;
-    if (o.get and body != null) {
+    if (o.upload != null and !is_ftp) {
+        upload_body = bulk.Text.openNamed(o.upload.?, 1 << 20) orelse return 26;
+        body = true;
+    }
+    if (o.get and body) {
+        const query = upload_body.slice(0, std.math.cast(usize, upload_body.size) orelse return 27);
         for (urls.items, 0..) |url, n| {
             const hash = std.mem.indexOfScalar(u8, url, '#') orelse url.len;
             const sep = if (std.mem.indexOfScalar(u8, url[0..hash], '?') != null) "&" else "?";
-            urls.items[n] = std.fmt.allocPrint(u.alloc, "{s}{s}{s}", .{ url[0..hash], sep, body.? }) catch return 27;
+            urls.items[n] = u.allocPrint(u.alloc, "{s}{s}{s}", .{ url[0..hash], sep, query }) catch return 27;
         }
-        body = null;
+        body = false;
         o.method = o.method orelse "GET";
     }
     var dump: ?u.File = null;
@@ -980,7 +1026,7 @@ const State = struct {
     urls: *u.Vec([]const u8),
     hdrs: *u.Vec([]const u8),
     forms: *u.Vec([]const u8),
-    data: *List,
+    data: *bulk.Spool,
     have_data: *bool,
     outputs: *u.Vec(?[]const u8),
 
@@ -1063,31 +1109,15 @@ const State = struct {
             'Y' => o.retry = try std.fmt.parseInt(usize, v, 10),
             'd', 'B', 'U', 'J' => {
                 if (code == 'J') o.json = true;
-                if (s.have_data.*) try s.data.append(u.alloc, '&');
+                if (s.have_data.*) s.data.add("&");
                 s.have_data.* = true;
-                var text: []const u8 = v;
                 if (code == 'U') {
-                    var enc = List.empty;
-                    if (std.mem.indexOfAny(u8, v, "=@")) |p| {
-                        const prefix = v[0..p];
-                        const rest = v[p + 1 ..];
-                        const content = if (v[p] == '@') @import("input.zig").read(rest, false) orelse return error.ReadFailure else rest;
-                        if (prefix.len > 0) {
-                            try enc.appendSlice(u.alloc, prefix);
-                            try enc.append(u.alloc, '=');
-                        }
-                        try encodeForm(&enc, content);
-                    } else try encodeForm(&enc, v);
-                    text = enc.items;
+                    const p = std.mem.indexOfAny(u8, v, "=@") orelse return encodeForm(s.data, v);
+                    if (p > 0) for ([_][]const u8{ v[0..p], "=" }) |x| s.data.add(x);
+                    if (v[p] == '=') encodeForm(s.data, v[p + 1 ..]) else if (!addFile(s.data, v[p + 1 ..], .encoded)) return error.ReadFailure;
                 } else if (v.len > 0 and v[0] == '@') {
-                    const raw = @import("input.zig").read(v[1..], false) orelse return error.ReadFailure;
-                    if (code == 'B' or code == 'J') text = raw else {
-                        var strip = List.empty;
-                        for (raw) |b| if (b != '\r' and b != '\n') try strip.append(u.alloc, b);
-                        text = strip.items;
-                    }
-                }
-                try s.data.appendSlice(u.alloc, text);
+                    if (!addFile(s.data, v[1..], if (code == 'd') .joined else .plain)) return error.ReadFailure;
+                } else s.data.add(v);
             },
             else => return error.Unknown,
         }

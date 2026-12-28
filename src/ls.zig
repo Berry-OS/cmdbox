@@ -168,7 +168,7 @@ fn escapeChar(ch: u8, o: *u.Vec(u8), dq: bool) void {
         else => {
             if (ch < 0x20 or ch == 0x7f) {
                 var tmp: [4]u8 = undefined;
-                const s = std.fmt.bufPrint(&tmp, "\\{o:0>3}", .{ch}) catch return;
+                const s = u.bufPrint(&tmp, "\\{o:0>3}", .{ch}) catch return;
                 o.pushSlice(s);
             } else o.push(ch);
         },
@@ -207,7 +207,7 @@ fn humanSize(n: u64, o: *u.Vec(u8), base: u64) void {
     while (e < 8 and n >= pw * base) : (e += 1) pw *= base;
     var tmp: [64]u8 = undefined;
     if (e == 0) {
-        const s = std.fmt.bufPrint(&tmp, "{d}", .{n}) catch return;
+        const s = u.bufPrint(&tmp, "{d}", .{n}) catch return;
         o.pushSlice(s);
         return;
     }
@@ -219,9 +219,9 @@ fn humanSize(n: u64, o: *u.Vec(u8), base: u64) void {
     }
     const sfx = if (base == 1000) sfx_s[e] else sfx_b[e];
     const s = if (tenths < 100)
-        std.fmt.bufPrint(&tmp, "{d}.{d}{s}", .{ tenths / 10, tenths % 10, sfx }) catch return
+        u.bufPrint(&tmp, "{d}.{d}{s}", .{ tenths / 10, tenths % 10, sfx }) catch return
     else
-        std.fmt.bufPrint(&tmp, "{d}{s}", .{ (@as(u128, n) + pw - 1) / pw, sfx }) catch return;
+        u.bufPrint(&tmp, "{d}{s}", .{ (@as(u128, n) + pw - 1) / pw, sfx }) catch return;
     o.pushSlice(s);
 }
 
@@ -231,7 +231,7 @@ fn sizeText(bytes: u64) []const u8 {
         humanSize(bytes, &o, if (opts.human == 'H') 1000 else 1024);
     } else {
         var tmp: [32]u8 = undefined;
-        const s = std.fmt.bufPrint(&tmp, "{d}", .{bytes}) catch "";
+        const s = u.bufPrint(&tmp, "{d}", .{bytes}) catch "";
         o.pushSlice(s);
     }
     return o.items;
@@ -244,7 +244,7 @@ fn blocksText(st: u.Stat) []const u8 {
         humanSize(bytes, &o, if (opts.human == 'H') 1000 else 1024);
     } else {
         var tmp: [32]u8 = undefined;
-        const s = std.fmt.bufPrint(&tmp, "{d}", .{(bytes + opts.block_size - 1) / opts.block_size}) catch "";
+        const s = u.bufPrint(&tmp, "{d}", .{(bytes + opts.block_size - 1) / opts.block_size}) catch "";
         o.pushSlice(s);
     }
     return o.items;
@@ -257,7 +257,7 @@ const IdNames = struct {
     fn get(self: *IdNames, id: u32, comptime lookup: fn (u32) ?[*:0]const u8) []const u8 {
         for (self.seen.items) |e| if (e.id == id) return e.name;
         const found = if (opts.numeric) null else lookup(id);
-        const name = if (found) |n| u.alloc.dupe(u8, std.mem.sliceTo(n, 0)) catch "?" else std.fmt.allocPrint(u.alloc, "{d}", .{id}) catch "?";
+        const name = if (found) |n| u.alloc.dupe(u8, std.mem.sliceTo(n, 0)) catch "?" else u.allocPrint(u.alloc, "{d}", .{id}) catch "?";
         self.seen.push(.{ .id = id, .name = name });
         return name;
     }
@@ -476,7 +476,7 @@ fn nameWidth(e: *const Ent) usize {
 }
 
 fn numText(v: u64) []const u8 {
-    return std.fmt.allocPrint(scratch.allocator(), "{d}", .{v}) catch "";
+    return u.allocPrint(scratch.allocator(), "{d}", .{v}) catch "";
 }
 
 fn padL(s: []const u8, w: usize) void {
@@ -539,7 +539,7 @@ fn devMinor(rdev: u64) u64 {
     return (rdev & 0xff) | ((rdev >> 12) & ~@as(u64, 0xff));
 }
 fn devText(rdev: u64) []const u8 {
-    return std.fmt.allocPrint(scratch.allocator(), "{d}, {d}", .{ devMajor(rdev), devMinor(rdev) }) catch "";
+    return u.allocPrint(scratch.allocator(), "{d}, {d}", .{ devMajor(rdev), devMinor(rdev) }) catch "";
 }
 
 fn printLong(e: *const Ent, cw: *const Cols) void {
@@ -728,7 +728,7 @@ fn printEnts(ents: []Ent, total_line: bool) void {
             humanSize(blocks * 512, &o, if (opts.human == 'H') 1000 else 1024);
         } else {
             var tmp: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&tmp, "{d}", .{(blocks * 512 + opts.block_size - 1) / opts.block_size}) catch "";
+            const s = u.bufPrint(&tmp, "{d}", .{(blocks * 512 + opts.block_size - 1) / opts.block_size}) catch "";
             o.pushSlice(s);
         }
         emit("total ");

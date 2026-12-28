@@ -1348,11 +1348,11 @@ const Reader = struct {
         }
         if (self.end == self.buf.len) {
             if (self.start > 0 and self.start >= self.buf.len / 2) {
-                std.mem.copyForwards(u8, self.buf[0 .. self.end - self.start], self.buf[self.start..self.end]);
+                u.move(u8, self.buf[0 .. self.end - self.start], self.buf[self.start..self.end]);
                 self.end -= self.start;
                 self.start = 0;
             } else {
-                const ncap = if (self.buf.len == 0) 65536 else self.buf.len * 2;
+                const ncap = if (self.buf.len == 0) 65536 else self.buf.len *| 2;
                 const nb = A.alloc(u8, ncap) catch return false;
                 @memcpy(nb[0 .. self.end - self.start], self.buf[self.start..self.end]);
                 if (self.buf.len > 0) A.free(self.buf);
@@ -1493,7 +1493,7 @@ const Interp = struct {
         if (n == @trunc(n)) {
             if (@abs(n) < 1e18) {
                 const i: i64 = @intFromFloat(n);
-                return std.fmt.allocPrint(self.tmp(), "{d}", .{i}) catch @panic("oom");
+                return u.allocPrint(self.tmp(), "{d}", .{i}) catch @panic("oom");
             }
             return self.cformat("%.0f", n);
         }
@@ -1797,7 +1797,7 @@ const Interp = struct {
         }
         // regular expression separator
         var pat: []const u8 = fs;
-        if (para) pat = std.fmt.allocPrint(self.tmp(), "({s})|\n", .{fs}) catch @panic("oom");
+        if (para) pat = u.allocPrint(self.tmp(), "({s})|\n", .{fs}) catch @panic("oom");
         const rx = self.compileRx(pat, self.ignorecase) catch {
             out.push(s);
             return;
@@ -2502,10 +2502,10 @@ const Interp = struct {
             var spec = u.Vec(u8).init(self.tmp());
             spec.push('%');
             spec.pushSlice(flags.items);
-            if (width) |w| spec.pushSlice(std.fmt.allocPrint(self.tmp(), "{d}", .{w}) catch "");
+            if (width) |w| spec.pushSlice(u.allocPrint(self.tmp(), "{d}", .{w}) catch "");
             if (prec) |p| if (p >= 0) {
                 spec.push('.');
-                spec.pushSlice(std.fmt.allocPrint(self.tmp(), "{d}", .{p}) catch "");
+                spec.pushSlice(u.allocPrint(self.tmp(), "{d}", .{p}) catch "");
             };
             const nv = self.toNum(arg);
             var buf: [512]u8 = undefined;
@@ -2516,7 +2516,7 @@ const Interp = struct {
                         spec.items.len = 0;
                         spec.push('%');
                         spec.pushSlice(flags.items);
-                        if (width) |w| spec.pushSlice(std.fmt.allocPrint(self.tmp(), "{d}", .{w}) catch "");
+                        if (width) |w| spec.pushSlice(u.allocPrint(self.tmp(), "{d}", .{w}) catch "");
                         spec.push('.');
                         spec.push('0');
                         spec.push('f');
@@ -2717,7 +2717,7 @@ const Interp = struct {
             }
             const argv = self.globals[SLOT_ARGV].arr;
             var kbuf: [32]u8 = undefined;
-            const key = std.fmt.bufPrint(&kbuf, "{d}", .{self.argi}) catch "";
+            const key = u.bufPrint(&kbuf, "{d}", .{self.argi}) catch "";
             self.argi += 1;
             const entry = argv.map.get(key) orelse continue;
             const arg = self.toStr(entry);
@@ -2881,7 +2881,7 @@ const Interp = struct {
                     const sarr = try self.arrayOf(n.list[3]);
                     self.clearArray(sarr);
                     var kb: [24]u8 = undefined;
-                    for (seps.items, 0..) |sp, k| self.elemPtr(sarr, std.fmt.bufPrint(&kb, "{d}", .{k}) catch "").* = self.persist(Val.str(sp));
+                    for (seps.items, 0..) |sp, k| self.elemPtr(sarr, u.bufPrint(&kb, "{d}", .{k}) catch "").* = self.persist(Val.str(sp));
                 }
                 return r;
             },
@@ -3056,7 +3056,7 @@ const Interp = struct {
                     const st = c.pclose(o.fp);
                     result = statusOf(st);
                 } else result = @floatFromInt(c.fclose(o.fp));
-                std.mem.copyForwards(Out, self.outs.items[idx .. self.outs.items.len - 1], self.outs.items[idx + 1 ..]);
+                u.move(Out, self.outs.items[idx .. self.outs.items.len - 1], self.outs.items[idx + 1 ..]);
                 self.outs.items.len -= 1;
                 continue;
             }
@@ -3072,7 +3072,7 @@ const Interp = struct {
                 }
                 if (i.reader.buf.len > 0) A.free(i.reader.buf);
                 A.destroy(i.reader);
-                std.mem.copyForwards(In, self.ins.items[idx .. self.ins.items.len - 1], self.ins.items[idx + 1 ..]);
+                u.move(In, self.ins.items[idx .. self.ins.items.len - 1], self.ins.items[idx + 1 ..]);
                 self.ins.items.len -= 1;
                 continue;
             }
@@ -3140,7 +3140,7 @@ const Interp = struct {
         self.clearArray(arr);
         var kbuf: [24]u8 = undefined;
         for (pieces.items, 0..) |p, i| {
-            const key = std.fmt.bufPrint(&kbuf, "{d}", .{i + 1}) catch "";
+            const key = u.bufPrint(&kbuf, "{d}", .{i + 1}) catch "";
             const e = self.elemPtr(arr, key);
             e.* = self.persist(mkStrnum(p));
         }
@@ -3148,7 +3148,7 @@ const Interp = struct {
             const sarr = try self.arrayOf(n.list[3]);
             self.clearArray(sarr);
             for (seps.items, 0..) |p, i| {
-                const key = std.fmt.bufPrint(&kbuf, "{d}", .{i + 1}) catch "";
+                const key = u.bufPrint(&kbuf, "{d}", .{i + 1}) catch "";
                 self.elemPtr(sarr, key).* = self.persist(Val.str(p));
             }
         }
@@ -3326,11 +3326,11 @@ const Interp = struct {
                 for (pm[0..@min(10, rx.nsub + 1)], 0..) |m, i| {
                     if (m.rm_so < 0) continue;
                     const text = s[@intCast(m.rm_so)..@intCast(m.rm_eo)];
-                    const key = std.fmt.bufPrint(&kb, "{d}", .{i}) catch "";
+                    const key = u.bufPrint(&kb, "{d}", .{i}) catch "";
                     self.elemPtr(arr, key).* = self.persist(mkStrnum(text));
-                    const ks = std.fmt.bufPrint(&kb, "{d}{s}start", .{ i, self.subsep }) catch "";
+                    const ks = u.bufPrint(&kb, "{d}{s}start", .{ i, self.subsep }) catch "";
                     self.elemPtr(arr, ks).* = Val.num(@floatFromInt(self.charCount(s[0..@intCast(m.rm_so)]) + 1));
-                    const kl = std.fmt.bufPrint(&kb, "{d}{s}length", .{ i, self.subsep }) catch "";
+                    const kl = u.bufPrint(&kb, "{d}{s}length", .{ i, self.subsep }) catch "";
                     self.elemPtr(arr, kl).* = Val.num(@floatFromInt(self.charCount(text)));
                 }
             }
@@ -3379,7 +3379,7 @@ const Interp = struct {
         u.sort(Val, items, Ctx{ .it = self }, Ctx.less);
         var kb: [24]u8 = undefined;
         for (items, 0..) |v, i| {
-            const key = std.fmt.bufPrint(&kb, "{d}", .{i + 1}) catch "";
+            const key = u.bufPrint(&kb, "{d}", .{i + 1}) catch "";
             self.elemPtr(dst, key).* = v;
         }
         return Val.num(@floatFromInt(count));
@@ -3676,7 +3676,7 @@ pub fn run(args: []const []const u8) u8 {
     it.elemPtr(argv, "0").* = it.persist(Val.str("awk"));
     for (files, 0..) |f, k| {
         var kb: [24]u8 = undefined;
-        it.elemPtr(argv, std.fmt.bufPrint(&kb, "{d}", .{k + 1}) catch "").* = it.persist(mkStrnum(f));
+        it.elemPtr(argv, u.bufPrint(&kb, "{d}", .{k + 1}) catch "").* = it.persist(mkStrnum(f));
     }
     it.globals[SLOT_ARGC] = .{ .val = Val.num(@floatFromInt(files.len + 1)) };
     const env = A.create(Array) catch return 2;

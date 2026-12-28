@@ -126,7 +126,7 @@ fn guidStr(a: std.mem.Allocator, b: []const u8) []const u8 {
     const d1 = std.mem.readInt(u32, b[0..4], .little);
     const d2 = std.mem.readInt(u16, b[4..6], .little);
     const d3 = std.mem.readInt(u16, b[6..8], .little);
-    return std.fmt.allocPrint(a, "{X:0>8}-{X:0>4}-{X:0>4}-{X:0>2}{X:0>2}-{X:0>2}{X:0>2}{X:0>2}{X:0>2}{X:0>2}{X:0>2}", .{ d1, d2, d3, b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15] }) catch "";
+    return u.allocPrint(a, "{X:0>8}-{X:0>4}-{X:0>4}-{X:0>2}{X:0>2}-{X:0>2}{X:0>2}{X:0>2}{X:0>2}{X:0>2}{X:0>2}", .{ d1, d2, d3, b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15] }) catch "";
 }
 
 fn humanBytes(a: std.mem.Allocator, bytes: u64, decimals: u32, space: bool, long_suffix: bool) []const u8 {
@@ -141,10 +141,10 @@ fn humanBytes(a: std.mem.Allocator, bytes: u64, decimals: u32, space: bool, long
     }
     const sp: []const u8 = if (space) " " else "";
     const unit = if (long_suffix) units_l[idx] else units_s[idx];
-    if (idx == 0) return std.fmt.allocPrint(a, "{d}{s}{s}", .{ bytes, sp, unit }) catch "";
+    if (idx == 0) return u.allocPrint(a, "{d}{s}{s}", .{ bytes, sp, unit }) catch "";
     var txt: []const u8 = undefined;
     const v = fb / div;
-    if (decimals == 2) txt = std.fmt.allocPrint(a, "{d:.2}", .{v}) catch "" else txt = std.fmt.allocPrint(a, "{d:.1}", .{v}) catch "";
+    if (decimals == 2) txt = u.allocPrint(a, "{d:.2}", .{v}) catch "" else txt = u.allocPrint(a, "{d:.1}", .{v}) catch "";
     // strip trailing zeros
     if (std.mem.indexOfScalar(u8, txt, '.') != null) {
         var e = txt.len;
@@ -152,7 +152,7 @@ fn humanBytes(a: std.mem.Allocator, bytes: u64, decimals: u32, space: bool, long
         if (e > 0 and txt[e - 1] == '.') e -= 1;
         txt = txt[0..e];
     }
-    return std.fmt.allocPrint(a, "{s}{s}{s}", .{ txt, sp, unit }) catch "";
+    return u.allocPrint(a, "{s}{s}{s}", .{ txt, sp, unit }) catch "";
 }
 
 const Row = struct { dev: []const u8, boot: bool, start: u64, end: u64, sectors: u64, size: []const u8, id: u8, type_name: []const u8, chs_s: [3]u8 = .{ 0, 0, 0 }, chs_e: [3]u8 = .{ 0, 0, 0 }, attr: u8 = 0 };
@@ -161,13 +161,13 @@ fn chsText(a: std.mem.Allocator, b: [3]u8) []const u8 {
     const head = b[0];
     const sect = b[1] & 0x3f;
     const cyl = (@as(u32, b[1] & 0xc0) << 2) | b[2];
-    return std.fmt.allocPrint(a, "{d}/{d}/{d}", .{ cyl, head, sect }) catch "";
+    return u.allocPrint(a, "{d}/{d}/{d}", .{ cyl, head, sect }) catch "";
 }
 
 fn partDevName(a: std.mem.Allocator, disk: []const u8, n: usize) []const u8 {
     const last = disk[disk.len - 1];
-    if (std.ascii.isDigit(last)) return std.fmt.allocPrint(a, "{s}p{d}", .{ disk, n }) catch "";
-    return std.fmt.allocPrint(a, "{s}{d}", .{ disk, n }) catch "";
+    if (std.ascii.isDigit(last)) return u.allocPrint(a, "{s}p{d}", .{ disk, n }) catch "";
+    return u.allocPrint(a, "{s}{d}", .{ disk, n }) catch "";
 }
 
 fn readAt(fd: i32, off: u64, buf: []u8) bool {
@@ -182,7 +182,7 @@ var out_cols: u.Vec([]const u8) = undefined;
 var disks_shown: usize = 0;
 
 fn listDisk(a: std.mem.Allocator, path: []const u8, explicit: bool) bool {
-    const fd_rc = linux.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
+    const fd_rc = u.open(u.zstr(path), .{ .ACCMODE = .RDONLY }, 0);
     if (!u.ok(fd_rc)) {
         if (explicit) u.errf("fdisk: cannot open {s}: {s}\n", .{ path, if (u.errno(fd_rc) == .NOMEDIUM) "No medium found" else u.strerr(u.errno(fd_rc)) });
         return false;
@@ -190,7 +190,7 @@ fn listDisk(a: std.mem.Allocator, path: []const u8, explicit: bool) bool {
     const fd: i32 = @intCast(fd_rc);
     defer _ = linux.close(fd);
     var size: u64 = 0;
-    if (!u.ok(linux.ioctl(fd, 0x80081272, @intFromPtr(&size)))) {
+    if (!u.ok(linux.ioctl(fd, u.BLKGETSIZE64, @intFromPtr(&size)))) {
         if (u.statFd(fd)) |st| size = st.size;
     }
     var lss: c_int = 512;
@@ -214,7 +214,7 @@ fn listDisk(a: std.mem.Allocator, path: []const u8, explicit: bool) bool {
     if (disks_shown > 0) u.out("\n\n");
     disks_shown += 1;
     u.outf("Disk {s}: {s}, {d} bytes, {d} sectors\n", .{ path, humanBytes(a, size, 2, true, true), size, sectors });
-    const model_path = std.fmt.allocPrint(a, "/sys/block/{s}/device/model", .{name}) catch "";
+    const model_path = u.allocPrint(a, "/sys/block/{s}/device/model", .{name}) catch "";
     if (mnt.readFile(model_path)) |m| {
         const mm = std.mem.trimEnd(u8, m, "\n");
         if (mm.len > 0) u.outf("Disk model: {s}\n", .{mm});
@@ -364,7 +364,7 @@ fn listDisk(a: std.mem.Allocator, path: []const u8, explicit: bool) bool {
             const rr = rows.items[li - 1];
             const start_c = rr.start / cyl_unit + 1;
             const end_c = rr.end / cyl_unit + 1;
-            rc[ci] = if (std.mem.eql(u8, cn, "Device")) rr.dev else if (std.mem.eql(u8, cn, "Boot")) (if (rr.boot) "*" else "") else if (std.mem.eql(u8, cn, "Start")) num(a, if (cyl_mode) start_c else rr.start) else if (std.mem.eql(u8, cn, "End")) num(a, if (cyl_mode) end_c else rr.end) else if (std.mem.eql(u8, cn, "Sectors")) num(a, rr.sectors) else if (std.mem.eql(u8, cn, "Cylinders")) num(a, end_c - start_c + 1) else if (std.mem.eql(u8, cn, "Size")) rr.size else if (std.mem.eql(u8, cn, "Id")) (std.fmt.allocPrint(a, "{x}", .{rr.id}) catch "") else if (std.mem.eql(u8, cn, "Start-C/H/S")) chsText(a, rr.chs_s) else if (std.mem.eql(u8, cn, "End-C/H/S")) chsText(a, rr.chs_e) else if (std.mem.eql(u8, cn, "Attrs")) (if (rr.attr != 0) (std.fmt.allocPrint(a, "{x}", .{rr.attr}) catch "") else "") else rr.type_name;
+            rc[ci] = if (std.mem.eql(u8, cn, "Device")) rr.dev else if (std.mem.eql(u8, cn, "Boot")) (if (rr.boot) "*" else "") else if (std.mem.eql(u8, cn, "Start")) num(a, if (cyl_mode) start_c else rr.start) else if (std.mem.eql(u8, cn, "End")) num(a, if (cyl_mode) end_c else rr.end) else if (std.mem.eql(u8, cn, "Sectors")) num(a, rr.sectors) else if (std.mem.eql(u8, cn, "Cylinders")) num(a, end_c - start_c + 1) else if (std.mem.eql(u8, cn, "Size")) rr.size else if (std.mem.eql(u8, cn, "Id")) (u.allocPrint(a, "{x}", .{rr.id}) catch "") else if (std.mem.eql(u8, cn, "Start-C/H/S")) chsText(a, rr.chs_s) else if (std.mem.eql(u8, cn, "End-C/H/S")) chsText(a, rr.chs_e) else if (std.mem.eql(u8, cn, "Attrs")) (if (rr.attr != 0) (u.allocPrint(a, "{x}", .{rr.attr}) catch "") else "") else rr.type_name;
         }
         row.* = rc;
     }
@@ -399,7 +399,7 @@ fn listDisk(a: std.mem.Allocator, path: []const u8, explicit: bool) bool {
     if (!in_order) o.pushSlice("\nPartition table entries are not in disk order.\n");
     if (pss > ls) {
         for (rows.items, 0..) |r, ix| {
-            if (r.start * ls % pss != 0) o.pushSlice(std.fmt.allocPrint(a, "\nPartition {d} does not start on physical sector boundary.\n", .{ix + 1}) catch "");
+            if (r.start * ls % pss != 0) o.pushSlice(u.allocPrint(a, "\nPartition {d} does not start on physical sector boundary.\n", .{ix + 1}) catch "");
         }
     }
     u.out(o.items);
@@ -407,7 +407,7 @@ fn listDisk(a: std.mem.Allocator, path: []const u8, explicit: bool) bool {
 }
 
 fn num(a: std.mem.Allocator, n: u64) []const u8 {
-    return std.fmt.allocPrint(a, "{d}", .{n}) catch "";
+    return u.allocPrint(a, "{d}", .{n}) catch "";
 }
 
 fn padL(a: std.mem.Allocator, s: []const u8, w: usize) []const u8 {
@@ -492,7 +492,7 @@ pub fn fdisk(args: []const []const u8) u8 {
     if (getsz) {
         var rc: u8 = 0;
         for (p.operands.items) |d| {
-            const fd_rc = linux.open(u.zstr(d), .{ .ACCMODE = .RDONLY }, 0);
+            const fd_rc = u.open(u.zstr(d), .{ .ACCMODE = .RDONLY }, 0);
             if (!u.ok(fd_rc)) {
                 u.errf("fdisk: cannot open {s}: {s}\n", .{ d, u.strerr(u.errno(fd_rc)) });
                 rc = 1;
@@ -501,7 +501,7 @@ pub fn fdisk(args: []const []const u8) u8 {
             const fd: i32 = @intCast(fd_rc);
             defer _ = linux.close(fd);
             var size: u64 = 0;
-            if (!u.ok(linux.ioctl(fd, 0x80081272, @intFromPtr(&size)))) {
+            if (!u.ok(linux.ioctl(fd, u.BLKGETSIZE64, @intFromPtr(&size)))) {
                 if (u.statFd(fd)) |st| size = st.size;
             }
             u.outf("{d}\n", .{size / 1024});
@@ -534,9 +534,9 @@ pub fn fdisk(args: []const []const u8) u8 {
         const blocks = it.next() orelse continue;
         const nm = it.next() orelse continue;
         if (blocks.len == 0 or std.mem.eql(u8, blocks, "0")) continue;
-        const sp = std.fmt.allocPrint(a, "/sys/block/{s}", .{nm}) catch continue;
+        const sp = u.allocPrint(a, "/sys/block/{s}", .{nm}) catch continue;
         if (u.stat(sp, true) == null) continue; // a partition, not a disk
-        _ = listDisk(a, std.fmt.allocPrint(a, "/dev/{s}", .{nm}) catch continue, false);
+        _ = listDisk(a, u.allocPrint(a, "/dev/{s}", .{nm}) catch continue, false);
     }
     return 0;
 }

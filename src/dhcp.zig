@@ -213,12 +213,12 @@ fn runScript(script: []const u8, action: []const u8, iface: []const u8, lease: ?
         u.setEnv("ip", fmt4(l.ip));
         u.setEnv("siaddr", fmt4(m.siaddr));
         u.setEnv("serverid", fmt4(l.server));
-        u.setEnv("lease", std.fmt.allocPrint(u.alloc, "{d}", .{l.secs}) catch "");
-        u.setEnv("opt53", std.fmt.allocPrint(u.alloc, "{d}", .{m.msgType()}) catch "");
+        u.setEnv("lease", u.allocPrint(u.alloc, "{d}", .{l.secs}) catch "");
+        u.setEnv("opt53", u.allocPrint(u.alloc, "{d}", .{m.msgType()}) catch "");
         if (m.get(1)) |sn| if (sn.len == 4) {
             u.setEnv("subnet", fmt4(sn[0..4].*));
             const mask = std.mem.readInt(u32, sn[0..4], .big);
-            u.setEnv("mask", std.fmt.allocPrint(u.alloc, "{d}", .{@popCount(mask)}) catch "");
+            u.setEnv("mask", u.allocPrint(u.alloc, "{d}", .{@popCount(mask)}) catch "");
             const ipn = std.mem.readInt(u32, &l.ip, .big);
             var bc: [4]u8 = undefined;
             std.mem.writeInt(u32, &bc, (ipn & mask) | ~mask, .big);
@@ -237,8 +237,8 @@ fn runScript(script: []const u8, action: []const u8, iface: []const u8, lease: ?
         };
         const strs = [_]struct { code: u8, name: []const u8 }{ .{ .code = 12, .name = "hostname" }, .{ .code = 15, .name = "domain" }, .{ .code = 40, .name = "nisdomain" }, .{ .code = 56, .name = "message" } };
         for (strs) |si| if (m.get(si.code)) |d| u.setEnv(si.name, std.mem.trimEnd(u8, d, "\x00"));
-        if (m.get(26)) |d| if (d.len == 2) u.setEnv("mtu", std.fmt.allocPrint(u.alloc, "{d}", .{std.mem.readInt(u16, d[0..2], .big)}) catch "");
-        if (m.get(2)) |d| if (d.len == 4) u.setEnv("timezone", std.fmt.allocPrint(u.alloc, "{d}", .{std.mem.readInt(i32, d[0..4], .big)}) catch "");
+        if (m.get(26)) |d| if (d.len == 2) u.setEnv("mtu", u.allocPrint(u.alloc, "{d}", .{std.mem.readInt(u16, d[0..2], .big)}) catch "");
+        if (m.get(2)) |d| if (d.len == 4) u.setEnv("timezone", u.allocPrint(u.alloc, "{d}", .{std.mem.readInt(i32, d[0..4], .big)}) catch "");
     }
     var av = [_]?[*:0]const u8{ u.zstr(script).ptr, u.zstr(action).ptr, null };
     _ = linux.execve(u.zstr(script).ptr, @ptrCast(&av), u.envp(&.{}));
@@ -311,8 +311,8 @@ pub fn udhcpc(args: []const []const u8) u8 {
     if (!ifIoctl(cfd, 0x8927, iface, &ifr)) return 1;
     const mac: [6]u8 = ifr.data[2..8].*;
     if (pidfile) |pf| {
-        const body = std.fmt.allocPrint(u.alloc, "{d}\n", .{linux.getpid()}) catch "";
-        const rc = linux.open(u.zstr(pf), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        const body = u.allocPrint(u.alloc, "{d}\n", .{linux.getpid()}) catch "";
+        const rc = u.open(u.zstr(pf), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
         if (u.ok(rc)) {
             _ = linux.write(@intCast(rc), body.ptr, body.len);
             _ = linux.close(@intCast(rc));
@@ -695,7 +695,7 @@ fn saveLeases(path: []const u8, leases: []const LeaseRec) void {
         o.pushSlice(&l.host);
         o.pushSlice(&[_]u8{ 0, 0 });
     }
-    const rc = linux.open(u.zstr(path), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const rc = u.open(u.zstr(path), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     if (!u.ok(rc)) return;
     _ = linux.write(@intCast(rc), o.items.ptr, o.items.len);
     _ = linux.close(@intCast(rc));
@@ -749,8 +749,8 @@ pub fn udhcpd(args: []const []const u8) u8 {
         _ = linux.setsid();
     }
     {
-        const body = std.fmt.allocPrint(u.alloc, "{d}\n", .{linux.getpid()}) catch "";
-        const rc = linux.open(u.zstr(cfg.pidfile), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        const body = u.allocPrint(u.alloc, "{d}\n", .{linux.getpid()}) catch "";
+        const rc = u.open(u.zstr(cfg.pidfile), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
         if (u.ok(rc)) {
             _ = linux.write(@intCast(rc), body.ptr, body.len);
             _ = linux.close(@intCast(rc));
@@ -892,7 +892,7 @@ pub fn udhcpd(args: []const []const u8) u8 {
 }
 
 fn leaseRemove(v: *u.Vec(LeaseRec), i: usize) void {
-    std.mem.copyForwards(LeaseRec, v.items[i .. v.items.len - 1], v.items[i + 1 ..]);
+    u.move(LeaseRec, v.items[i .. v.items.len - 1], v.items[i + 1 ..]);
     v.items.len -= 1;
 }
 
@@ -970,7 +970,7 @@ pub fn dumpleases(args: []const []const u8) u8 {
         const ip = d[off + 4 ..][0..4].*;
         const host = std.mem.sliceTo(d[off + 14 ..][0..20], 0);
         var line = u.Vec(u8).init(u.alloc);
-        line.pushSlice(std.fmt.allocPrint(u.alloc, "{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2} {s: <15} {s: <20} ", .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], fmt4(ip), host }) catch "");
+        line.pushSlice(u.allocPrint(u.alloc, "{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2} {s: <15} {s: <20} ", .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], fmt4(ip), host }) catch "");
         if (absolute) {
             const when = written + rem;
             line.pushSlice(ctimeStr(when));
@@ -978,8 +978,8 @@ pub fn dumpleases(args: []const []const u8) u8 {
             const left = rem - (u.nowSecs() - written);
             if (left <= 0) line.pushSlice("expired") else {
                 const dd = @divTrunc(left, 86400);
-                if (dd > 0) line.pushSlice(std.fmt.allocPrint(u.alloc, "{d} days ", .{dd}) catch "");
-                line.pushSlice(std.fmt.allocPrint(u.alloc, "{d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u64, @intCast(@divTrunc(@mod(left, 86400), 3600))), @as(u64, @intCast(@divTrunc(@mod(left, 3600), 60))), @as(u64, @intCast(@mod(left, 60))) }) catch "");
+                if (dd > 0) line.pushSlice(u.allocPrint(u.alloc, "{d} days ", .{dd}) catch "");
+                line.pushSlice(u.allocPrint(u.alloc, "{d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u64, @intCast(@divTrunc(@mod(left, 86400), 3600))), @as(u64, @intCast(@divTrunc(@mod(left, 3600), 60))), @as(u64, @intCast(@mod(left, 60))) }) catch "");
             }
         }
         line.push('\n');
