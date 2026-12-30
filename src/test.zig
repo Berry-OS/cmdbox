@@ -10,9 +10,15 @@ fn access(path: []const u8, mode: u32) bool {
     defer z.deinit();
     return u.ok(linux.access(z.set(path), mode));
 }
-var bad_int: []const u8 = "";
+/// -v, -o and -R ask the shell, when this runs in one.
+pub var shell_test: ?*const fn (op: u8, arg: []const u8) bool = null;
+pub var bad_int: []const u8 = "";
+/// zsh writes its own messages.
+pub var quiet = false;
 pub fn run(args: []const []const u8) u8 {
+    bad_int = "";
     const result = evaluate(args) catch |err| {
+        if (quiet) return 2;
         if (err == error.Integer) u.errf("test: invalid integer '{s}'\n", .{bad_int}) else u.errf("test: invalid expression\n", .{});
         return 2;
     };
@@ -99,10 +105,11 @@ fn unary(op: []const u8, value: []const u8) !bool {
         var buf: [64]u8 = undefined;
         return u.ok(linux.ioctl(fd, 0x5401, @intFromPtr(&buf)));
     }
+    if (op[1] == 'v' or op[1] == 'o' or op[1] == 'R') if (shell_test) |f| return f(op[1], value);
     if (same(op, "-r")) return access(value, 4);
     if (same(op, "-w")) return access(value, 2);
     if (same(op, "-x")) return access(value, 1);
-    if (std.mem.indexOf(u8, "abcdefghGkLOpSsu", op[1..]) == null) return error.Syntax;
+    if (std.mem.indexOf(u8, "abcdefghGkLNOpSsu", op[1..]) == null) return error.Syntax;
     const st = u.stat(value, !same(op, "-L") and !same(op, "-h")) orelse return false;
     const typ = st.mode & linux.S.IFMT;
     return switch (op[1]) {
@@ -120,6 +127,7 @@ fn unary(op: []const u8, value: []const u8) !bool {
         'O' => st.uid == linux.geteuid(),
         'G' => st.gid == linux.getegid(),
         's' => st.size > 0,
+        'N' => st.mtime > st.atime or st.mtime == st.atime and st.mtime_nsec > st.atime_nsec,
         else => error.Syntax,
     };
 }

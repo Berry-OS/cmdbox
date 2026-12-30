@@ -1,9 +1,10 @@
 """Job control through a pseudo terminal: &, jobs, fg, bg, kill %n, Ctrl-Z, wait %n, disown.
-usage: jobctl_compat.py <cmdbox>   (fixed expectations modelled on bash output)"""
+usage: jobctl_compat.py <cmdbox> [sh|bash]   (fixed expectations modelled on bash output)"""
 import os, pty, re, select, sys, time
 from pathlib import Path
 
 binary = str(Path(sys.argv[1]).resolve())
+applet = sys.argv[2] if len(sys.argv) > 2 else 'sh'
 PROMPT = 'PROMPT> '
 fails = []
 
@@ -14,7 +15,7 @@ class Sh:
         if pid == 0:
             os.environ['PS1'] = PROMPT
             os.environ['TERM'] = 'dumb'
-            os.execv(binary, [binary, 'sh', '-i'])
+            os.execv(binary, [binary, applet, *(['--norc'] if applet == 'bash' else []), '-i'])
         self.pid, self.fd = pid, fd
         self.buf = ''
         self.expect(PROMPT)

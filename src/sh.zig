@@ -6,29 +6,38 @@ const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
 const P = @import("sh_parse.zig");
+const Print = @import("sh_print.zig");
+const B = @import("sh_bash.zig");
+const Z = @import("sh_zsh.zig");
+const G = @import("sh_glob.zig");
+const C = @import("sh_zcmd.zig");
+const test_applet = @import("test.zig");
 const regex = @import("regex.zig");
 const lc = @cImport(@cInclude("locale.h"));
 const wc = @cImport(@cInclude("wctype.h"));
 const c = @cImport({
+    @cInclude("stdlib.h");
+    @cDefine("_GNU_SOURCE", "1");
     @cInclude("fnmatch.h");
     @cInclude("pwd.h");
     @cInclude("unistd.h");
     @cInclude("sys/resource.h");
+    @cInclude("sys/times.h");
 });
 
 const A = u.alloc;
-const Node = P.Node;
+pub const Node = P.Node;
 
-const ShErr = error{ Abort, OutOfMemory };
+pub const ShErr = error{ Abort, OutOfMemory };
 
 // ===================== state =====================
-const Arr = struct {
+pub const Arr = struct {
     assoc: bool = false,
     keys: u.Vec([]const u8),
     vals: u.Vec([]const u8),
     table: []u32 = &.{}, // see arrSlot(); only for bigger associative arrays
 };
-const Var = struct {
+pub const Var = struct {
     val: []const u8,
     exported: bool = false,
     readonly: bool = false,
@@ -37,9 +46,36 @@ const Var = struct {
     upper: bool = false,
     lower: bool = false,
     nameref: bool = false,
+    // of zsh
+    float: u8 = 0, // 'E' or 'F'
+    digits: u8 = 0, // of a float, or the base of an integer
+    justify: u8 = 0, // 'L', 'R' or 'Z'
+    width: u16 = 0,
+    unique: bool = false,
+    local: bool = false,
+
+    fn shaped(v: Var) bool {
+        return v.integer or v.upper or v.lower or v.float != 0 or v.width != 0;
+    }
 };
 
-fn resolveRef(name: []const u8) []const u8 {
+/// Names of zsh for the same parameter.
+fn sameParameter(name: []const u8) []const u8 {
+    if (name.len < 4) return name;
+    if (name[0] == 'P' and std.mem.startsWith(u8, name, "PROMPT")) {
+        if (name.len == 6) return "PS1";
+        if (name.len == 7) return switch (name[6]) {
+            '2' => "PS2",
+            '3' => "PS3",
+            '4' => "PS4",
+            else => name,
+        };
+    } else if (std.mem.eql(u8, name, "prompt")) return "PS1" else if (std.mem.eql(u8, name, "RPS1")) return "RPROMPT";
+    return name;
+}
+
+pub fn resolveRef(name: []const u8) []const u8 {
+    if (zsh_mode) return sameParameter(name);
     var cur = name;
     var n: usize = 0;
     while (n < 8) : (n += 1) {
@@ -49,43 +85,171 @@ fn resolveRef(name: []const u8) []const u8 {
     }
     return cur;
 }
-var vars: std.StringHashMapUnmanaged(Var) = .{};
-var funcs: std.StringHashMapUnmanaged(*Node) = .{};
-var aliases: std.StringHashMapUnmanaged([]const u8) = .{};
+pub var vars: std.StringHashMapUnmanaged(Var) = .{};
+pub var funcs: std.StringHashMapUnmanaged(*Node) = .{};
+pub var func_source: std.StringHashMapUnmanaged([]const u8) = .{}; // the files they come from
+var func_exported: std.StringHashMapUnmanaged(void) = .{};
+pub var aliases: std.StringHashMapUnmanaged([]const u8) = .{};
 
-var pos_args: u.Vec([]const u8) = undefined;
-var arg0: []const u8 = "sh";
-var last_status: u8 = 0;
+/// Run as `bash`: its messages, startup files, variables and defaults.
+pub var bash_mode = false;
+/// Run as `zsh`; its own parts are in the sh_z*.zig files and sh_glob.zig.
+pub var zsh_mode = false;
+pub var script_name: []const u8 = "zsh"; // for messages and %N
+/// POSIX behaviour (always for `sh`, with `set -o posix` for `bash`): some errors end the shell,
+/// assignments before special builtins stay, aliases work in scripts.
+pub var posix = true;
+
+/// A function call or a sourced file, or the script itself at the bottom.
+const Frame = struct { name: []const u8, source: []const u8, line: u32, first: u32 = 0, zero: ?[]const u8 = null }; // first: the line where it begins
+pub var frames = u.Vec(Frame).init(A);
+pub var cur_source: []const u8 = "";
+var run_depth: u32 = 0; // nested runText(): eval, traps, command substitutions
+var last_arg: []const u8 = "";
+var cur_cmd: ?*Node = null; // for $BASH_COMMAND
+var cur_cmd_text: []const u8 = "";
+pub var subshell_level: u32 = 0;
+
+fn messagePrefix() []const u8 {
+    const S = struct {
+        var buf: [600]u8 = undefined;
+    };
+    if (!bash_mode) return "sh: ";
+    const name = if (cur_source.len > 0) cur_source else if (cmd_mode) arg0 else "bash";
+    const short = name[0..@min(name.len, 500)];
+    return if (interactive and cur_source.len == 0) "bash: " else u.bufPrint(&S.buf, "{s}: line {d}: ", .{ short, @max(cur_line, 1) }) catch "bash: ";
+}
+/// f:cd:3: - where a message of zsh comes from; `builtin` may be empty.
+fn zshPrefix(buf: []u8, builtin: []const u8) []const u8 {
+    var name = script_name;
+    var line = cur_line;
+    if (frames.items.len > 0) {
+        const f = frames.items[frames.items.len - 1];
+        if (std.mem.eql(u8, f.name, "source")) name = f.source else if (!std.mem.eql(u8, f.name, "main")) {
+            name = f.name;
+            line -|= f.first;
+        }
+    }
+    const top = interactive and frames.items.len == 0;
+    var w = u.Vec(u8).init(A);
+    defer w.deinit();
+    w.pushSlice(name[0..@min(name.len, 400)]);
+    w.push(':');
+    if (builtin.len > 0) {
+        w.pushSlice(builtin[0..@min(builtin.len, 60)]);
+        w.push(':');
+    }
+    if (line > 0 and !top) {
+        u.putUint(&w, line, 10, 0, '0');
+        w.push(':');
+    }
+    w.push(' ');
+    @memcpy(buf[0..w.items.len], w.items);
+    return buf[0..w.items.len];
+}
+/// A message of a builtin command of zsh.
+pub fn warnFrom(name: []const u8, comptime fmt: []const u8, args: anytype) void {
+    var buf: [600]u8 = undefined;
+    u.errf("{s}" ++ fmt ++ "\n", .{zshPrefix(&buf, name)} ++ args);
+}
+/// What the kernel says, as zsh writes it.
+pub fn lowerErr(e: linux.E) []const u8 {
+    const T = struct {
+        var buf: [100]u8 = undefined;
+    };
+    const t = u.strerr(e);
+    const n = @min(t.len, T.buf.len);
+    @memcpy(T.buf[0..n], t[0..n]);
+    if (n > 0) T.buf[0] = std.ascii.toLower(T.buf[0]);
+    return T.buf[0..n];
+}
+
+/// A message of the shell itself on stderr.
+pub fn serr(comptime fmt: []const u8, args: anytype) void {
+    if (zsh_mode) return warnFrom("", fmt, args);
+    u.errf("{s}" ++ fmt ++ "\n", .{messagePrefix()} ++ args);
+}
+
+pub var pos_args: u.Vec([]const u8) = undefined;
+pub var arg0: []const u8 = "sh";
+pub var last_status: u8 = 0;
 var shell_pid: i32 = 0;
 var last_bg: i32 = 0;
-var cur_line: u32 = 0;
-var interactive = false;
+pub var cur_line: u32 = 0;
+pub var interactive = false;
 var in_subshell = false;
-var func_depth: u32 = 0;
+pub var func_depth: u32 = 0;
 var loop_depth: u32 = 0;
 var noerr: u32 = 0;
-var rand_state: u32 = 12345;
-var optind_pos: usize = 0;
+var rand_state: u32 = 0;
+var rand_last: u32 = 0;
+pub var optind_pos: usize = 0;
 
 // options
-var opt_e = false;
+pub var opt_e = false;
 var opt_E = false;
 var trap_err_depth: u32 = 0; // func_depth where the ERR trap was set
-var opt_u = false;
-var opt_f = false;
-var opt_x = false;
-var opt_v = false;
-var opt_n = false;
-var opt_C = false;
-var opt_a = false;
-var opt_pipefail = false;
-var opt_B = true; // brace expansion
-var pipestatus: [64]u8 = @splat(0);
-var pipestatus_n: usize = 1;
-var start_time: i64 = 0;
+pub var opt_u = false;
+pub var opt_f = false;
+pub var opt_x = false;
+pub var opt_v = false;
+pub var opt_n = false;
+pub var opt_C = false;
+pub var opt_a = false;
+pub var opt_pipefail = false;
+pub var opt_B = true; // brace expansion
+var opt_T = false; // functions inherit the DEBUG and RETURN traps
+var opt_h = true;
+var opt_P = false;
+var opt_k = false;
+pub var opt_m = false;
+var opt_b = false;
+var opt_t = false;
+var opt_priv = false;
+pub var opt_H = false; // history expansion with !
+pub var opt_history = false;
+var opt_emacs = false;
+var opt_vi = false;
+pub var opt_ignoreeof = false;
+var opt_comments = true;
+var opt_nolog = false;
+
+const SetOpt = struct { name: []const u8, ch: u8, on: *bool };
+pub const set_opts = [_]SetOpt{
+    .{ .name = "allexport", .ch = 'a', .on = &opt_a },
+    .{ .name = "braceexpand", .ch = 'B', .on = &opt_B },
+    .{ .name = "emacs", .ch = 0, .on = &opt_emacs },
+    .{ .name = "errexit", .ch = 'e', .on = &opt_e },
+    .{ .name = "errtrace", .ch = 'E', .on = &opt_E },
+    .{ .name = "functrace", .ch = 'T', .on = &opt_T },
+    .{ .name = "hashall", .ch = 'h', .on = &opt_h },
+    .{ .name = "histexpand", .ch = 'H', .on = &opt_H },
+    .{ .name = "history", .ch = 0, .on = &opt_history },
+    .{ .name = "ignoreeof", .ch = 0, .on = &opt_ignoreeof },
+    .{ .name = "interactive-comments", .ch = 0, .on = &opt_comments },
+    .{ .name = "keyword", .ch = 'k', .on = &opt_k },
+    .{ .name = "monitor", .ch = 'm', .on = &opt_m },
+    .{ .name = "noclobber", .ch = 'C', .on = &opt_C },
+    .{ .name = "noexec", .ch = 'n', .on = &opt_n },
+    .{ .name = "noglob", .ch = 'f', .on = &opt_f },
+    .{ .name = "nolog", .ch = 0, .on = &opt_nolog },
+    .{ .name = "notify", .ch = 'b', .on = &opt_b },
+    .{ .name = "nounset", .ch = 'u', .on = &opt_u },
+    .{ .name = "onecmd", .ch = 't', .on = &opt_t },
+    .{ .name = "physical", .ch = 'P', .on = &opt_P },
+    .{ .name = "pipefail", .ch = 0, .on = &opt_pipefail },
+    .{ .name = "posix", .ch = 0, .on = &posix },
+    .{ .name = "privileged", .ch = 'p', .on = &opt_priv },
+    .{ .name = "verbose", .ch = 'v', .on = &opt_v },
+    .{ .name = "vi", .ch = 0, .on = &opt_vi },
+    .{ .name = "xtrace", .ch = 'x', .on = &opt_x },
+};
+pub var pipestatus: [64]u8 = @splat(0);
+pub var pipestatus_n: usize = 1;
+pub var start_time: i64 = 0;
 
 const Flow = enum { none, break_, continue_, return_, exit_, discard }; // discard: see fatal()
-var flow: Flow = .none;
+pub var flow: Flow = .none;
 var flow_n: u32 = 0;
 
 // traps
@@ -93,6 +257,8 @@ var trap_cmd: [65]?[]const u8 = @splat(null);
 var trap_ign: [65]bool = @splat(false);
 var trap_exit: ?[]const u8 = null;
 var trap_err: ?[]const u8 = null;
+var trap_debug: ?[]const u8 = null;
+var trap_debug_depth: usize = 0; // frames.items.len where it was set
 var pending_sigs: u64 = 0;
 var running_trap = false;
 
@@ -108,7 +274,7 @@ const Job = struct {
     stopsig: u8 = 20,
     notified: bool = false,
 };
-var jobs = u.Vec(Job).init(A);
+pub var jobs = u.Vec(Job).init(A);
 
 fn sigHandler(sig: linux.SIG) callconv(.c) void {
     const n: u32 = @intFromEnum(sig);
@@ -140,7 +306,7 @@ fn copyVar(v: ?Var) ?Var {
 
 // Ownership: a variable owns its value, or its array (then `val` aliases element 0); the
 // variable table owns its keys, pos_args its strings. All of it comes from A.
-fn own(text: []const u8) []const u8 {
+pub fn own(text: []const u8) []const u8 {
     return A.dupe(u8, text) catch @panic("oom");
 }
 fn freeArr(ar: *Arr) void {
@@ -155,12 +321,12 @@ fn freeVar(v: Var) void {
     if (v.arr) |ar| freeArr(ar) else A.free(v.val);
 }
 /// Replace whatever `v` holds by the array `ar`.
-fn setArr(v: *Var, ar: *Arr) void {
+pub fn setArr(v: *Var, ar: *Arr) void {
     freeVar(v.*);
     v.arr = ar;
     arrSync(v);
 }
-fn dropVar(name: []const u8) void {
+pub fn dropVar(name: []const u8) void {
     const e = vars.fetchRemove(name);
     u.unsetVar(name);
     if (e) |kv| {
@@ -170,6 +336,11 @@ fn dropVar(name: []const u8) void {
 }
 /// Put back what copyVar() saved.
 fn restoreVar(name: []const u8, old: ?Var) void {
+    defer if (zsh_mode and old != null) {
+        var arena = takeArena();
+        defer giveArena(&arena);
+        Z.changed(arena.allocator(), name);
+    };
     const v = old orelse return dropVar(name);
     if (vars.getPtr(name)) |p| {
         freeVar(p.*);
@@ -177,19 +348,19 @@ fn restoreVar(name: []const u8, old: ?Var) void {
     } else vars.put(A, own(name), v) catch @panic("oom");
 }
 
-fn ownArgs(args: []const []const u8) u.Vec([]const u8) {
+pub fn ownArgs(args: []const []const u8) u.Vec([]const u8) {
     var list = u.Vec([]const u8).init(A);
     for (args) |x| list.push(own(x));
     return list;
 }
 /// Takes over `list`; the previous parameters are freed.
-fn setArgs(list: u.Vec([]const u8)) void {
+pub fn setArgs(list: u.Vec([]const u8)) void {
     for (pos_args.items) |x| A.free(x);
     pos_args.deinit();
     pos_args = list;
 }
 
-fn newArr(assoc: bool) *Arr {
+pub fn newArr(assoc: bool) *Arr {
     const p = A.create(Arr) catch @panic("oom");
     p.* = .{ .assoc = assoc, .keys = u.Vec([]const u8).init(A), .vals = u.Vec([]const u8).init(A) };
     return p;
@@ -234,7 +405,7 @@ fn arrRehash(ar: *Arr, size: usize) void {
     for (ar.keys.items, 1..) |k, at| arrSlot(ar, k).* = @intCast(at);
 }
 
-fn arrFind(ar: *const Arr, key: []const u8) ?usize {
+pub fn arrFind(ar: *const Arr, key: []const u8) ?usize {
     if (ar.table.len > 0) {
         const at = arrSlot(ar, key).*;
         return if (at == 0) null else at - 1;
@@ -247,7 +418,7 @@ fn arrFind(ar: *const Arr, key: []const u8) ?usize {
     return null;
 }
 
-fn arrPut(ar: *Arr, key: []const u8, val: []const u8) void {
+pub fn arrPut(ar: *Arr, key: []const u8, val: []const u8) void {
     const v = own(val);
     if (arrFind(ar, key)) |i| {
         A.free(ar.vals.items[i]);
@@ -267,7 +438,7 @@ fn arrPut(ar: *Arr, key: []const u8, val: []const u8) void {
     if (2 * (n + 1) > ar.table.len) arrRehash(ar, @max(64, 2 * ar.table.len)) else arrSlot(ar, key).* = @intCast(n + 1);
 }
 
-fn arrDel(ar: *Arr, key: []const u8) void {
+pub fn arrDel(ar: *Arr, key: []const u8) void {
     const i = arrFind(ar, key) orelse return;
     A.free(ar.keys.items[i]);
     A.free(ar.vals.items[i]);
@@ -285,13 +456,13 @@ fn arrNext(ar: *const Arr) i64 {
     return m + 1;
 }
 
-fn arrSync(v: *Var) void {
+pub fn arrSync(v: *Var) void {
     if (v.arr) |ar| v.val = if (arrFind(ar, "0")) |i| ar.vals.items[i] else "";
 }
 
-fn caseAttr(a: std.mem.Allocator, v: Var, val: []const u8) []const u8 {
+pub fn caseAttr(a: std.mem.Allocator, v: Var, val: []const u8) []const u8 {
     var out = val;
-    if (v.integer) out = fmtU(a, arithText(a, val) orelse 0);
+    if (zsh_mode) out = Z.shaped(a, v, val) else if (v.integer) out = fmtU(a, arithText(a, val) orelse 0);
     if (v.upper or v.lower) {
         const b = a.dupe(u8, out) catch return out;
         for (b) |*ch| ch.* = if (v.upper) std.ascii.toUpper(ch.*) else std.ascii.toLower(ch.*);
@@ -300,7 +471,7 @@ fn caseAttr(a: std.mem.Allocator, v: Var, val: []const u8) []const u8 {
     return out;
 }
 
-fn getOrCreateVar(name: []const u8) ?*Var {
+pub fn getOrCreateVar(name: []const u8) ?*Var {
     if (vars.getPtr(name)) |p| return p;
     const key = A.dupe(u8, name) catch return null;
     vars.put(A, key, .{ .val = "" }) catch return null;
@@ -316,7 +487,7 @@ fn subKey(a: std.mem.Allocator, ar: ?*const Arr, sub: []const u8) ?[]const u8 {
     if (n < 0) {
         n += if (ar) |x| arrNext(x) else 1;
         if (n < 0) {
-            u.errf("sh: {s}: bad array subscript\n", .{sub});
+            serr("{s}: bad array subscript", .{sub});
             return null;
         }
     }
@@ -325,14 +496,10 @@ fn subKey(a: std.mem.Allocator, ar: ?*const Arr, sub: []const u8) ?[]const u8 {
 
 fn lookupElem(a: std.mem.Allocator, name0: []const u8, sub: []const u8) ?[]const u8 {
     const name = resolveRef(name0);
-    if (std.mem.eql(u8, name, "FUNCNAME")) {
-        const n = arithText(a, sub) orelse return null;
-        if (n < 0 or @as(usize, @intCast(n)) >= func_names.items.len) return null;
-        return func_names.items[func_names.items.len - 1 - @as(usize, @intCast(n))];
-    }
-    if (std.mem.eql(u8, name, "PIPESTATUS")) {
-        const n = arithText(a, sub) orelse return null;
-        return if (n >= 0 and @as(usize, @intCast(n)) < pipestatus_n) fmtU(a, pipestatus[@intCast(n)]) else null;
+    if (dynArray(a, name)) |vals| {
+        var n = arithText(a, sub) orelse return null;
+        if (n < 0) n += @intCast(vals.len);
+        return if (n >= 0 and n < vals.len) vals[@intCast(n)] else null;
     }
     const v = vars.get(name) orelse return null;
     if (v.arr) |ar| {
@@ -343,16 +510,79 @@ fn lookupElem(a: std.mem.Allocator, name0: []const u8, sub: []const u8) ?[]const
     return if (n == 0) v.val else null;
 }
 
+/// Arrays that the shell itself keeps.
+fn dynArray(a: std.mem.Allocator, name: []const u8) ?[]const []const u8 {
+    const eq = std.mem.eql;
+    if (name.len < 6 or name.len > 11) return null;
+    var vals = u.Vec([]const u8).init(a);
+    if (eq(u8, name, "PIPESTATUS")) {
+        for (pipestatus[0..pipestatus_n]) |x| vals.push(fmtU(a, x));
+        return vals.items;
+    }
+    const part: u8 = if (eq(u8, name, "FUNCNAME")) 'f' else if (eq(u8, name, "BASH_SOURCE")) 's' else if (eq(u8, name, "BASH_LINENO")) 'l' else 0;
+    if (part != 0) {
+        var k = frames.items.len;
+        // outside of functions there is no FUNCNAME
+        if (part == 'f' and k == 1 and eq(u8, frames.items[0].name, "main")) return vals.items;
+        while (k > 0) {
+            k -= 1;
+            const fr = frames.items[k];
+            vals.push(switch (part) {
+                'f' => fr.name,
+                's' => fr.source,
+                else => fmtU(a, fr.line),
+            });
+        }
+        return vals.items;
+    }
+    if (!bash_mode) return null;
+    if (eq(u8, name, "GROUPS")) {
+        var ids: [256]linux.gid_t = undefined;
+        const n = linux.getgroups(ids.len, &ids);
+        if (u.ok(n)) for (ids[0..n]) |g| vals.push(fmtU(a, g));
+        return vals.items;
+    }
+    if (eq(u8, name, "DIRSTACK")) {
+        vals.push(curDir(a));
+        vals.pushSlice(dstack.items);
+        return vals.items;
+    }
+    return null;
+}
+
+/// Is it set, for [[ -v name ]] and `test -v name`?
+fn isSet(a: std.mem.Allocator, arg: []const u8) bool {
+    if (splitSubscript(arg)) |ss| {
+        if (ss.rest.len > 0) return false;
+        if (ss.sub.len == 1 and (ss.sub[0] == '@' or ss.sub[0] == '*')) {
+            if (vars.get(resolveRef(ss.name))) |v| if (v.arr) |ar| if (ar.assoc and arrFind(ar, ss.sub) != null) return true;
+            return arrayValues(a, ss.name).len > 0;
+        }
+        return lookupElem(a, ss.name, ss.sub) != null;
+    }
+    if (vars.get(resolveRef(arg))) |v| if (v.arr) |ar| return arrFind(ar, "0") != null;
+    return lookup(a, arg) != null;
+}
+fn testHook(op: u8, arg: []const u8) bool {
+    var arena = takeArena();
+    defer giveArena(&arena);
+    return switch (op) {
+        'v' => isSet(arena.allocator(), arg),
+        'o' => optEnabled(arg),
+        else => if (vars.get(arg)) |v| v.nameref else false,
+    };
+}
+
 /// The variable `name` (already resolved) as an array that can be written to.
 fn elemTarget(name: []const u8) ?*Var {
     if (!validName(name)) {
-        u.errf("sh: `{s}': not a valid identifier\n", .{name});
+        serr("`{s}': not a valid identifier", .{name});
         return null;
     }
     const existed = vars.contains(name);
     const v = getOrCreateVar(name) orelse return null;
     if (v.readonly) {
-        u.errf("sh: {s}: is read only\n", .{name});
+        serr("{s}: readonly variable", .{name});
         return null;
     }
     if (v.arr == null) {
@@ -369,6 +599,7 @@ fn elemText(a: std.mem.Allocator, name: []const u8, sub: []const u8) ShErr!?[]co
 }
 
 fn setElem(a: std.mem.Allocator, name0: []const u8, sub: []const u8, val: []const u8, append: bool) bool {
+    if (zsh_mode) return Z.setPart(a, name0, sub, .{ .s = val }, append) catch false;
     const name = resolveRef(name0);
     const v = (elemTarget(name) orelse return false).*;
     const ar = v.arr.?;
@@ -387,7 +618,7 @@ fn setElem(a: std.mem.Allocator, name0: []const u8, sub: []const u8, val: []cons
 }
 
 /// split the inside of `( ... )` into raw words
-fn splitArrayWords(a: std.mem.Allocator, body: []const u8) []const []const u8 {
+pub fn splitArrayWords(a: std.mem.Allocator, body: []const u8) []const []const u8 {
     var out = u.Vec([]const u8).init(a);
     var i: usize = 0;
     while (i < body.len) {
@@ -401,6 +632,10 @@ fn splitArrayWords(a: std.mem.Allocator, body: []const u8) []const []const u8 {
             continue;
         }
         const st = i;
+        if (ch == '[') if (P.oldArith(body, i)) |end| {
+            // [some key]=value
+            if (end < body.len and body[end] == '=' or end + 1 < body.len and body[end] == '+' and body[end + 1] == '=') i = end;
+        };
         while (i < body.len and !(body[i] == ' ' or body[i] == '\t' or body[i] == '\n')) {
             const k = body[i];
             if (k == '\\' or k == '\'' or k == '"' or k == '`' or k == '$') i = skipQuotedRaw(body, i) else i += 1;
@@ -411,14 +646,15 @@ fn splitArrayWords(a: std.mem.Allocator, body: []const u8) []const []const u8 {
 }
 
 fn assignArray(a: std.mem.Allocator, name0: []const u8, body: []const u8, append: bool) bool {
+    if (zsh_mode) return Z.listAssign(a, name0, body, append) catch false;
     const name = resolveRef(name0);
     if (!validName(name)) {
-        u.errf("sh: `{s}': not a valid identifier\n", .{name});
+        serr("`{s}': not a valid identifier", .{name});
         return false;
     }
     const v = getOrCreateVar(name) orelse return false;
     if (v.readonly) {
-        u.errf("sh: {s}: is read only\n", .{name});
+        serr("{s}: readonly variable", .{name});
         return false;
     }
     const assoc = if (v.arr) |x| x.assoc else false;
@@ -426,9 +662,11 @@ fn assignArray(a: std.mem.Allocator, name0: []const u8, body: []const u8, append
     if (append and v.arr != null) ar = v.arr.? else {
         ar = newArr(assoc);
         if (append and v.val.len > 0) arrPut(ar, "0", v.val);
-        setArr(v, ar);
     }
+    // the words may use the old value: a=("${a[@]}" more)
+    const kind = v.*;
     var cursor: i64 = arrNext(ar);
+    var pair_key: ?[]const u8 = null; // m=(key value ...)
     for (splitArrayWords(a, body)) |w| {
         if (w.len > 1 and w[0] == '[') {
             var depth: usize = 0;
@@ -450,19 +688,26 @@ fn assignArray(a: std.mem.Allocator, name0: []const u8, body: []const u8, append
                 if (app) {
                     const cur: []const u8 = if (arrFind(ar, k)) |ix| ar.vals.items[ix] else "";
                     arrPut(ar, k, u.allocPrint(a, "{s}{s}", .{ cur, val }) catch return false);
-                } else arrPut(ar, k, caseAttr(a, v.*, val));
+                } else arrPut(ar, k, caseAttr(a, kind, val));
                 if (!assoc) cursor = (std.fmt.parseInt(i64, k, 10) catch 0) + 1;
                 continue;
             };
         }
         const items = expandWords(a, &.{w}, false) catch return false;
         for (items) |it| {
-            if (assoc) continue;
-            arrPut(ar, fmtU(a, cursor), caseAttr(a, v.*, it));
+            if (assoc) {
+                if (pair_key) |k| arrPut(ar, k, caseAttr(a, kind, it));
+                pair_key = if (pair_key == null) it else null;
+                continue;
+            }
+            arrPut(ar, fmtU(a, cursor), caseAttr(a, kind, it));
             cursor += 1;
         }
     }
-    arrSync(v);
+    if (pair_key) |k| arrPut(ar, k, "");
+    const target = getOrCreateVar(name) orelse return false;
+    if (target.arr != ar) setArr(target, ar);
+    arrSync(target);
     return true;
 }
 
@@ -474,6 +719,7 @@ fn isPlainAssign(as: P.Assign) bool {
 }
 
 fn applyAssign(a: std.mem.Allocator, as: P.Assign) bool {
+    if (zsh_mode) return Z.assign(a, as);
     const br = std.mem.indexOfScalar(u8, as.name, '[');
     if (br == null and as.value.len >= 2 and as.value[0] == '(' and as.value[as.value.len - 1] == ')')
         return assignArray(a, as.name, as.value[1 .. as.value.len - 1], as.append);
@@ -492,27 +738,64 @@ fn appended(a: std.mem.Allocator, name: []const u8, val: []const u8) []const u8 
     return std.mem.concat(a, u8, &.{ cur, val }) catch @panic("oom");
 }
 
-fn getVar(name0: []const u8) ?[]const u8 {
+pub fn getVar(name0: []const u8) ?[]const u8 {
     const name = resolveRef(name0);
     if (vars.get(name)) |v| return v.val;
     return null;
 }
 
-fn setVar(name0: []const u8, value0: []const u8) bool {
+/// Variables that do something when they are assigned to.
+fn assigned(name: []const u8, value: []const u8) bool {
+    if (std.mem.eql(u8, name, "RANDOM")) {
+        rand_state = @truncate(@as(u64, @bitCast(parseInt(value) orelse 0)));
+        rand_last = 0;
+        return true;
+    }
+    if (std.mem.eql(u8, name, "SECONDS")) {
+        start_time = u.nowSecs() - (parseInt(value) orelse 0);
+        return true;
+    }
+    if (std.mem.eql(u8, name, "PATH")) hashed.clearRetainingCapacity();
+    return false;
+}
+
+/// The generator behind $RANDOM: bash's, so that a seed gives the same numbers.
+pub fn nextRandom() u32 {
+    while (true) {
+        if (rand_state == 0) rand_state = 123459876;
+        const s: i64 = @as(i32, @bitCast(rand_state));
+        const t = 16807 * @rem(s, 127773) - 2836 * @divTrunc(s, 127773);
+        rand_state = @truncate(@as(u64, @bitCast(if (t < 0) t + 0x7fffffff else t)));
+        const v = ((rand_state >> 16) ^ (rand_state & 65535)) & 32767;
+        if (v == rand_last) continue;
+        rand_last = v;
+        return v;
+    }
+}
+
+pub fn setVar(name0: []const u8, value0: []const u8) bool {
     const name = resolveRef(name0);
+    if (name.len >= 4 and assigned(name, value0)) return true;
     var value = value0;
     var arena = takeArena();
     defer giveArena(&arena);
-    if (vars.get(name)) |ev| if (ev.integer or ev.upper or ev.lower) {
+    if (vars.get(name)) |ev| if (ev.shaped()) {
         value = caseAttr(arena.allocator(), ev, value0);
     };
     const val = A.dupe(u8, value) catch return false;
     if (vars.getPtr(name)) |p| {
         if (p.readonly) {
             A.free(val);
-            u.errf("sh: {s}: is read only\n", .{name});
+            if (zsh_mode) return readonlyError(name) == 0;
+            serr("{s}: readonly variable", .{name});
             return false;
         }
+        if (zsh_mode) if (p.arr) |ar| {
+            // it becomes a scalar
+            freeArr(ar);
+            p.arr = null;
+            p.val = "";
+        };
         if (p.arr) |ar| {
             defer A.free(val);
             arrPut(ar, "0", val);
@@ -523,22 +806,29 @@ fn setVar(name0: []const u8, value0: []const u8) bool {
         p.val = val;
         if (old.len > 0) A.free(old);
         if (p.exported or std.mem.eql(u8, name, "PATH")) syncEnv(name, val, p.exported);
+        if (zsh_mode) Z.changed(arena.allocator(), name);
         return true;
     }
     const key = A.dupe(u8, name) catch return false;
     vars.put(A, key, .{ .val = val, .exported = opt_a }) catch return false;
     if (std.mem.eql(u8, name, "PATH") or opt_a) syncEnv(name, val, opt_a);
+    if (zsh_mode) Z.changed(arena.allocator(), name);
     return true;
+}
+pub fn readonlyError(name: []const u8) u8 {
+    _ = fatal(1, "read-only variable: {s}", .{name}) catch {};
+    return 1;
 }
 
 fn syncEnv(name: []const u8, val: []const u8, exported: bool) void {
     if (exported) u.setEnv(name, val) else u.setVar(name, val);
 }
 
-fn unsetVar(name: []const u8) bool {
+pub fn unsetVar(name: []const u8) bool {
     if (vars.getPtr(name)) |p| {
         if (p.readonly) {
-            u.errf("sh: {s}: is read only\n", .{name});
+            if (zsh_mode) return readonlyError(name) == 0;
+            serr("{s}: readonly variable", .{name});
             return false;
         }
         dropVar(name);
@@ -558,34 +848,31 @@ fn markExport(name: []const u8, value: ?[]const u8) bool {
     return true;
 }
 
-fn fmtU(a: std.mem.Allocator, v: anytype) []const u8 {
+pub fn fmtU(a: std.mem.Allocator, v: anytype) []const u8 {
     return u.allocPrint(a, "{d}", .{v}) catch "";
 }
 
 fn optString(a: std.mem.Allocator) []const u8 {
     var o = u.Vec(u8).init(a);
-    if (opt_a) o.push('a');
-    if (opt_e) o.push('e');
-    if (opt_f) o.push('f');
-    if (interactive) o.push('i');
-    if (opt_n) o.push('n');
-    if (opt_u) o.push('u');
-    if (opt_v) o.push('v');
-    if (opt_x) o.push('x');
-    if (opt_C) o.push('C');
+    for ("abefhikmnptuvxBCEHPT") |ch| {
+        if (ch == 'i' and interactive) o.push(ch);
+        for (set_opts) |so| if (so.ch == ch and so.on.*) o.push(ch);
+    }
+    if (cmd_string_mode) o.push('c');
+    if (from_stdin) o.push('s');
     return o.items;
 }
 
 /// value of a parameter by name (special parameters included); null if unset
-fn lookup(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
+pub fn lookup(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
     if (name.len == 1) {
         switch (name[0]) {
             '?' => return fmtU(a, last_status),
             '$' => return fmtU(a, shell_pid),
             '!' => return if (last_bg != 0) fmtU(a, last_bg) else null,
             '#' => return fmtU(a, pos_args.items.len),
-            '-' => return optString(a),
-            '0' => return arg0,
+            '-' => return if (zsh_mode) Z.optionString(a) else optString(a),
+            '0' => return zeroName(),
             '1'...'9' => {
                 const i = name[0] - '1';
                 return if (i < pos_args.items.len) pos_args.items[i] else null;
@@ -595,22 +882,21 @@ fn lookup(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
     }
     if (name.len > 1 and std.ascii.isDigit(name[0])) {
         const i = std.fmt.parseInt(usize, name, 10) catch return null;
-        if (i == 0) return arg0;
+        if (i == 0) return zeroName();
         return if (i - 1 < pos_args.items.len) pos_args.items[i - 1] else null;
     }
-    if (std.mem.eql(u8, name, "LINENO")) return fmtU(a, cur_line);
-    if (std.mem.eql(u8, name, "RANDOM")) {
-        rand_state = rand_state *% 1103515245 +% 12345;
-        return fmtU(a, (rand_state >> 16) & 0x7fff);
-    }
+    if (std.mem.eql(u8, name, "LINENO")) return fmtU(a, if (zsh_mode and frames.items.len > 0) cur_line -| frames.items[frames.items.len - 1].first else cur_line);
+    if (std.mem.eql(u8, name, "RANDOM")) return fmtU(a, nextRandom());
     if (std.mem.eql(u8, name, "PPID")) return fmtU(a, c.getppid());
+    if (name.len == 1 and name[0] == '_') return last_arg;
     if (getVar(name)) |gv| return gv;
+    if (zsh_mode) if (C.variable(a, name)) |v| return v;
+    if (!zsh_mode) if (dynArray(a, name)) |vals| return if (vals.len > 0) vals[0] else null;
     if (name.len >= 3) {
+        if (bash_mode) if (bashVariable(a, name)) |v| return v;
         if (std.mem.eql(u8, name, "UID")) return fmtU(a, c.getuid());
         if (std.mem.eql(u8, name, "EUID")) return fmtU(a, c.geteuid());
         if (std.mem.eql(u8, name, "BASHPID")) return fmtU(a, c.getpid());
-        if (std.mem.eql(u8, name, "PIPESTATUS")) return fmtU(a, pipestatus[0]);
-        if (std.mem.eql(u8, name, "FUNCNAME")) return if (func_names.items.len > 0) func_names.items[func_names.items.len - 1] else null;
         if (std.mem.eql(u8, name, "SECONDS")) return fmtU(a, u.nowSecs() - start_time);
         if (std.mem.eql(u8, name, "EPOCHSECONDS")) return fmtU(a, u.nowSecs());
         if (std.mem.eql(u8, name, "OSTYPE")) return "linux-gnu";
@@ -618,20 +904,62 @@ fn lookup(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// $0; in functions and sourced files of zsh it is their name.
+pub fn zeroName() []const u8 {
+    if (zsh_mode and Z.opt(.functionargzero)) if (frames.items.len > 0) {
+        const f = frames.items[frames.items.len - 1];
+        if (f.zero) |z| return z;
+        if (std.mem.eql(u8, f.name, "source")) return f.source;
+        if (!std.mem.eql(u8, f.name, "main")) return f.name;
+    };
+    return arg0;
+}
+
+fn bashVariable(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
+    const eq = std.mem.eql;
+    if (eq(u8, name, "BASH_COMMAND")) return if (cur_cmd) |n| nodeText(a, n) else cur_cmd_text;
+    if (eq(u8, name, "BASH_SUBSHELL")) return fmtU(a, subshell_level);
+    if (eq(u8, name, "EPOCHREALTIME")) {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.REALTIME, &ts);
+        return u.allocPrint(a, "{d}.{d:0>6}", .{ @as(i64, ts.sec), @as(u32, @intCast(@divTrunc(ts.nsec, 1000))) }) catch null;
+    }
+    if (eq(u8, name, "SRANDOM")) {
+        var v: u32 = 0;
+        _ = linux.getrandom(std.mem.asBytes(&v), 4, 0);
+        return fmtU(a, v);
+    }
+    if (eq(u8, name, "SHELLOPTS") or eq(u8, name, "BASHOPTS")) {
+        var o = u.Vec(u8).init(a);
+        if (name[0] == 'S') {
+            for (set_opts) |so| if (so.on.*) {
+                o.pushSlice(so.name);
+                o.push(':');
+            };
+        } else for (shopt_names, shopt_on) |nm, on| if (on) {
+            o.pushSlice(nm);
+            o.push(':');
+        };
+        o.pop();
+        return o.items;
+    }
+    return null;
+}
+
 /// The characters of IFS.
-const Ifs = struct {
+pub const Ifs = struct {
     set: []const u8,
     wide: bool = false, // some take more than one byte
     bytes: std.StaticBitSet(256) = .initEmpty(),
 
-    fn get() Ifs {
+    pub fn get() Ifs {
         const set = getVar("IFS") orelse " \t\n";
         var self = Ifs{ .set = set, .wide = isWide(set) };
         for (set) |ch| self.bytes.set(ch);
         return self;
     }
     /// How many bytes the separator at `at` has; 0: none there.
-    inline fn sepLen(self: *const Ifs, text: []const u8, at: usize) usize {
+    pub inline fn sepLen(self: *const Ifs, text: []const u8, at: usize) usize {
         return if (!self.wide or text[at] < 0x80) @intFromBool(self.bytes.isSet(text[at])) else self.wideSepLen(text, at);
     }
     fn wideSepLen(self: *const Ifs, text: []const u8, at: usize) usize {
@@ -645,22 +973,22 @@ const Ifs = struct {
         return 0;
     }
     /// What "$*" puts between the parameters.
-    fn first(self: Ifs) []const u8 {
+    pub fn first(self: Ifs) []const u8 {
         return if (self.set.len == 0) "" else self.set[0..charLen(self.set, 0, self.wide)];
     }
 };
-fn isBlank(ch: u8) bool {
+pub fn isBlank(ch: u8) bool {
     return ch == ' ' or ch == '\t' or ch == '\n';
 }
 
 // ===================== expansion =====================
-const Field = struct { buf: []u8, q: []bool };
+pub const Field = struct { buf: []u8, q: []bool };
 
 /// Where a list comes from: ${a[@]} itself, changed by an operator, a part of it, its subscripts,
 /// or ${!prefix@}. In places that take one word bash joins these in different ways.
 const ListForm = enum { plain, changed, part, keys, names };
 
-const Exp = struct {
+pub const Exp = struct {
     a: std.mem.Allocator,
     fields: u.Vec(Field),
     cur: u.Vec(u8),
@@ -673,12 +1001,18 @@ const Exp = struct {
     lead_blank: bool = false, // nothing but blanks so far
     lead_empty: bool = false, // the first field is an empty one that such blanks and a separator made
     has_list: bool = false, // $* or $@ was in the word
+    done: bool = false, // zsh: ${^a} has taken care of the rest of the word
+    literal: bool = false, // zsh: what commands print is no pattern
 
-    fn init(a: std.mem.Allocator, split: bool) Exp {
-        return .{ .a = a, .fields = u.Vec(Field).init(a), .cur = u.Vec(u8).init(a), .curq = u.Vec(bool).init(a), .split = split };
+    pub fn init(a: std.mem.Allocator, split: bool) Exp {
+        return .{ .a = a, .fields = u.Vec(Field).init(a), .cur = u.Vec(u8).init(a), .curq = u.Vec(bool).init(a), .split = split, .literal = zsh_mode and !Z.opt(.globsubst) };
+    }
+    /// zsh: from one element of a list to the next
+    pub fn nextWord(self: *Exp) void {
+        if (self.split) self.finish() else self.addQ(" ", true);
     }
 
-    fn finish(self: *Exp) void {
+    pub fn finish(self: *Exp) void {
         if (!self.have) return;
         self.fields.push(.{ .buf = self.cur.items, .q = self.curq.items });
         self.cur = u.Vec(u8).init(self.a);
@@ -686,7 +1020,7 @@ const Exp = struct {
         self.have = false;
     }
 
-    fn addQ(self: *Exp, text: []const u8, quoted: bool) void {
+    pub fn addQ(self: *Exp, text: []const u8, quoted: bool) void {
         self.cur.pushSlice(text);
         self.curq.pushN(quoted, text.len);
         self.have = true;
@@ -696,12 +1030,12 @@ const Exp = struct {
     /// unquoted text subject to IFS splitting
     fn addSplit(self: *Exp, text: []const u8) void {
         if (!self.split) {
-            self.addQ(text, false);
+            self.addQ(text, self.literal);
             return;
         }
         const ifs = Ifs.get();
         if (ifs.set.len == 0) {
-            if (text.len > 0) self.addQ(text, false);
+            if (text.len > 0) self.addQ(text, self.literal);
             return;
         }
         var at: usize = 0;
@@ -712,7 +1046,7 @@ const Exp = struct {
                 sep = ifs.sepLen(text, at);
                 if (sep > 0) break;
             }
-            if (at > start) self.addQ(text[start..at], false);
+            if (at > start) self.addQ(text[start..at], self.literal);
             if (at == text.len) break;
             if (isBlank(text[at])) {
                 if (self.have) {
@@ -756,29 +1090,54 @@ const Exp = struct {
     }
 };
 
-fn homeOf(user: []const u8) ?[]const u8 {
-    if (user.len == 0) return getVar("HOME");
+pub fn homeOf(user: []const u8) ?[]const u8 {
+    if (user.len == 0) return getVar("HOME") orelse if (c.getpwuid(c.getuid())) |pw| std.mem.sliceTo(pw.*.pw_dir, 0) else null;
+    if (zsh_mode) if (C.namedDir(user)) |d| return d;
+    if (zsh_mode and user.len > 0) if (C.stackDir(user)) |d| return d;
     if (std.mem.eql(u8, user, "+")) return getVar("PWD");
     if (std.mem.eql(u8, user, "-")) return getVar("OLDPWD");
     if (c.getpwnam(u.zstr(user))) |pw| return std.mem.sliceTo(pw.*.pw_dir, 0);
     return null;
 }
 
-var cmd_mode = false; // sh -c: errors that end it give 127 (in a subshell 1, as in bash)
+pub var cmd_mode = false; // sh -c: errors that end it give 127 (in a subshell 1, as in bash)
 fn fatalCode() u8 {
-    return if (cmd_mode and !opt_e) 127 else 1;
+    return if (zsh_mode) 1 else if (cmd_mode and !opt_e) 127 else 1;
 }
 
 /// An error in an expansion ends a script (as POSIX asks and `bash --posix` does) or a subshell;
 /// an interactive shell only gives up the rest of the line, see runText().
-fn fatal(status0: u8, comptime fmt: []const u8, args: anytype) ShErr {
-    if (flow == .none) u.errf("sh: " ++ fmt ++ "\n", args); // else already reported
+pub fn fatal(status0: u8, comptime fmt: []const u8, args: anytype) ShErr {
+    if (flow == .none) serr(fmt, args); // else already reported
     giveUp(if (status0 == 127) fatalCode() else status0);
     return error.Abort;
 }
+/// Like fatal() in POSIX mode; bash itself only gives up the line.
+fn lineError(comptime fmt: []const u8, args: anytype) ShErr {
+    return if (posix) fatal(127, fmt, args) else discard(fmt, args);
+}
+pub var brace_text: []const u8 = ""; // what is inside of the ${} being expanded
+pub fn badSubst() ShErr {
+    if (zsh_mode) return fatal(1, "bad substitution", .{});
+    return if (bash_mode) lineError("${{{s}}}: bad substitution", .{brace_text}) else lineError("bad substitution", .{});
+}
+fn giveUpLine(status: u8) void {
+    giveUp(status);
+    if (!posix and !in_subshell and flow == .exit_) flow = .discard;
+}
+pub fn unbound(name: []const u8) ShErr {
+    return if (bash_mode) fatal(127, "{s}: unbound variable", .{name}) else fatal(127, "{s}: parameter not set", .{name});
+}
 /// Unlike the others this one gives 127 under `set -e` too.
 fn badArith() ShErr {
-    if (flow == .none) u.err("sh: arithmetic expression error\n");
+    if (zsh_mode) return error.Abort;
+    if (!posix) {
+        if (!arith_reported and flow == .none) serr("arithmetic syntax error in expression", .{});
+        arith_reported = false;
+        giveUpLine(1);
+        return error.Abort;
+    }
+    if (flow == .none) serr("arithmetic expression error", .{});
     giveUp(if (cmd_mode) 127 else 1);
     return error.Abort;
 }
@@ -786,13 +1145,13 @@ fn badArith() ShErr {
 /// only the line in a script too.
 fn discard(comptime fmt: []const u8, args: anytype) ShErr {
     if (flow == .none) {
-        u.errf("sh: " ++ fmt ++ "\n", args);
+        serr(fmt, args);
         giveUp(1);
         if (!in_subshell) flow = .discard;
     }
     return error.Abort;
 }
-fn giveUp(status: u8) void {
+pub fn giveUp(status: u8) void {
     if (flow != .none) return;
     last_status = status;
     flow = if (interactive and !in_subshell) .discard else .exit_;
@@ -807,7 +1166,7 @@ fn expandAlternative(e: *Exp, word: []const u8, dq: bool) ShErr!void {
     return expandInto(e, word, dq, false);
 }
 
-fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!void {
+pub fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!void {
     var i: usize = 0;
     var dq = dq_in;
     var dq_start_have = e.have;
@@ -826,26 +1185,34 @@ fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!void {
             if (homeOf(user)) |h| {
                 e.addQ(h, true);
                 i = j;
+            } else if (zsh_mode and user.len > 0 and (std.ascii.isDigit(user[0]) or user.len > 1 and (user[0] == '+' or user[0] == '-'))) {
+                return fatal(1, "not enough directory stack entries.", .{});
+            } else if (zsh_mode and Z.opt(.nomatch) and user.len > 0 and validName(user)) return fatal(1, "no such user or named directory: {s}", .{user});
+        }
+    }
+    if (zsh_mode and e.split and !dq and !assign and raw.len > 1 and raw[0] == '=' and Z.opt(.equals)) {
+        if (raw[1] == '(') {
+            // =(command): a file with what it prints
+            if (P.closing(e.a, raw, 1, false)) |end| {
+                e.addQ(try tempSubst(e.a, raw[2 .. end - 1]), true);
+                i = end;
             }
+        } else {
+            const name = try expandOne(e.a, raw[1..], false);
+            const path = findCmd(e.a, name, getVar("PATH") orelse "") orelse return fatal(1, "{s} not found", .{name});
+            return e.addQ(path, true);
         }
     }
     while (i < raw.len) {
         const ch = raw[i];
+        if (zsh_mode and ch == '<' and !dq) if (P.rangeEnd(raw, i)) |end| {
+            e.addQ(raw[i..end], false); // <1-9>, also before "("
+            i = end;
+            continue;
+        };
         if ((ch == '<' or ch == '>') and !dq and i + 1 < raw.len and raw[i + 1] == '(') {
-            var depth: usize = 0;
-            var j = i + 1;
-            while (j < raw.len) : (j += 1) {
-                const k = raw[j];
-                if (k == '\\') {
-                    j += 1;
-                } else if (k == '\'' or k == '"') {
-                    j = skipQuotedRaw(raw, j) - 1;
-                } else if (k == '(') depth += 1 else if (k == ')') {
-                    depth -= 1;
-                    if (depth == 0) break;
-                }
-            }
-            if (j < raw.len) {
+            if (P.closing(e.a, raw, i + 1, false)) |end| {
+                const j = end - 1;
                 const path = try procSubst(e.a, raw[i + 2 .. j], ch == '<');
                 e.addQ(path, true);
                 i = j + 1;
@@ -861,7 +1228,7 @@ fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!void {
                     i += 2;
                 } else if (dq) {
                     const n = raw[i + 1];
-                    if (n == '$' or n == '`' or n == '"' or n == '\\') {
+                    if (n == '$' or n == '`' or n == '"' or n == '\\' or n == '}' and e.in_brace) {
                         e.addQ(raw[i + 1 .. i + 2], true);
                         dq_added = true;
                         i += 2;
@@ -906,7 +1273,10 @@ fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!void {
                 }
             },
             '$' => {
-                i = try expandDollar(e, raw, i, dq, &dq_added, &saw_at_zero);
+                if (zsh_mode and i + 1 < raw.len and (raw[i + 1] != '\'' or dq) and raw[i + 1] != '(' and raw[i + 1] != '[') {
+                    i = try Z.dollar(e, raw, i, dq, &dq_added, &saw_at_zero);
+                    if (e.done) return;
+                } else i = try expandDollar(e, raw, i, dq, &dq_added, &saw_at_zero);
             },
             '`' => {
                 var j = i + 1;
@@ -951,8 +1321,92 @@ fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!void {
     }
 }
 
-fn isNameChar(ch: u8) bool {
+pub fn isNameChar(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+/// What $'...' stands for.
+pub fn ansiText(a: std.mem.Allocator, raw: []const u8) []const u8 {
+    var j: usize = 0;
+    var o = u.Vec(u8).init(a);
+    while (j < raw.len) {
+        if (raw[j] != '\\' or j + 1 >= raw.len) {
+            o.push(raw[j]);
+            j += 1;
+            continue;
+        }
+        j += 1;
+        const ec = raw[j];
+        j += 1;
+        switch (ec) {
+            'a' => o.push(7),
+            'b' => o.push(8),
+            'e', 'E' => o.push(27),
+            'f' => o.push(12),
+            'n' => o.push('\n'),
+            'r' => o.push('\r'),
+            't' => o.push('\t'),
+            'v' => o.push(11),
+            '\\', '\'', '"', '?' => o.push(ec),
+            'c' => {
+                if (j < raw.len) {
+                    o.push(if (raw[j] == '?') 127 else raw[j] & 31);
+                    j += 1;
+                }
+            },
+            'x' => {
+                var v: u32 = 0;
+                var cnt: usize = 0;
+                while (j < raw.len and cnt < 2) : (cnt += 1) {
+                    const d = std.fmt.charToDigit(raw[j], 16) catch break;
+                    v = v * 16 + d;
+                    j += 1;
+                }
+                o.push(@intCast(v & 0xff));
+            },
+            'u', 'U' => {
+                var v: u32 = 0;
+                var cnt: usize = 0;
+                const lim: usize = if (ec == 'u') 4 else 8;
+                while (j < raw.len and cnt < lim) : (cnt += 1) {
+                    const d = std.fmt.charToDigit(raw[j], 16) catch break;
+                    v = v * 16 + d;
+                    j += 1;
+                }
+                var ub: [4]u8 = undefined;
+                const l = std.unicode.utf8Encode(@intCast(v), &ub) catch 0;
+                o.pushSlice(ub[0..l]);
+            },
+            '0'...'7' => {
+                var v: u32 = ec - '0';
+                var cnt: usize = 1;
+                while (j < raw.len and cnt < 3 and raw[j] >= '0' and raw[j] <= '7') : (cnt += 1) {
+                    v = v * 8 + (raw[j] - '0');
+                    j += 1;
+                }
+                o.push(@intCast(v & 0xff));
+            },
+            else => {
+                o.push('\\');
+                o.push(ec);
+            },
+        }
+    }
+    return o.items;
+}
+
+pub fn quotedOrFail(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
+    var e = Exp.init(a, false);
+    try expandInto(&e, text, true, false);
+    e.finish();
+    return if (e.fields.items.len > 0) e.fields.items[0].buf else "";
+}
+/// The expansions that happen inside of double quotes.
+pub fn quotedText(a: std.mem.Allocator, text: []const u8) []const u8 {
+    return quotedOrFail(a, text) catch {
+        if (flow == .discard) flow = .none;
+        return "";
+    };
 }
 
 fn expandDollar(e: *Exp, raw: []const u8, start: usize, dq: bool, dq_added: *bool, saw_at_zero: *bool) ShErr!usize {
@@ -962,75 +1416,23 @@ fn expandDollar(e: *Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
         return i;
     }
     const n = raw[i];
+    if (n == '"' and !dq) return i; // $"..." is "..." without translations
     if (n == '\'' and !dq) {
         var j = i + 1;
-        var o = u.Vec(u8).init(e.a);
-        while (j < raw.len and raw[j] != '\'') {
-            if (raw[j] != '\\' or j + 1 >= raw.len) {
-                o.push(raw[j]);
-                j += 1;
-                continue;
-            }
-            j += 1;
-            const ec = raw[j];
-            j += 1;
-            switch (ec) {
-                'a' => o.push(7),
-                'b' => o.push(8),
-                'e', 'E' => o.push(27),
-                'f' => o.push(12),
-                'n' => o.push('\n'),
-                'r' => o.push('\r'),
-                't' => o.push('\t'),
-                'v' => o.push(11),
-                '\\', '\'', '"', '?' => o.push(ec),
-                'c' => {
-                    if (j < raw.len) {
-                        o.push(if (raw[j] == '?') 127 else raw[j] & 31);
-                        j += 1;
-                    }
-                },
-                'x' => {
-                    var v: u32 = 0;
-                    var cnt: usize = 0;
-                    while (j < raw.len and cnt < 2) : (cnt += 1) {
-                        const d = std.fmt.charToDigit(raw[j], 16) catch break;
-                        v = v * 16 + d;
-                        j += 1;
-                    }
-                    o.push(@intCast(v & 0xff));
-                },
-                'u', 'U' => {
-                    var v: u32 = 0;
-                    var cnt: usize = 0;
-                    const lim: usize = if (ec == 'u') 4 else 8;
-                    while (j < raw.len and cnt < lim) : (cnt += 1) {
-                        const d = std.fmt.charToDigit(raw[j], 16) catch break;
-                        v = v * 16 + d;
-                        j += 1;
-                    }
-                    var ub: [4]u8 = undefined;
-                    const l = std.unicode.utf8Encode(@intCast(v), &ub) catch 0;
-                    o.pushSlice(ub[0..l]);
-                },
-                '0'...'7' => {
-                    var v: u32 = ec - '0';
-                    var cnt: usize = 1;
-                    while (j < raw.len and cnt < 3 and raw[j] >= '0' and raw[j] <= '7') : (cnt += 1) {
-                        v = v * 8 + (raw[j] - '0');
-                        j += 1;
-                    }
-                    o.push(@intCast(v & 0xff));
-                },
-                else => {
-                    o.push('\\');
-                    o.push(ec);
-                },
-            }
-        }
-        e.addQ(o.items, true);
+        while (j < raw.len and raw[j] != '\'') j += if (raw[j] == '\\') 2 else 1;
+        j = @min(j, raw.len);
+        e.addQ(ansiText(e.a, raw[i + 1 .. j]), true);
         return @min(j + 1, raw.len);
     }
+    if (n == '[' and (bash_mode or zsh_mode)) if (P.oldArith(raw, i)) |end| {
+        // $[ ... ] is the old way to write $(( ... ))
+        const s = try arithValue(e.a, try quotedOrFail(e.a, raw[i + 1 .. end - 1]));
+        if (dq) {
+            e.addQ(s, true);
+            dq_added.* = true;
+        } else e.addSplit(s);
+        return end;
+    };
     if (n == '(') {
         if (i + 1 < raw.len and raw[i + 1] == '(') {
             // arithmetic $(( ... ))
@@ -1051,8 +1453,7 @@ fn expandDollar(e: *Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
                 try expandInto(&tmp, expr, true, false);
                 tmp.finish();
                 const text = if (tmp.fields.items.len > 0) tmp.fields.items[0].buf else "";
-                const v = evalArith(e.a, text) catch return badArith();
-                const s = fmtU(e.a, v);
+                const s = try arithValue(e.a, text);
                 if (dq) {
                     e.addQ(s, true);
                     if (s.len > 0) dq_added.* = true;
@@ -1079,6 +1480,7 @@ fn expandDollar(e: *Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
                 }
             } else if (ch == '\\') j += 1;
         }
+        if (P.closing(e.a, raw, i, dq)) |end| j = end - 1;
         const body = raw[i + 1 .. @min(j, raw.len)];
         const out = try cmdSubst(e.a, body);
         if (dq) {
@@ -1100,8 +1502,20 @@ fn expandDollar(e: *Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
                 while (j < raw.len and raw[j] != '\'') j += 1;
             } else if (ch == '\\') j += 1;
         }
+        if (P.closing(e.a, raw, i, dq)) |end| j = end - 1;
         const body = raw[i + 1 .. @min(j, raw.len)];
+        if (body.len > 0 and std.mem.indexOfScalar(u8, " \t\n|", body[0]) != null) {
+            const out = try hereSubst(e.a, body);
+            if (dq) {
+                e.addQ(out, true);
+                if (out.len > 0) dq_added.* = true;
+            } else e.addSplit(out);
+            return @min(j + 1, raw.len);
+        }
+        const outer = brace_text;
+        brace_text = body;
         try expandBrace(e, body, dq, dq_added, saw_at_zero);
+        brace_text = outer;
         return @min(j + 1, raw.len);
     }
     // $name, $1, $?, $@ ...
@@ -1125,11 +1539,26 @@ fn expandDollar(e: *Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
     return i;
 }
 
+fn arithValue(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
+    if (zsh_mode) return Z.arithResult(a, text);
+    return fmtU(a, evalArith(a, text) catch return badArith());
+}
+/// The index after the $'...' that starts at `at`.
+pub fn skipDollarQuote(s: []const u8, at: usize) usize {
+    var i = at + 2;
+    while (i < s.len and s[i] != '\'') i += if (s[i] == '\\') 2 else 1;
+    return @min(i + 1, s.len);
+}
+/// The index after the ${...} that starts at `at`; `dq`: inside of double quotes.
+pub fn skipQuotedRawIn(raw: []const u8, at: usize, dq: bool) usize {
+    return P.closing(A, raw, at + 1, dq) orelse skipQuotedRaw(raw, at);
+}
+
 fn addParam(e: *Exp, name: []const u8, dq: bool, dq_added: *bool, saw_at_zero: *bool) ShErr!void {
     if (name.len == 1 and (name[0] == '@' or name[0] == '*')) return emitList(e, pos_args.items, name[0] == '*', dq, dq_added, saw_at_zero, .plain);
     const v = lookup(e.a, name);
     if (v == null and opt_u) {
-        return fatal(127, "{s}: parameter not set", .{name});
+        return unbound(name);
     }
     const val = v orelse "";
     if (dq) {
@@ -1138,12 +1567,16 @@ fn addParam(e: *Exp, name: []const u8, dq: bool, dq_added: *bool, saw_at_zero: *
     } else e.addSplit(val);
 }
 
-fn patternFrom(a: std.mem.Allocator, word: []const u8, dq: bool) ShErr![]const u8 {
+pub fn patternFrom(a: std.mem.Allocator, word: []const u8, dq: bool) ShErr![]const u8 {
     var tmp = Exp.init(a, false);
     try expandInto(&tmp, word, dq, false);
     tmp.finish();
     var o = u.Vec(u8).init(a);
     for (tmp.fields.items) |f| {
+        if (zsh_mode) {
+            o.pushSlice(G.escaped(a, f));
+            continue;
+        }
         for (f.buf, 0..) |ch, k| {
             if (f.q[k] and std.mem.indexOfScalar(u8, "*?[]\\!", ch) != null) o.push('\\');
             o.push(ch);
@@ -1165,6 +1598,40 @@ fn wordText(a: std.mem.Allocator, word: []const u8, dq: bool) ShErr![]const u8 {
     return o.items;
 }
 
+/// The new text of ${name/pattern/text}; `amps` are the places of an unquoted &, which bash
+/// replaces with what matched.
+fn replacement(a: std.mem.Allocator, word: []const u8, dq: bool, amps: *[]const usize) ShErr![]const u8 {
+    if (!bash_mode or std.mem.indexOfAny(u8, word, "&$`") == null or !shoptGet("patsub_replacement")) return wordText(a, word, dq);
+    // quotes count here even inside of "${...}"
+    var tmp = Exp.init(a, false);
+    tmp.in_brace = true;
+    try expandInto(&tmp, word, false, false);
+    tmp.finish();
+    var o = u.Vec(u8).init(a);
+    var at = u.Vec(usize).init(a);
+    for (tmp.fields.items, 0..) |f, idx| {
+        if (idx > 0) o.push(' ');
+        var k: usize = 0;
+        while (k < f.buf.len) : (k += 1) {
+            if (!f.q[k] and f.buf[k] == '\\' and k + 1 < f.buf.len and f.buf[k + 1] == '&') {
+                k += 1;
+            } else if (f.buf[k] == '&' and !f.q[k]) at.push(o.items.len);
+            o.push(f.buf[k]);
+        }
+    }
+    amps.* = at.items;
+    return o.items;
+}
+fn putReplacement(o: *u.Vec(u8), text: []const u8, amps: []const usize, match: []const u8) void {
+    var from: usize = 0;
+    for (amps) |k| {
+        o.pushSlice(text[from..k]);
+        o.pushSlice(match);
+        from = k + 1;
+    }
+    o.pushSlice(text[from..]);
+}
+
 var sh_extglob = false;
 
 fn hasExt(pat: []const u8) bool {
@@ -1175,6 +1642,8 @@ fn hasExt(pat: []const u8) bool {
     return false;
 }
 
+var no_case = false; // for matching file names with nocaseglob
+
 fn posixMatch(pat: []const u8, text: []const u8) bool {
     _ = isWide(pat) or isWide(text); // follow the locale
     var stack = std.heap.stackFallback(1024, A);
@@ -1183,7 +1652,7 @@ fn posixMatch(pat: []const u8, text: []const u8) bool {
     defer a.free(p);
     const t = a.dupeZ(u8, text) catch return false;
     defer a.free(t);
-    return c.fnmatch(p.ptr, t.ptr, 0) == 0;
+    return c.fnmatch(p.ptr, t.ptr, if (no_case) c.FNM_CASEFOLD else 0) == 0;
 }
 
 fn fnmAlwaysExt(pat: []const u8, text: []const u8) bool {
@@ -1191,7 +1660,7 @@ fn fnmAlwaysExt(pat: []const u8, text: []const u8) bool {
     return posixMatch(pat, text);
 }
 
-fn fnm(pat: []const u8, text: []const u8) bool {
+pub fn fnm(pat: []const u8, text: []const u8) bool {
     if (sh_extglob and hasExt(pat)) return extMatch(pat, text);
     return posixMatch(pat, text);
 }
@@ -1373,26 +1842,26 @@ fn extMatch(pat: []const u8, text: []const u8) bool {
 }
 
 /// Is `val` to be taken as UTF-8? (not worth asking for plain ASCII)
-fn isWide(val: []const u8) bool {
+pub fn isWide(val: []const u8) bool {
     for (val) |b| if (b >= 0x80) return utf8Vars();
     return false;
 }
 /// Bytes in the character at `at`; an invalid byte is one of its own.
-fn charLen(val: []const u8, at: usize, wide: bool) usize {
+pub fn charLen(val: []const u8, at: usize, wide: bool) usize {
     if (!wide or val[at] < 0x80) return 1;
     const n = std.unicode.utf8ByteSequenceLength(val[at]) catch return 1;
     if (at + n > val.len) return 1;
     return if (std.unicode.utf8ValidateSlice(val[at..][0..n])) n else 1;
 }
 /// Does a character start (or the text end) at `at`?
-fn charEdge(val: []const u8, at: usize, wide: bool) bool {
+pub fn charEdge(val: []const u8, at: usize, wide: bool) bool {
     if (!wide or at == val.len or val[at] & 0xC0 != 0x80) return true;
-    for (1..@min(at, 3) + 1) |back| {
+    for (1..@as(usize, @min(at, 3)) + 1) |back| {
         if (val[at - back] & 0xC0 != 0x80) return charLen(val, at - back, wide) <= back;
     }
     return true;
 }
-fn charCount(val: []const u8) usize {
+pub fn charCount(val: []const u8) usize {
     if (!isWide(val)) return val.len;
     var n: usize = 0;
     var at: usize = 0;
@@ -1431,7 +1900,7 @@ fn removeSuffix(val: []const u8, pat: []const u8, longest: bool) []const u8 {
 }
 
 const Case = enum { upper, lower, toggle };
-fn caseChange(a: std.mem.Allocator, val: []const u8, to: Case, all: bool, pat: []const u8) []const u8 {
+pub fn caseChange(a: std.mem.Allocator, val: []const u8, to: Case, all: bool, pat: []const u8) []const u8 {
     const wide = isWide(val);
     var o = u.Vec(u8).init(a);
     o.reserveExact(val.len);
@@ -1459,6 +1928,44 @@ fn caseChange(a: std.mem.Allocator, val: []const u8, to: Case, all: bool, pat: [
 }
 
 /// value transformations that work on one string: # % / ^ , @
+/// Where the pattern of ${v/pattern/string} ends.
+fn patternSlash(w: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < w.len) : (i += 1) switch (w[i]) {
+        '/' => return i,
+        '\\' => i += 1,
+        '\'', '"' => i = skipQuotedRaw(w, i) - 1,
+        '$' => if (i + 1 < w.len and (w[i + 1] == '{' or w[i + 1] == '(')) {
+            i = (P.closing(A, w, i + 1, false) orelse return null) - 1;
+        },
+        else => {},
+    };
+    return null;
+}
+
+/// ${name@op} for the operators that need more than the value.
+fn transform(e: *Exp, name0: []const u8, sub: ?[]const u8, val: ?[]const u8, op: u8) ShErr![]const u8 {
+    const a = e.a;
+    const name = resolveRef(name0);
+    const v = vars.get(name);
+    switch (op) {
+        'a', 'A' => {
+            const flags = if (v) |x| declFlagString(a, x) else "--";
+            const none = std.mem.eql(u8, flags, "--");
+            if (op == 'a') return if (none) "" else flags[1..];
+            const text = val orelse return if (none) "" else u.allocPrint(a, "declare {s} {s}", .{ flags, name }) catch "";
+            const target = if (sub) |s| u.allocPrint(a, "{s}[{s}]", .{ name, s }) catch name else name;
+            if (none) return u.allocPrint(a, "{s}={s}", .{ target, quoteAlways(a, text) }) catch "";
+            return u.allocPrint(a, "declare {s} {s}={s}", .{ flags, target, quoteAlways(a, text) }) catch "";
+        },
+        'E' => return ansiText(a, val orelse return ""),
+        'P' => return B.promptText(a, val orelse return ""),
+        'Q', 'K', 'k' => return quoteAlways(a, val orelse return ""),
+        'U', 'L', 'u', 'l' => return modVal(a, val orelse return "", '@', &.{op}, false),
+        else => return badSubst(),
+    }
+}
+
 fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: bool) ShErr![]const u8 {
     switch (op) {
         '#', '%' => {
@@ -1482,9 +1989,11 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
                 anchor = w[0];
                 w = w[1..];
             }
-            const slash = std.mem.indexOfScalar(u8, w, '/');
+            const slash = patternSlash(w);
             const pat = try patternFrom(a, if (slash) |sl| w[0..sl] else w, false);
-            const rep_s = try wordText(a, if (slash) |sl| w[sl + 1 ..] else "", dq);
+            var amps: []const usize = &.{};
+            const rep_s = try replacement(a, if (slash) |sl| w[sl + 1 ..] else "", dq, &amps);
+            if (pat.len == 0 and anchor != 0) return std.mem.concat(a, u8, if (anchor == '#') &.{ rep_s, val } else &.{ val, rep_s }) catch @panic("oom");
             if (pat.len == 0) return val;
             if (val.len == 0) return if (fnm(pat, "")) rep_s else val;
             var o = u.Vec(u8).init(a);
@@ -1494,7 +2003,7 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
                 while (l > 0) {
                     l -= 1;
                     if (l > 0 and charEdge(val, l, wide) and fnm(pat, val[0..l])) {
-                        o.pushSlice(rep_s);
+                        putReplacement(&o, rep_s, amps, val[0..l]);
                         o.pushSlice(val[l..]);
                         return o.items;
                     }
@@ -1506,7 +2015,7 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
                 while (st < val.len) : (st += 1) {
                     if (charEdge(val, st, wide) and fnm(pat, val[st..])) {
                         o.pushSlice(val[0..st]);
-                        o.pushSlice(rep_s);
+                        putReplacement(&o, rep_s, amps, val[st..]);
                         return o.items;
                     }
                 }
@@ -1524,7 +2033,7 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
                     }
                 }
                 if (matched) |ml| {
-                    o.pushSlice(rep_s);
+                    putReplacement(&o, rep_s, amps, val[idx..][0..ml]);
                     idx += ml;
                     if (!all) {
                         o.pushSlice(val[idx..]);
@@ -1553,7 +2062,7 @@ fn modVal(a: std.mem.Allocator, val: []const u8, op: u8, word: []const u8, dq: b
             }, all, pat);
         },
         '@' => {
-            if (word.len == 0) return fatal(127, "bad substitution", .{});
+            if (word.len == 0) return badSubst();
             switch (word[0]) {
                 'Q' => return quoteSingle(a, val),
                 'U' => return caseChange(a, val, .upper, true, ""),
@@ -1599,21 +2108,10 @@ fn emitList(e: *Exp, vals: []const []const u8, star: bool, dq: bool, dq_added: *
     }
 }
 
-fn arrayValues(a: std.mem.Allocator, name0: []const u8) []const []const u8 {
+pub fn arrayValues(a: std.mem.Allocator, name0: []const u8) []const []const u8 {
     const name = resolveRef(name0);
     var vals = u.Vec([]const u8).init(a);
-    if (std.mem.eql(u8, name, "PIPESTATUS")) {
-        for (pipestatus[0..pipestatus_n]) |x| vals.push(fmtU(a, x));
-        return vals.items;
-    }
-    if (std.mem.eql(u8, name, "FUNCNAME")) {
-        var k = func_names.items.len;
-        while (k > 0) {
-            k -= 1;
-            vals.push(func_names.items[k]);
-        }
-        return vals.items;
-    }
+    if (dynArray(a, name)) |list| return list;
     if (name.len == 1 and (name[0] == '@' or name[0] == '*')) {
         vals.pushSlice(pos_args.items);
         return vals.items;
@@ -1663,7 +2161,7 @@ fn expandArrayAll(e: *Exp, name: []const u8, star: bool, b: []const u8, dq: bool
     }
     if (b[0] == ':' and !(b.len > 1 and std.mem.indexOfScalar(u8, "-+=?", b[1]) != null)) {
         const positional = name.len == 1 and (name[0] == '@' or name[0] == '*');
-        const special = std.mem.eql(u8, name, "FUNCNAME") or std.mem.eql(u8, name, "PIPESTATUS");
+        const special = !positional and dynArray(e.a, name) != null;
         const v = if (positional or special) null else vars.get(name);
         const arr = if (v) |x| x.arr else null;
         // a plain variable: ${x[@]:1:2} is ${x:1:2}
@@ -1724,16 +2222,48 @@ fn expandArrayAll(e: *Exp, name: []const u8, star: bool, b: []const u8, dq: bool
             }
         }
     }
+    if (b[0] == '@' and b.len == 2) {
+        const op = b[1];
+        const v = vars.get(resolveRef(name));
+        const arr = if (v) |x| x.arr else null;
+        if (op == 'A') {
+            var text: []const u8 = "";
+            if (arr != null) text = declText(e.a, resolveRef(name), v.?) else if (vals.len > 0) {
+                var o = u.Vec(u8).init(e.a);
+                o.pushSlice("set --");
+                for (vals) |x| {
+                    o.push(' ');
+                    o.pushSlice(quoteAlways(e.a, x));
+                }
+                text = o.items;
+            }
+            return emitList(e, &.{text}, star, dq, dq_added, saw_at_zero, .changed);
+        }
+        var out = u.Vec([]const u8).init(e.a);
+        if ((op == 'K' or op == 'k') and arr != null) {
+            for (arr.?.keys.items, arr.?.vals.items) |k, x| {
+                if (op == 'K') {
+                    out.push(u.allocPrint(e.a, "{s} {s}", .{ k, declQuote(e.a, x) }) catch "");
+                } else out.pushSlice(&.{ k, x });
+            }
+            if (op == 'K') {
+                const all = std.mem.join(e.a, " ", out.items) catch "";
+                const end: []const u8 = if (arr.?.assoc and all.len > 0) " " else "";
+                return emitList(e, &.{std.mem.concat(e.a, u8, &.{ all, end }) catch ""}, star, dq, dq_added, saw_at_zero, .changed);
+            }
+        } else for (vals) |x| out.push(try transform(e, name, null, x, op));
+        return emitList(e, out.items, star, dq, dq_added, saw_at_zero, .changed);
+    }
     if (std.mem.indexOfScalar(u8, "#%/^,~@", b[0]) != null) {
         var out = u.Vec([]const u8).init(e.a);
         for (vals) |x| out.push(try modVal(e.a, x, b[0], b[1..], dq));
         emitList(e, out.items, star, dq, dq_added, saw_at_zero, .changed);
         return;
     }
-    return fatal(127, "bad substitution", .{});
+    return badSubst();
 }
 
-fn splitSubscript(nm: []const u8) ?struct { name: []const u8, sub: []const u8, rest: []const u8 } {
+pub fn splitSubscript(nm: []const u8) ?struct { name: []const u8, sub: []const u8, rest: []const u8 } {
     const br = std.mem.indexOfScalar(u8, nm, '[') orelse return null;
     var depth: usize = 0;
     var i = br;
@@ -1771,7 +2301,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
             return;
         }
         const v = lookup(e.a, nm);
-        if (v == null and opt_u) return fatal(127, "{s}: parameter not set", .{nm});
+        if (v == null and opt_u) return unbound(nm);
         // length in characters (UTF-8 aware)
         const val = v orelse "";
         const len = charCount(val);
@@ -1780,13 +2310,15 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
         dq_added.* = true;
         return;
     }
-    if (b.len == 0) return fatal(127, "bad substitution", .{});
+    if (b.len == 0) return badSubst();
     if (b.len > 1 and b[0] == '!') {
         const nm = b[1..];
         if (splitSubscript(nm)) |ss| {
             if (ss.rest.len == 0 and ss.sub.len == 1 and (ss.sub[0] == '@' or ss.sub[0] == '*')) {
                 var keys = u.Vec([]const u8).init(e.a);
-                if (vars.get(ss.name)) |v| {
+                if (dynArray(e.a, ss.name)) |vals| {
+                    for (0..vals.len) |k| keys.push(fmtU(e.a, k));
+                } else if (vars.get(resolveRef(ss.name))) |v| {
                     if (v.arr) |ar| {
                         keys.pushSlice(ar.keys.items);
                     } else keys.push("0");
@@ -1806,10 +2338,29 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
         // ${!name}: indirect expansion
         var ie: usize = 0;
         while (ie < nm.len and (isNameChar(nm[ie]))) ie += 1;
+        if (ie == nm.len) if (vars.get(nm)) |v| if (v.nameref) return addParamVal(e, resolveRef(nm), dq, dq_added);
+        if (nm.len == 1 and std.mem.indexOfScalar(u8, "#?$!@*", nm[0]) != null) ie = 1;
+        // ${!name[sub]} and ${!name-word}: the rest applies to the variable that is named
+        if (ie > 0 and ie < nm.len) {
+            var rest = nm[ie..];
+            var tn: []const u8 = "";
+            if (splitSubscript(nm)) |ss| {
+                if (ss.name.len == ie) {
+                    tn = try elemText(e.a, ss.name, ss.sub) orelse "";
+                    rest = ss.rest;
+                }
+            }
+            if (rest.len == nm.len - ie) tn = lookup(e.a, nm[0..ie]) orelse "";
+            if (tn.len == 0) return lineError("{s}: invalid indirect expansion", .{nm});
+            return expandBrace(e, std.mem.concat(e.a, u8, &.{ tn, rest }) catch @panic("oom"), dq, dq_added, saw_at_zero);
+        }
         if (ie == nm.len) {
             const target = lookup(e.a, nm);
-            if (target == null and opt_u) return fatal(127, "{s}: parameter not set", .{nm});
+            if (target == null and opt_u) return unbound(nm);
             const tn = target orelse "";
+            if (splitSubscript(tn)) |ts| if (ts.sub.len == 1 and (ts.sub[0] == '@' or ts.sub[0] == '*'))
+                return expandArrayAll(e, ts.name, ts.sub[0] == '*', "", dq, dq_added, saw_at_zero);
+            if (tn.len == 1 and (tn[0] == '@' or tn[0] == '*')) return addParam(e, tn, dq, dq_added, saw_at_zero);
             const tv = if (splitSubscript(tn)) |ts| try elemText(e.a, ts.name, ts.sub) else lookup(e.a, tn);
             return addParamVal(e, tv orelse "", dq, dq_added);
         }
@@ -1822,12 +2373,12 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
         while (k < b.len and std.ascii.isDigit(b[k])) k += 1;
     } else if (std.mem.indexOfScalar(u8, "@*#?$!-", b[0]) != null) {
         k = 1;
-    } else return fatal(127, "bad substitution", .{});
+    } else return badSubst();
     const name = b[0..k];
     b = b[k..];
     var sub: ?[]const u8 = null;
     if (b.len > 0 and b[0] == '[') {
-        const ss = splitSubscript(b) orelse return fatal(127, "bad substitution", .{});
+        const ss = splitSubscript(b) orelse return badSubst();
         sub = ss.sub;
         b = ss.rest;
         if (ss.sub.len == 1 and (ss.sub[0] == '@' or ss.sub[0] == '*')) return expandArrayAll(e, name, ss.sub[0] == '*', b, dq, dq_added, saw_at_zero);
@@ -1848,7 +2399,7 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
     var word: []const u8 = "";
     if (op == ':') {
         colon = true;
-        if (b.len < 2) return fatal(127, "bad substitution", .{});
+        if (b.len < 2) return badSubst();
         op = b[1];
         word = b[2..];
     } else word = b[1..];
@@ -1886,15 +2437,16 @@ fn expandBrace(e: *Exp, body: []const u8, dq: bool, dq_added: *bool, saw_at_zero
             }
         },
         '#', '%', '/', '^', ',', '~', '@' => {
-            if (colon) return fatal(127, "bad substitution", .{});
-            if (v == null and opt_u) return fatal(127, "{s}: parameter not set", .{name});
+            if (colon) return badSubst();
+            if (op == '@' and word.len == 1) return addParamVal(e, try transform(e, name, sub, v, word[0]), dq, dq_added);
+            if (v == null and opt_u) return unbound(name);
             return addParamVal(e, try modVal(e.a, v orelse "", op, word, dq), dq, dq_added);
         },
         else => {
             if (colon) {
                 return addParamVal(e, try substring(e.a, v orelse "", b[1..], dq), dq, dq_added);
             }
-            return fatal(127, "bad substitution", .{});
+            return badSubst();
         },
     }
 }
@@ -1931,6 +2483,7 @@ fn globPattern(a: std.mem.Allocator, f: Field) []const u8 {
 }
 
 fn segHasGlob(seg: []const u8) bool {
+    if (no_case) for (seg) |ch| if (std.ascii.isAlphabetic(ch)) return true;
     var k: usize = 0;
     while (k < seg.len) : (k += 1) {
         if (seg[k] == '\\') {
@@ -1960,6 +2513,11 @@ fn globWalk(a: std.mem.Allocator, base: []const u8, segs: []const []const u8, ou
     }
     const seg = segs[0];
     const dir = if (base.len == 0) "." else base;
+    if (sh_globstar and std.mem.eql(u8, seg, "**")) {
+        // everything below; not through links to directories
+        if (segs.len > 1) globWalk(a, base, segs[1..], out) else if (base.len > 0) out.push(u.allocPrint(a, "{s}/", .{base}) catch return);
+        return globBelow(a, base, segs[1..], out);
+    }
     if (!segHasGlob(seg)) {
         const lit = unescapeSeg(a, seg);
         const next = if (base.len == 0) lit else if (std.mem.eql(u8, base, "/")) u.allocPrint(a, "/{s}", .{lit}) catch return else u.allocPrint(a, "{s}/{s}", .{ base, lit }) catch return;
@@ -1981,6 +2539,20 @@ fn globWalk(a: std.mem.Allocator, base: []const u8, segs: []const []const u8, ou
     }
 }
 
+fn globBelow(a: std.mem.Allocator, base: []const u8, rest: []const []const u8, out: *u.Vec([]const u8)) void {
+    var ents = u.Vec(u.DirEnt).init(a);
+    if (!u.listDir(if (base.len == 0) "." else base, &ents)) return;
+    for (ents.items) |en| {
+        if (en.name[0] == '.' and !sh_dotglob) continue;
+        const sep: []const u8 = if (base.len == 0 or std.mem.eql(u8, base, "/")) "" else "/";
+        const next = u.allocPrint(a, "{s}{s}{s}", .{ base, sep, std.mem.sliceTo(en.name, 0) }) catch return;
+        const st = u.stat(next, false) orelse continue;
+        const is_dir = st.mode & linux.S.IFMT == linux.S.IFDIR;
+        if (rest.len == 0) out.push(next) else if (is_dir) globWalk(a, next, rest, out);
+        if (is_dir) globBelow(a, next, rest, out);
+    }
+}
+
 fn globExpand(a: std.mem.Allocator, f: Field, out: *u.Vec([]const u8)) void {
     const pat = globPattern(a, f);
     var segs = u.Vec([]const u8).init(a);
@@ -1995,11 +2567,40 @@ fn globExpand(a: std.mem.Allocator, f: Field, out: *u.Vec([]const u8)) void {
         }
         first = false;
         if (s.len == 0) continue;
+        if (sh_globstar and s.len == 2 and std.mem.eql(u8, s, "**") and segs.items.len > 0 and std.mem.eql(u8, segs.items[segs.items.len - 1], s)) continue;
         segs.push(s);
     }
     var res = u.Vec([]const u8).init(a);
+    no_case = sh_nocaseglob;
     globWalk(a, base, segs.items, &res);
+    no_case = false;
+    if (pat.len > 1 and pat[pat.len - 1] == '/') {
+        // only directories, and the slash stays
+        var n: usize = 0;
+        for (res.items) |x| if (u.isDir(x)) {
+            res.items[n] = if (x[x.len - 1] == '/') x else u.allocPrint(a, "{s}/", .{x}) catch x;
+            n += 1;
+        };
+        res.items.len = n;
+    }
+    if (bash_mode) if (getVar("GLOBIGNORE")) |list| if (list.len > 0) {
+        var n: usize = 0;
+        for (res.items) |x| {
+            var pats = std.mem.splitScalar(u8, list, ':');
+            while (pats.next()) |g| {
+                if (g.len > 0 and fnm(g, x)) break;
+            } else {
+                res.items[n] = x;
+                n += 1;
+            }
+        }
+        res.items.len = n;
+    };
     if (res.items.len == 0) {
+        if (sh_failglob) {
+            _ = discard("no match: {s}", .{unquoteField(a, f)}) catch {};
+            return;
+        }
         if (sh_nullglob) return;
         out.push(unquoteField(a, f));
         return;
@@ -2014,7 +2615,7 @@ fn unquoteField(a: std.mem.Allocator, f: Field) []const u8 {
 }
 
 // ----- brace expansion -----
-fn skipQuotedRaw(raw: []const u8, start: usize) usize {
+pub fn skipQuotedRaw(raw: []const u8, start: usize) usize {
     // returns the index just past a quoted / substitution construct that starts at i0 (or i0 + 1 when none)
     const ch = raw[start];
     var i = start;
@@ -2043,6 +2644,7 @@ fn skipQuotedRaw(raw: []const u8, start: usize) usize {
         },
         '$' => {
             if (i + 1 < raw.len and (raw[i + 1] == '(' or raw[i + 1] == '{')) {
+                if (P.closing(A, raw, i + 1, false)) |end| return end;
                 const open = raw[i + 1];
                 const close: u8 = if (open == '(') ')' else '}';
                 var depth: usize = 0;
@@ -2185,7 +2787,7 @@ fn braceFind(a: std.mem.Allocator, raw: []const u8) ?BraceHit {
     return null;
 }
 
-fn braceExpand(a: std.mem.Allocator, raw: []const u8, out: *u.Vec([]const u8)) void {
+pub fn braceExpand(a: std.mem.Allocator, raw: []const u8, out: *u.Vec([]const u8)) void {
     if (out.items.len > 100000) {
         out.push(raw);
         return;
@@ -2220,10 +2822,30 @@ fn declValue(w: []const u8) ?usize {
     return if (k < w.len and w[k] == '=') k + 1 else null;
 }
 
+pub fn shoptGet(name: []const u8) bool {
+    return shopt_on[shoptIndex(name) orelse return false];
+}
+pub fn shoptSet(name: []const u8, on: bool) bool {
+    const idx = shoptIndex(name) orelse return false;
+    shopt_on[idx] = on;
+    shoptSync(idx);
+    return true;
+}
+
 /// `decl`: these are for `export` or the like, whose assignments are not split.
-fn expandWords(a: std.mem.Allocator, words: []const []const u8, decl: bool) ShErr![][]const u8 {
+pub fn expandWords(a: std.mem.Allocator, words: []const []const u8, decl: bool) ShErr![][]const u8 {
     var out = u.Vec([]const u8).init(a);
-    for (words) |w0| {
+    if (zsh_mode) {
+        Z.csh_nomatch = false;
+        G.any_match = false;
+        if (opt_B and Z.opt(.braceccl)) return expandWordsPlain(a, C.braceSets(a, words), decl, &out);
+    }
+    return expandWordsPlain(a, words, decl, &out);
+}
+fn expandWordsPlain(a: std.mem.Allocator, words: []const []const u8, decl: bool, out_ptr: *u.Vec([]const u8)) ShErr![][]const u8 {
+    const out = out_ptr;
+    for (words) |w1| {
+        const w0 = if (zsh_mode and opt_B and std.mem.indexOf(u8, w1, "..") != null and std.mem.indexOfScalar(u8, w1, '$') != null) try Z.rangeEnds(a, w1) else w1;
         var bw = u.Vec([]const u8).init(a);
         if (opt_B and std.mem.indexOfScalar(u8, w0, '{') != null) braceExpand(a, w0, &bw) else bw.push(w0);
         for (bw.items) |w| {
@@ -2234,16 +2856,34 @@ fn expandWords(a: std.mem.Allocator, words: []const []const u8, decl: bool) ShEr
                 continue;
             };
             var e = Exp.init(a, true);
-            try expandInto(&e, w, false, false);
+            const eq = if (zsh_mode and Z.opt(.magicequalsubst)) std.mem.indexOf(u8, w, "=~") else null;
+            if (eq) |at| {
+                // a=~/x for all commands
+                try expandInto(&e, w[0 .. at + 1], false, false);
+                e.addQ(try expandOne(a, w[at + 1 ..], true), true);
+            } else try expandInto(&e, w, false, false);
+            if (zsh_mode and w.len == 0 and bw.items.len > 1) out.push(""); // {a,} is two words
             for (e.words()) |f| {
-                if (!opt_f and hasGlob(f)) globExpand(a, f, &out) else out.push(f.buf);
+                if (zsh_mode) {
+                    if (!opt_f and G.isPattern(f)) try G.expand(a, f, out) else out.push(f.buf);
+                    continue;
+                }
+                if (!opt_f and hasGlob(f)) {
+                    globExpand(a, f, out);
+                    if (sh_failglob and flow != .none) return error.Abort;
+                } else out.push(f.buf);
             }
         }
+    }
+    if (zsh_mode and Z.csh_nomatch) {
+        // cshnullglob: one of the patterns has to match
+        Z.csh_nomatch = false;
+        if (!G.any_match) return fatal(1, "no match", .{});
     }
     return out.items;
 }
 
-fn expandOne(a: std.mem.Allocator, word: []const u8, assign: bool) ShErr![]const u8 {
+pub fn expandOne(a: std.mem.Allocator, word: []const u8, assign: bool) ShErr![]const u8 {
     var e = Exp.init(a, false);
     e.assign = assign;
     try expandInto(&e, word, false, assign);
@@ -2256,6 +2896,8 @@ fn expandOne(a: std.mem.Allocator, word: []const u8, assign: bool) ShErr![]const
 
 // ===================== arithmetic =====================
 const ArithErr = error{ArithError};
+var arith_text: []const u8 = ""; // the expression being evaluated, for messages
+var arith_reported = false; // the reason of the ArithError has been printed
 
 const AP = struct {
     s: []const u8,
@@ -2340,7 +2982,7 @@ const AP = struct {
     fn varValue(self: *AP, name: []const u8) ArithErr!i64 {
         const v = lookup(self.a, name) orelse {
             if (opt_u) {
-                u.errf("sh: {s}: parameter not set\n", .{name});
+                unbound(name) catch {};
                 return error.ArithError;
             }
             return 0;
@@ -2562,14 +3204,16 @@ fn applyOp(op: []const u8, l: i64, r: i64) ArithErr!i64 {
     if (std.mem.eql(u8, op, "*")) return l *% r;
     if (std.mem.eql(u8, op, "/")) {
         if (r == 0) {
-            u.err("sh: arithmetic: division by 0\n");
+            if (bash_mode) serr("{s}: division by 0", .{arith_text}) else serr("arithmetic: division by 0", .{});
+            arith_reported = true;
             return error.ArithError;
         }
         return @divTrunc(l, r);
     }
     if (std.mem.eql(u8, op, "%")) {
         if (r == 0) {
-            u.err("sh: arithmetic: division by 0\n");
+            if (bash_mode) serr("{s}: division by 0", .{arith_text}) else serr("arithmetic: division by 0", .{});
+            arith_reported = true;
             return error.ArithError;
         }
         return @rem(l, r);
@@ -2589,13 +3233,18 @@ fn applyOp(op: []const u8, l: i64, r: i64) ArithErr!i64 {
 }
 
 fn evalArith(a: std.mem.Allocator, text: []const u8) ArithErr!i64 {
+    if (zsh_mode) return (Z.calc(a, text) catch return error.ArithError).int();
     var p = AP{ .s = text, .a = a };
     p.skip();
     if (p.i >= p.s.len) return 0;
+    const outer = arith_text;
+    arith_text = text[p.i..];
     const v = try p.expr();
+    arith_text = outer;
     p.skip();
     if (p.i < p.s.len) {
-        u.errf("sh: arithmetic: syntax error: \"{s}\"\n", .{text});
+        if (bash_mode) serr("{s}: arithmetic syntax error in expression (error token is \"{s}\")", .{ text, p.s[p.i..] }) else serr("arithmetic: syntax error: \"{s}\"", .{text});
+        arith_reported = true;
         return error.ArithError;
     }
     return v;
@@ -2609,6 +3258,12 @@ fn waitStatus(status: u32) u8 {
 
 fn checkTraps() void {
     if (pending_sigs == 0 or running_trap) return;
+    if (interactive and (bash_mode or zsh_mode) and trap_cmd[2] == null and pending_sigs & 4 != 0) {
+        // Ctrl-C: back to the prompt
+        pending_sigs &= ~@as(u64, 4);
+        last_status = 130;
+        if (!in_subshell) flow = .discard;
+    }
     var sig: u6 = 1;
     while (sig < 63) : (sig += 1) {
         const bit = @as(u64, 1) << sig;
@@ -2685,7 +3340,7 @@ var past: [64]struct { pid: i32 = 0, status: u8 = 0 } = @splat(.{});
 var past_n: usize = 0;
 
 // ===================== job control =====================
-var jc = false;
+pub var jc = false;
 var jc_tty: i32 = -1;
 var shell_pgid: i32 = 0;
 var tio_saved: [64]u8 = undefined;
@@ -2734,166 +3389,10 @@ fn jcParent(pid: i32, pgid: i32, fg: bool) void {
     if (fg) tcSetPgrp(pg);
 }
 
-fn redirText(o: *u.Vec(u8), r: P.Redir) void {
-    const sym: []const u8 = switch (r.op) {
-        .in => "<",
-        .out => ">",
-        .append => ">>",
-        .dup_in => "<&",
-        .dup_out => ">&",
-        .rdwr => "<>",
-        .clobber => ">|",
-        .heredoc => "<<",
-        .herestr => "<<<",
-        .both_out => "&>",
-        .both_append => "&>>",
-    };
-    const def: i32 = switch (r.op) {
-        .in, .dup_in, .rdwr, .heredoc, .herestr => 0,
-        else => 1,
-    };
-    if (r.fdvar.len > 0) {
-        o.push('{');
-        o.pushSlice(r.fdvar);
-        o.push('}');
-    } else if (r.fd != def and r.op != .both_out and r.op != .both_append) {
-        var b: [16]u8 = undefined;
-        o.pushSlice(u.bufPrint(&b, "{d}", .{r.fd}) catch "");
-    }
-    o.pushSlice(sym);
-    if (r.op == .heredoc) {
-        o.pushSlice("EOF");
-        return;
-    }
-    o.pushSlice(r.word);
-}
-
-fn nodeTextInto(o: *u.Vec(u8), n: *Node) void {
-    switch (n.kind) {
-        .simple => {
-            var first = true;
-            for (n.assigns) |as| {
-                if (!first) o.push(' ');
-                first = false;
-                o.pushSlice(as.name);
-                o.pushSlice(if (as.append) "+=" else "=");
-                o.pushSlice(as.value);
-            }
-            for (n.words) |w| {
-                if (!first) o.push(' ');
-                first = false;
-                o.pushSlice(w);
-            }
-            for (n.redirs) |r| {
-                if (!first) o.push(' ');
-                first = false;
-                redirText(o, r);
-            }
-        },
-        .pipeline => {
-            if (n.negate) o.pushSlice("! ");
-            for (n.children, 0..) |ch, i| {
-                if (i > 0) o.pushSlice(" | ");
-                nodeTextInto(o, ch);
-            }
-        },
-        .andor => {
-            for (n.children, 0..) |ch, i| {
-                if (i > 0) o.pushSlice(if (n.ops[i - 1] == '&') " && " else " || ");
-                nodeTextInto(o, ch);
-            }
-        },
-        .list => {
-            for (n.children, 0..) |ch, i| {
-                nodeTextInto(o, ch);
-                if (n.ops[i] == '&') o.pushSlice(" &") else if (i + 1 < n.children.len) o.push(';');
-                if (i + 1 < n.children.len) o.push(' ');
-            }
-        },
-        .subshell => {
-            o.pushSlice("( ");
-            if (n.children.len > 0) nodeTextInto(o, n.children[0]);
-            o.pushSlice(" )");
-        },
-        .group => {
-            o.pushSlice("{ ");
-            if (n.children.len > 0) nodeTextInto(o, n.children[0]);
-            o.pushSlice("; }");
-        },
-        .if_ => {
-            o.pushSlice("if ");
-            if (n.children.len > 0) nodeTextInto(o, n.children[0]);
-            o.pushSlice("; then ");
-            if (n.children.len > 1) nodeTextInto(o, n.children[1]);
-            o.pushSlice("; fi");
-        },
-        .while_, .until_ => {
-            o.pushSlice(if (n.kind == .while_) "while " else "until ");
-            if (n.children.len > 0) nodeTextInto(o, n.children[0]);
-            o.pushSlice("; do ");
-            if (n.children.len > 1) nodeTextInto(o, n.children[1]);
-            o.pushSlice("; done");
-        },
-        .for_, .select_ => {
-            o.pushSlice(if (n.kind == .for_) "for " else "select ");
-            o.pushSlice(n.name);
-            if (n.has_in) {
-                o.pushSlice(" in");
-                for (n.words) |w| {
-                    o.push(' ');
-                    o.pushSlice(w);
-                }
-            }
-            o.pushSlice("; do ");
-            if (n.children.len > 0) nodeTextInto(o, n.children[0]);
-            o.pushSlice("; done");
-        },
-        .for_arith => {
-            o.pushSlice("for ((");
-            if (n.words.len == 3) {
-                o.pushSlice(n.words[0]);
-                o.pushSlice("; ");
-                o.pushSlice(n.words[1]);
-                o.pushSlice("; ");
-                o.pushSlice(n.words[2]);
-            }
-            o.pushSlice(")); do ");
-            if (n.children.len > 0) nodeTextInto(o, n.children[0]);
-            o.pushSlice("; done");
-        },
-        .case_ => {
-            o.pushSlice("case ");
-            if (n.words.len > 0) o.pushSlice(n.words[0]);
-            o.pushSlice(" in ... esac");
-        },
-        .dbracket => {
-            o.pushSlice("[[");
-            for (n.words) |w| {
-                o.push(' ');
-                o.pushSlice(w);
-            }
-            o.pushSlice(" ]]");
-        },
-        .arith => {
-            o.pushSlice("((");
-            if (n.words.len > 0) o.pushSlice(n.words[0]);
-            o.pushSlice("))");
-        },
-        .time_ => {
-            o.pushSlice("time ");
-            if (n.children.len > 0) nodeTextInto(o, n.children[0]);
-        },
-        .funcdef => {
-            o.pushSlice(n.name);
-            o.pushSlice(" ()");
-        },
-    }
-}
-
 fn nodeText(a: std.mem.Allocator, n: *Node) []const u8 {
     var o = u.Vec(u8).init(a);
-    nodeTextInto(&o, n);
-    return o.items;
+    if (zsh_mode) @import("sh_zprint.zig").command(&o, n) else Print.command(&o, n);
+    return std.mem.trimEnd(u8, o.items, "\n");
 }
 
 fn jobNumExists(num: u32) bool {
@@ -2971,6 +3470,38 @@ fn jobStateText(a: std.mem.Allocator, j: Job) []const u8 {
     }
 }
 
+fn zshState(a: std.mem.Allocator, j: Job) []const u8 {
+    switch (j.state) {
+        .running => return "running",
+        .stopped => return if (j.stopsig == 20) "suspended" else if (j.stopsig == 21) "suspended (tty input)" else if (j.stopsig == 22) "suspended (tty output)" else "suspended (signal)",
+        .done => {
+            const st = j.status orelse 0;
+            if (st == 0) return "done";
+            if (st > 128) {
+                const t = a.dupe(u8, sigText(st - 128)) catch return "killed";
+                for (t) |*ch| ch.* = std.ascii.toLower(ch.*);
+                return t;
+            }
+            return u.allocPrint(a, "exit {d}", .{st}) catch "exit";
+        },
+    }
+}
+/// For the line editor of zsh, which tells at once when a job is done.
+pub fn jobsIdle() @import("sh_edit.zig").Idle {
+    if (!jc or !Z.opt(.notify)) return .sleep;
+    jcUpdate();
+    var some = false;
+    for (jobs.items) |j| {
+        if (j.num == 0) continue;
+        if (!j.notified and j.state != .running) return .report;
+        if (j.state == .running) some = true;
+    }
+    return if (some) .ask_again else .sleep;
+}
+pub fn jobsReport() void {
+    jcNotify(A);
+}
+
 fn printJobLine(a: std.mem.Allocator, j: Job, long: bool, to_err: bool) void {
     const cur = curJobNum();
     const prev = prevJobNum();
@@ -2978,6 +3509,11 @@ fn printJobLine(a: std.mem.Allocator, j: Job, long: bool, to_err: bool) void {
     const state = jobStateText(a, j);
     const amp: []const u8 = if (j.state == .running) " &" else "";
     var line: []const u8 = undefined;
+    if (zsh_mode) {
+        const t = zshState(a, j);
+        line = (if (long) u.allocPrint(a, "[{d}]  {c} {d} {s: <9}  {s}\n", .{ j.num, mark, j.pid, t, j.cmd }) else u.allocPrint(a, "[{d}]  {c} {s: <9}  {s}\n", .{ j.num, mark, t, j.cmd })) catch return;
+        return if (to_err) u.err(line) else u.out(line);
+    }
     if (long) {
         line = u.allocPrint(a, "[{d}]{c} {d} {s: <27}{s}{s}\n", .{ j.num, mark, j.pid, state, j.cmd, amp }) catch return;
     } else {
@@ -3102,12 +3638,13 @@ fn waitJob(pids: []const i32, pgid: i32, node: ?*Node, cmd: []const u8, record: 
             jcStopped(pids[idx..], pgid, node, cmd, st - 128);
             tcRestore();
         } else if (st > 128) tcRestore();
+        if (st == 130 and bash_mode) pending_sigs |= 4; // Ctrl-C also ends the loop or list around it
         if (!fg_stopped) if (findJobIdx(pgid)) |k| removeJobAt(k);
     }
     return st;
 }
 
-fn jobBySpec(spec0: []const u8) ?usize {
+pub fn jobBySpec(spec0: []const u8) ?usize {
     var spec = spec0;
     if (spec.len > 0 and spec[0] == '%') spec = spec[1..];
     if (spec.len == 0 or std.mem.eql(u8, spec, "+") or std.mem.eql(u8, spec, "%")) {
@@ -3161,7 +3698,7 @@ fn builtinJobs(a: std.mem.Allocator, args: []const []const u8) u8 {
     var want = u.Vec(usize).init(a);
     for (args[i..]) |sp| {
         if (jobBySpec(sp)) |k| want.push(k) else {
-            u.errf("sh: jobs: {s}: no such job\n", .{sp});
+            serr("jobs: {s}: no such job", .{sp});
             st = 1;
         }
     }
@@ -3199,19 +3736,19 @@ fn builtinFg(a: std.mem.Allocator, args: []const []const u8, is_bg: bool) u8 {
     if (specs.items.len == 0) specs.push("%+");
     for (specs.items) |sp| {
         const k = jobBySpec(sp) orelse {
-            u.errf("sh: {s}: {s}: no such job\n", .{ nm, if (args.len == 0) "current" else sp });
+            serr("{s}: {s}: no such job", .{ nm, if (args.len == 0) "current" else sp });
             st = 1;
             continue;
         };
         const j = jobs.items[k];
         if (j.state == .done) {
-            u.errf("sh: {s}: job has terminated\n", .{nm});
+            serr("{s}: job has terminated", .{nm});
             st = 1;
             continue;
         }
         if (is_bg) {
             if (j.state == .running) {
-                u.errf("sh: bg: job {d} already in background\n", .{j.num});
+                serr("bg: job {d} already in background", .{j.num});
                 st = 1;
                 continue;
             }
@@ -3219,10 +3756,10 @@ fn builtinFg(a: std.mem.Allocator, args: []const []const u8, is_bg: bool) u8 {
             jobs.items[k].state = .running;
             jobs.items[k].notified = true;
             makeCurrent(j.num);
-            u.outf("[{d}]{c} {s} &\n", .{ j.num, @as(u8, if (j.num == curJobNum()) '+' else if (j.num == prevJobNum()) '-' else ' '), j.cmd });
+            if (zsh_mode) u.outf("[{d}]  {c} continued  {s}\n", .{ j.num, @as(u8, if (j.num == curJobNum()) '+' else if (j.num == prevJobNum()) '-' else ' '), j.cmd }) else u.outf("[{d}]{c} {s} &\n", .{ j.num, @as(u8, if (j.num == curJobNum()) '+' else if (j.num == prevJobNum()) '-' else ' '), j.cmd });
             continue;
         }
-        u.outf("{s}\n", .{j.cmd});
+        if (zsh_mode) u.outf("[{d}]  {c} {s: <9}  {s}\n", .{ j.num, @as(u8, if (j.num == curJobNum()) '+' else if (j.num == prevJobNum()) '-' else ' '), if (j.state == .stopped) "continued" else "running", j.cmd }) else u.outf("{s}\n", .{j.cmd});
         jobs.items[k].state = .running;
         makeCurrent(j.num);
         tcSetPgrp(j.pid);
@@ -3246,7 +3783,7 @@ fn builtinDisown(a: std.mem.Allocator, args: []const []const u8) u8 {
         }
         any = true;
         const k = jobBySpec(x) orelse {
-            u.errf("sh: disown: {s}: no such job\n", .{x});
+            serr("disown: {s}: no such job", .{x});
             st = 1;
             continue;
         };
@@ -3278,7 +3815,7 @@ fn killArgs(a: std.mem.Allocator, argv: []const []const u8) []const []const u8 {
                 }
                 out.push(u.allocPrint(a, "-{d}", .{jobs.items[k].pid}) catch x);
             } else {
-                u.errf("sh: kill: {s}: no such job\n", .{x});
+                serr("kill: {s}: no such job", .{x});
                 out.push("0");
             }
         } else out.push(x);
@@ -3286,7 +3823,19 @@ fn killArgs(a: std.mem.Allocator, argv: []const []const u8) []const []const u8 {
     return out.items;
 }
 
+/// Children of "&!", which are no jobs.
+var loose = u.Vec(i32).init(A);
 fn reapBg() void {
+    var k: usize = 0;
+    while (k < loose.items.len) {
+        var st: u32 = 0;
+        if (linux.waitpid(loose.items[k], &st, 1) == 0) {
+            k += 1;
+            continue;
+        }
+        loose.items[k] = loose.items[loose.items.len - 1];
+        loose.pop();
+    }
     if (jc) {
         // reported (and then forgotten) only before the next prompt: until then the line may
         // use them, however late it gets there, as in `cmd & kill %1; wait %1`
@@ -3342,8 +3891,11 @@ fn childInit() void {
         trap_touched = false;
     }
     in_subshell = true;
+    subshell_level += 1;
     jobs.items.len = 0;
+    loose.items.len = 0;
     trap_exit = null;
+    if (!opt_T) trap_debug = null;
     if (!opt_E) trap_err = null;
     var sig: usize = 1;
     while (sig < 64) : (sig += 1) {
@@ -3377,7 +3929,7 @@ fn exitChild(status: u8) noreturn {
     linux.exit_group(code);
 }
 
-fn cmdSubst(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
+pub fn cmdSubst(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
     const tt = std.mem.trim(u8, text, " \t\n");
     if (tt.len > 1 and tt[0] == '<' and tt[1] != '<' and tt[1] != '(' and tt[1] != '&') {
         const wd = std.mem.trim(u8, tt[1..], " \t");
@@ -3390,7 +3942,7 @@ fn cmdSubst(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
                 cmdsub_status = 0;
                 return a.dupe(u8, d) catch return error.OutOfMemory;
             }
-            u.errf("sh: {s}: No such file or directory\n", .{path});
+            if (zsh_mode) serr("no such file or directory: {s}", .{path}) else serr("{s}: No such file or directory", .{path});
             last_status = 1;
             cmdsub_status = 1;
             return "";
@@ -3406,6 +3958,7 @@ fn cmdSubst(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
         _ = linux.close(fds[1]);
         childInit();
         cmd_mode = false;
+        if (!posix and !shoptGet("inherit_errexit")) opt_e = false;
         const st = evalString(text);
         exitChild(st);
     }
@@ -3421,12 +3974,128 @@ fn cmdSubst(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
     _ = linux.close(fds[0]);
     last_status = waitFor(@intCast(pid_raw));
     cmdsub_status = last_status;
+    if (bash_mode and std.mem.indexOfScalar(u8, out.items, 0) != null) {
+        serr("warning: command substitution: ignored null byte in input", .{});
+        var kept: usize = 0;
+        for (out.items) |ch| if (ch != 0) {
+            out.items[kept] = ch;
+            kept += 1;
+        };
+        out.items.len = kept;
+    }
     var s = out.items;
     while (s.len > 0 and s[s.len - 1] == '\n') s = s[0 .. s.len - 1];
     return s;
 }
 
 var cmdsub_status: u8 = 0;
+
+/// Standard output into a file in memory, for what runs in the shell itself.
+const Capture = struct {
+    file: i32,
+    saved: i32,
+
+    fn start() ?Capture {
+        u.flush();
+        const mfd = linux.memfd_create("sh-capture", linux.MFD.CLOEXEC);
+        const saved = linux.fcntl(1, 1030, 10);
+        if (!u.ok(mfd)) return null;
+        _ = linux.dup2(@intCast(mfd), 1);
+        return .{ .file = @intCast(mfd), .saved = if (u.ok(saved)) @intCast(saved) else -1 };
+    }
+    fn end(self: Capture, a: std.mem.Allocator) []const u8 {
+        u.flush();
+        if (self.saved >= 0) {
+            _ = linux.dup2(self.saved, 1);
+            _ = linux.close(self.saved);
+        } else _ = linux.close(1);
+        _ = u.seek(self.file, 0, 0);
+        var all = u.Vec(u8).init(a);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const r = linux.read(self.file, &buf, buf.len);
+            if (!u.ok(r) or r == 0) break;
+            all.pushSlice(buf[0..r]);
+        }
+        _ = linux.close(self.file);
+        return all.items;
+    }
+};
+
+/// ${ commands; } runs in this shell and gives its output, ${| commands; } gives $REPLY.
+fn hereSubst(a: std.mem.Allocator, body: []const u8) ShErr![]const u8 {
+    var result: []const u8 = "";
+    if (body[0] == '|') {
+        const old = copyVar(vars.get("REPLY"));
+        dropVar("REPLY");
+        _ = evalString(body[1..]);
+        result = a.dupe(u8, getVar("REPLY") orelse "") catch return error.OutOfMemory;
+        restoreVar("REPLY", old);
+    } else {
+        const cap = Capture.start() orelse return fatal(1, "cannot create a temporary file", .{});
+        _ = evalString(body);
+        result = cap.end(a);
+        while (result.len > 0 and result[result.len - 1] == '\n') result = result[0 .. result.len - 1];
+    }
+    if (flow == .return_) flow = .none;
+    cmdsub_status = last_status;
+    return if (flow == .none) result else error.Abort;
+}
+
+/// Of zsh: for `read -p` and `print -p`.
+pub var coproc_ends = [2]i32{ -1, -1 };
+/// coproc: the command with both ends in ${NAME[0]} (its output) and ${NAME[1]} (its input).
+fn execCoproc(n: *Node) u8 {
+    var from: [2]i32 = undefined;
+    var to: [2]i32 = undefined;
+    if (!u.ok(linux.pipe2(&from, .{ .CLOEXEC = true })) or !u.ok(linux.pipe2(&to, .{ .CLOEXEC = true }))) {
+        serr("cannot create pipe", .{});
+        return 1;
+    }
+    const pid_raw = forkShell();
+    if (u.errno(pid_raw) != .SUCCESS) {
+        serr("fork failed", .{});
+        return 1;
+    }
+    if (pid_raw == 0) {
+        jcChild(0, false);
+        childInit();
+        _ = linux.dup2(to[0], 0);
+        _ = linux.dup2(from[1], 1);
+        for ([_]i32{ from[0], from[1], to[0], to[1] }) |fd| if (fd > 2) {
+            _ = linux.close(fd);
+        };
+        const ch = n.children[0];
+        exitChild(if (ch.kind == .simple) execSimple(ch, true) else execNode(ch));
+    }
+    _ = linux.close(from[1]);
+    _ = linux.close(to[0]);
+    var ends = [2]i32{ from[0], to[1] };
+    for (&ends) |*fd| {
+        // out of the way of the numbers that scripts use
+        const high = linux.fcntl(fd.*, 1030, 60);
+        if (!u.ok(high)) continue;
+        _ = linux.close(fd.*);
+        fd.* = @intCast(high);
+    }
+    const pid: i32 = @intCast(pid_raw);
+    var arena = takeArena();
+    defer giveArena(&arena);
+    const a = arena.allocator();
+    if (zsh_mode) {
+        for (coproc_ends) |fd| if (fd >= 0) {
+            _ = linux.close(fd);
+        };
+        coproc_ends = ends;
+        startedJob(pid, n);
+        return 0;
+    }
+    _ = setElem(a, n.name, "0", fmtU(a, ends[0]), false);
+    _ = setElem(a, n.name, "1", fmtU(a, ends[1]), false);
+    _ = setVar(u.allocPrint(a, "{s}_PID", .{n.name}) catch return 1, fmtU(a, pid));
+    startedJob(pid, n);
+    return 0;
+}
 
 const PsEntry = struct { fd: i32, pid: i32 };
 var ps_list = u.Vec(PsEntry).init(A);
@@ -3437,7 +4106,9 @@ fn procSubst(a: std.mem.Allocator, text: []const u8, is_input: bool) ShErr![]con
     const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) return fatal(1, "fork failed", .{});
     if (pid_raw == 0) {
-        for (ps_list.items) |pe| _ = linux.close(pe.fd);
+        for (ps_list.items) |pe| if (pe.fd >= 0) {
+            _ = linux.close(pe.fd);
+        };
         if (is_input) {
             _ = linux.close(fds[0]);
             _ = linux.dup2(fds[1], 1);
@@ -3453,15 +4124,48 @@ fn procSubst(a: std.mem.Allocator, text: []const u8, is_input: bool) ShErr![]con
     }
     const mine = if (is_input) fds[0] else fds[1];
     _ = linux.close(if (is_input) fds[1] else fds[0]);
-    ps_list.push(.{ .fd = mine, .pid = @intCast(pid_raw) });
+    last_ps = @intCast(pid_raw);
+    ps_list.push(.{ .fd = mine, .pid = last_ps });
     return u.allocPrint(a, "/dev/fd/{d}", .{mine}) catch return error.OutOfMemory;
 }
 
+/// The last <(...) or >(...), for $sysparams.
+pub fn procSubstPid() i32 {
+    return last_ps;
+}
+var last_ps: i32 = 0;
+
+/// Files of =(...), which go away with the command that they are for.
+var temp_files = u.Vec([]const u8).init(A);
+fn tempSubst(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
+    const path = std.mem.concat(a, u8, &.{ getVar("TMPPREFIX") orelse "/tmp/zsh", "XXXXXX" }) catch return error.OutOfMemory;
+    const z = u.zstr(path);
+    const fd = c.mkstemp(@constCast(z.ptr));
+    if (fd < 0) return fatal(1, "process substitution failed", .{});
+    const pid = forkShell();
+    if (pid == 0) {
+        _ = linux.dup2(fd, 1);
+        childInit();
+        exitChild(evalString(text));
+    }
+    _ = linux.close(fd);
+    if (u.ok(pid)) _ = waitFor(@intCast(pid));
+    temp_files.push(own(z));
+    return a.dupe(u8, z) catch return error.OutOfMemory;
+}
+
 fn psCleanup(mark: usize) void {
+    if (temp_files.items.len > 0 and !in_subshell and func_depth == 0) {
+        for (temp_files.items) |x| {
+            _ = linux.unlink(u.zstr(x));
+            A.free(x);
+        }
+        temp_files.items.len = 0;
+    }
     while (ps_list.items.len > mark) {
         const pe = ps_list.items[ps_list.items.len - 1];
         ps_list.pop();
-        _ = linux.close(pe.fd);
+        if (pe.fd >= 0) _ = linux.close(pe.fd);
         var status: u32 = 0;
         _ = linux.wait4(pe.pid, &status, 0, null);
     }
@@ -3490,7 +4194,7 @@ fn restoreFds(saves: *u.Vec(Saved)) void {
 }
 
 fn redirErr(comptime fmt: []const u8, args: anytype) bool {
-    u.errf("sh: " ++ fmt ++ "\n", args);
+    serr(fmt, args);
     last_status = 1;
     return false;
 }
@@ -3502,8 +4206,63 @@ fn moveFd(fd: i32, target: i32) bool {
     return u.ok(rc);
 }
 
+/// zsh: `> a > b` writes to both, `< a < b` reads one after the other.
+fn sharesFd(redirs: []const P.Redir, k: usize) bool {
+    const r = redirs[k];
+    if (r.fdvar.len > 0 or !Z.opt(.multios)) return false;
+    const input = r.op == .in;
+    if (!input and r.op != .out and r.op != .append and r.op != .clobber) return false;
+    for (redirs[0..k]) |x| if (x.fd == r.fd and x.fdvar.len == 0) {
+        if (if (input) x.op == .in else x.op == .out or x.op == .append or x.op == .clobber) return true;
+    };
+    return false;
+}
+fn hasShared(redirs: []const P.Redir) bool {
+    if (!zsh_mode or redirs.len < 2) return false;
+    for (1..redirs.len) |k| if (sharesFd(redirs, k)) return true;
+    return false;
+}
+/// Puts a process between `fd`, which has been opened already, and the file `second`.
+fn shareFd(fd: i32, second: i32, input: bool) bool {
+    var fds: [2]i32 = undefined;
+    if (!u.ok(linux.pipe(&fds))) return false;
+    const pid = forkShell();
+    if (pid == 0) {
+        childInit();
+        const mine = if (input) fds[1] else fds[0];
+        _ = linux.close(if (input) fds[0] else fds[1]);
+        var buf: [8192]u8 = undefined;
+        const from = [_]i32{ if (input) fd else mine, second };
+        for (from[0 .. 1 + @as(usize, @intFromBool(input))]) |f| while (true) {
+            const n = linux.read(f, &buf, buf.len);
+            if (u.errno(n) == .INTR) continue;
+            if (!u.ok(n) or n == 0) break;
+            const to = [_]i32{ if (input) mine else fd, second };
+            for (to[0 .. 2 - @as(usize, @intFromBool(input))]) |t| {
+                var at: usize = 0;
+                while (at < n) {
+                    const w = linux.write(t, buf[at..].ptr, n - at);
+                    if (!u.ok(w)) break;
+                    at += w;
+                }
+            }
+        };
+        linux.exit_group(0);
+    }
+    _ = linux.close(second);
+    _ = linux.dup2(if (input) fds[0] else fds[1], fd);
+    _ = linux.close(fds[0]);
+    _ = linux.close(fds[1]);
+    if (!u.ok(pid)) return false;
+    ps_list.push(.{ .fd = -1, .pid = @intCast(pid) });
+    return true;
+}
+fn openError(path: []const u8, en: linux.E) bool {
+    return redirErr("{s}: {s}", .{ lowerErr(en), path });
+}
+
 fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Saved)) bool {
-    for (redirs) |r0| {
+    for (redirs, 0..) |r0, at| {
         var r = r0;
         if (r.fdvar.len > 0) {
             if ((r.op == .dup_out or r.op == .dup_in) and std.mem.eql(u8, r.word, "-")) {
@@ -3530,7 +4289,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                 }
                 if (r.op == .out and opt_C) {
                     if (u.stat(path, true)) |st| {
-                        if (st.mode & linux.S.IFMT == linux.S.IFREG) return redirErr("cannot create {s}: File exists", .{path});
+                        if (st.mode & linux.S.IFMT == linux.S.IFREG) return if (zsh_mode) openError(path, .EXIST) else redirErr("cannot create {s}: File exists", .{path});
                     }
                     flags.EXCL = false;
                 }
@@ -3539,8 +4298,13 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                 const rc = u.open(z.set(path), flags, 0o666);
                 if (!u.ok(rc)) {
                     const en = u.errno(rc);
+                    if (zsh_mode) return openError(path, en);
                     if (r.op == .in or en == .NOENT and r.op == .rdwr) return redirErr("cannot open {s}: {s}", .{ path, u.strerr(en) });
                     return redirErr("cannot create {s}: {s}", .{ path, u.strerr(en) });
+                }
+                if (zsh_mode and sharesFd(redirs, at)) {
+                    if (!shareFd(r.fd, @intCast(rc), r.op == .in)) return redirErr("cannot create pipe", .{});
+                    continue;
                 }
                 if (!moveFd(@intCast(rc), r.fd)) return redirErr("{d}: Bad file descriptor", .{r.fd});
             },
@@ -3552,7 +4316,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                 }
                 const src = std.fmt.parseInt(i32, w, 10) catch return redirErr("{s}: bad fd number", .{w});
                 if (src == r.fd) continue;
-                if (!u.ok(linux.dup2(src, r.fd))) return redirErr("{d}: Bad file descriptor", .{src});
+                if (!u.ok(linux.dup2(src, r.fd))) return if (zsh_mode) redirErr("{d}: bad file descriptor", .{src}) else redirErr("{d}: Bad file descriptor", .{src});
             },
             .herestr => {
                 var e = Exp.init(a, false);
@@ -3586,7 +4350,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                 var z = u.PathZ{};
                 defer z.deinit();
                 const rc = u.open(z.set(path), flags, 0o666);
-                if (!u.ok(rc)) return redirErr("cannot create {s}: {s}", .{ path, u.strerr(u.errno(rc)) });
+                if (!u.ok(rc)) return if (zsh_mode) openError(path, u.errno(rc)) else redirErr("cannot create {s}: {s}", .{ path, u.strerr(u.errno(rc)) });
                 saveFd(saves, 2);
                 if (!u.ok(linux.dup2(@intCast(rc), 2))) return redirErr("2: Bad file descriptor", .{});
                 if (!moveFd(@intCast(rc), 1)) return redirErr("1: Bad file descriptor", .{});
@@ -3620,20 +4384,40 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
 }
 
 // ===================== execution =====================
+/// Before a command: note it for $BASH_COMMAND and run the DEBUG trap.
+fn beforeCommand(n: *Node) void {
+    if (running_trap) return;
+    cur_cmd = n;
+    const cmd = trap_debug orelse return;
+    if (!opt_T and frames.items.len > trap_debug_depth) return;
+    runTrap(cmd);
+}
+fn runTrap(cmd: []const u8) void {
+    running_trap = true;
+    const saved = last_status;
+    const line = cur_line;
+    _ = evalString(cmd);
+    cur_line = line;
+    last_status = saved;
+    running_trap = false;
+}
+
 fn errCheck(status: u8) void {
     if (status == 0 or noerr > 0 or flow == .exit_ or flow == .discard) return;
     if (trap_err) |cmd| {
         // functions do not inherit it without `set -E`
         if (!running_trap and (opt_E or func_depth <= trap_err_depth)) {
-            running_trap = true;
             const saved = last_status;
-            _ = evalString(cmd);
+            last_status = status;
+            runTrap(cmd);
             last_status = saved;
-            running_trap = false;
         }
     }
     if (opt_e) {
         flow = .exit_;
+        flow_n = status;
+    } else if (zsh_mode and Z.opt(.errreturn)) {
+        flow = if (func_depth + source_depth > 0) .return_ else .exit_;
         flow_n = status;
     }
 }
@@ -3644,16 +4428,26 @@ fn execNode(n: *Node) u8 {
         .andor => execAndOr(n),
         .pipeline => execPipeline(n),
         .simple => execSimple(n, false),
-        .subshell, .group, .if_, .while_, .until_, .for_, .case_, .for_arith, .dbracket, .arith, .select_ => execCompound(n),
+        .subshell, .group, .if_, .while_, .until_, .for_, .case_, .for_arith, .dbracket, .arith, .select_, .repeat_, .anon, .always => execCompound(n),
+        .autoload => 1,
+        .coproc => execCoproc(n),
         .time_ => execTime(n),
         .funcdef => blk: {
-            if (funcs.getPtr(n.name)) |body| body.* = n.children[0] else funcs.put(A, own(n.name), n.children[0]) catch break :blk 1;
+            if (posix and bash_mode and isSpecial(n.name)) {
+                serr("`{s}': is a special builtin", .{n.name});
+                break :blk 1;
+            }
+            // zsh: function name"$suffix"() { ... }
+            const name = if (zsh_mode and std.mem.indexOfAny(u8, n.name, "$\"'\\`") != null) A.dupe(u8, expandOne(u.alloc, n.name, false) catch break :blk 1) catch break :blk 1 else n.name;
+            if (funcs.getPtr(name)) |body| body.* = n.children[0] else funcs.put(A, own(name), n.children[0]) catch break :blk 1;
+            func_source.put(A, funcs.getKey(name).?, if (cur_source.len > 0) cur_source else if (zsh_mode) script_name else shellName()) catch {};
+            if (zsh_mode and std.mem.startsWith(u8, name, "TRAP")) trapFunction(name);
             break :blk 0;
         },
     };
     last_status = st;
     switch (n.kind) {
-        .simple, .subshell, .group, .if_, .while_, .until_, .for_, .case_, .for_arith, .dbracket, .arith => {
+        .simple, .subshell, .group, .if_, .while_, .until_, .for_, .case_, .for_arith, .dbracket, .arith, .repeat_, .anon, .always => {
             pipestatus[0] = st;
             pipestatus_n = 1;
         },
@@ -3666,8 +4460,14 @@ fn execList(n: *Node) u8 {
     var st: u8 = 0;
     for (n.children, 0..) |ch, i| {
         if (flow != .none) break;
-        if (n.ops[i] == '&') {
+        if (n.ops[i] == '&' or n.ops[i] == '!') {
+            quiet_job = n.ops[i] == '!';
+            defer quiet_job = false;
             st = execBackground(ch);
+            if (n.ops[i] == '!' and jobs.items.len > 0) { // no job of the shell
+                loose.push(jobs.items[jobs.items.len - 1].pid);
+                jobs.pop();
+            }
         } else {
             st = execNode(ch);
         }
@@ -3680,7 +4480,7 @@ fn execList(n: *Node) u8 {
 fn execBackground(n: *Node) u8 {
     const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) {
-        u.err("sh: fork failed\n");
+        serr("fork failed", .{});
         return 1;
     }
     if (pid_raw == 0) {
@@ -3696,15 +4496,20 @@ fn execBackground(n: *Node) u8 {
         const st = if (n.kind == .simple) execSimple(n, true) else execNode(n);
         exitChild(st);
     }
-    last_bg = @intCast(pid_raw);
+    startedJob(@intCast(pid_raw), n);
+    return 0;
+}
+
+var quiet_job = false; // of "&!"
+fn startedJob(pid: i32, n: *Node) void {
+    last_bg = pid;
     jcParent(last_bg, 0, false);
     if (jc) {
         const num = nextJobNum();
         jobs.push(.{ .pid = last_bg, .status = null, .num = num, .cmd = nodeText(A, n), .pids = dupPids(&.{last_bg}), .notified = true });
         makeCurrent(num);
-        u.errf("[{d}] {d}\n", .{ num, last_bg });
+        if (!in_subshell and !quiet_job) u.errf("[{d}] {d}\n", .{ num, last_bg });
     } else jobs.push(.{ .pid = last_bg, .status = null });
-    return 0;
 }
 
 fn execAndOr(n: *Node) u8 {
@@ -3746,11 +4551,11 @@ fn execPipeline(n: *Node) u8 {
         var fds: [2]i32 = .{ -1, -1 };
         if (i + 1 < count) {
             if (u.errno(linux.pipe(&fds)) != .SUCCESS) {
-                u.err("sh: pipe failed\n");
+                serr("pipe failed", .{});
                 break;
             }
         }
-        if (i + 1 == count and sh_lastpipe and !interactive and prev_read >= 0) {
+        if (i + 1 == count and prev_read >= 0 and (sh_lastpipe and !interactive or zsh_mode and staysHere(n.children[i]))) {
             // last element runs in the current shell
             const saved0 = linux.dup(0);
             _ = linux.dup2(prev_read, 0);
@@ -3767,7 +4572,7 @@ fn execPipeline(n: *Node) u8 {
         }
         const pid_raw = forkShell();
         if (u.errno(pid_raw) != .SUCCESS) {
-            u.err("sh: fork failed\n");
+            serr("fork failed", .{});
             break;
         }
         if (pid_raw == 0) {
@@ -3797,6 +4602,7 @@ fn execPipeline(n: *Node) u8 {
     var any_fail: u8 = 0;
     if (pids.items.len > 0) {
         st = waitJob(pids.items, pids.items[0], n, "", true);
+        if (bash_mode) cur_line = n.children[count - 1].line;
         for (pipestatus[0..pipestatus_n]) |ps| if (ps != 0) {
             any_fail = ps;
         };
@@ -3819,6 +4625,29 @@ fn execPipeline(n: *Node) u8 {
     return st;
 }
 
+/// zsh runs the last part of a pipeline itself, unless that is another program.
+fn staysHere(n: *Node) bool {
+    if (n.kind == .subshell) return false;
+    if (n.kind != .simple or n.words.len == 0) return true;
+    return funcs.contains(n.words[0]) or C.isBuiltin(n.words[0]);
+}
+/// TRAPINT() { ... } is a trap.
+fn trapFunction(name: []const u8) void {
+    const sig = sigByName(if (std.mem.eql(u8, name[4..], "ZERR")) "ERR" else name[4..]) orelse return;
+    var arena = takeArena();
+    defer giveArena(&arena);
+    const a = arena.allocator();
+    _ = builtinTrap(a, &.{ std.mem.concat(a, u8, &.{ name, " ", fmtU(a, sig) }) catch return, if (sig == 65) "ERR" else name[4..] });
+}
+pub fn dropFunction(name: []const u8) void {
+    _ = funcs.remove(name);
+    _ = func_exported.remove(name);
+}
+
+fn aliasesOn() bool {
+    if (zsh_mode) return Z.opt(.aliases);
+    return posix or interactive or shoptGet("expand_aliases");
+}
 fn aliasLookup(name: []const u8) ?[]const u8 {
     return aliases.get(name);
 }
@@ -3845,8 +4674,19 @@ fn execCompound(n: *Node) u8 {
         .for_arith => execForArith(n, a),
         .select_ => execSelect(n, a),
         .case_ => execCase(n, a),
-        .dbracket => execDbracket(n, a),
-        .arith => execArithCmd(n, a),
+        .dbracket, .arith => blk: {
+            cur_line = n.line;
+            beforeCommand(n);
+            break :blk if (n.kind == .arith) execArithCmd(n, a) else execDbracket(n, a);
+        },
+        .repeat_ => execRepeat(n, a),
+        .anon => blk: {
+            var argv = u.Vec([]const u8).init(a);
+            argv.push("(anon)");
+            argv.pushSlice(expandWords(a, n.words, false) catch break :blk 1);
+            break :blk callFunction(n.children[0], argv.items);
+        },
+        .always => execAlways(n),
         else => 0,
     };
     if (saves.items.len > 0) restoreFds(&saves);
@@ -3854,10 +4694,42 @@ fn execCompound(n: *Node) u8 {
     return st;
 }
 
+fn execRepeat(n: *Node, a: std.mem.Allocator) u8 {
+    var st: u8 = 0;
+    var left = (Z.calc(a, expandOne(a, n.words[0], false) catch return 1) catch return 1).int();
+    loop_depth += 1;
+    defer loop_depth -= 1;
+    while (left > 0) : (left -= 1) {
+        st = execNode(n.children[0]);
+        checkTraps();
+        if (loopFlow() == .stop) break;
+    }
+    return st;
+}
+/// { ... } always { ... }: the second part runs whatever the first one did.
+pub var failed_hard = false;
+fn execAlways(n: *Node) u8 {
+    failed_hard = false;
+    const st = execNode(n.children[0]);
+    const f = flow;
+    const k = flow_n;
+    // the shell itself is about to end
+    if (f == .return_ and func_depth + source_depth == 0 or f == .exit_ and (func_depth == 0 or failed_hard)) return st;
+    _ = setVar("TRY_BLOCK_ERROR", if (f == .discard) "1" else "0");
+    flow = .none;
+    last_status = st;
+    _ = execNode(n.children[1]);
+    if (flow == .none and !(f == .discard and std.mem.eql(u8, getVar("TRY_BLOCK_ERROR") orelse "", "0"))) {
+        flow = f;
+        flow_n = k;
+    }
+    return st;
+}
+
 fn execSubshell(n: *Node, a: std.mem.Allocator) u8 {
     const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) {
-        u.err("sh: fork failed\n");
+        serr("fork failed", .{});
         return 1;
     }
     if (pid_raw == 0) {
@@ -3871,6 +4743,10 @@ fn execSubshell(n: *Node, a: std.mem.Allocator) u8 {
     jcParent(@intCast(pid_raw), 0, true);
     const one = [1]i32{@intCast(pid_raw)};
     const st = waitJob(&one, @intCast(pid_raw), n, "", false);
+    if (bash_mode) {
+        cur_line = n.line;
+        if (!running_trap) cur_cmd = n;
+    }
     errCheck(st);
     return st;
 }
@@ -3941,17 +4817,41 @@ fn execFor(n: *Node, a: std.mem.Allocator) u8 {
     }
     loop_depth += 1;
     defer loop_depth -= 1;
+    if (std.mem.indexOfScalar(u8, n.name, ' ') != null) {
+        // zsh: for a b in ...
+        var at: usize = 0;
+        while (at < items.len) {
+            cur_line = n.line;
+            var names = std.mem.splitScalar(u8, n.name, ' ');
+            while (names.next()) |nm| : (at += 1) if (!setLoopVar(a, nm, if (at < items.len) items[at] else "")) return 1;
+            st = execNode(n.children[0]);
+            checkTraps();
+            if (loopFlow() == .stop) break;
+        }
+        return st;
+    }
     for (items) |it| {
-        if (!setVar(n.name, it)) return 1;
+        cur_line = n.line;
+        beforeCommand(n);
+        if (opt_x and zsh_mode) traceText(std.mem.concat(a, u8, &.{ n.name, "=", it }) catch "") else if (opt_x) traceText(std.mem.concat(a, u8, &.{ "for ", n.name, " in ", std.mem.join(a, " ", if (n.has_in) n.words else &.{"\"$@\""}) catch "" }) catch "");
+        if (!setLoopVar(a, n.name, it)) return 1;
         st = execNode(n.children[0]);
         checkTraps();
         if (loopFlow() == .stop) break;
     }
     return st;
 }
+/// zsh: `for 1 in ...` changes the parameters
+fn setLoopVar(a: std.mem.Allocator, name: []const u8, val: []const u8) bool {
+    if (std.ascii.isDigit(name[0])) return Z.setScalar(a, name, val, false) catch false;
+    return setVar(name, val);
+}
 
 fn execCase(n: *Node, a: std.mem.Allocator) u8 {
+    cur_line = n.line;
+    beforeCommand(n);
     const word = expandOne(a, n.words[0], false) catch return last_status;
+    if (opt_x and !zsh_mode) traceText(std.mem.concat(a, u8, &.{ "case ", quoteAsNeeded(a, word), " in" }) catch "");
     var st: u8 = 0;
     var i: usize = 0;
     var forced = false; // ";&" runs the next body without testing
@@ -3959,9 +4859,10 @@ fn execCase(n: *Node, a: std.mem.Allocator) u8 {
         const item = n.cases[i];
         var hit = forced;
         forced = false;
+        if (opt_x and zsh_mode and !hit) traceText(std.mem.concat(a, u8, &.{ "case ", word, " (", std.mem.join(a, " | ", item.patterns) catch "", ")" }) catch "");
         if (!hit) for (item.patterns) |p| {
             const pat = patternFrom(a, p, false) catch return last_status;
-            if (fnm(pat, word)) {
+            if (if (zsh_mode) G.test_(a, pat, word) else fnm(pat, word)) {
                 hit = true;
                 break;
             }
@@ -3972,7 +4873,7 @@ fn execCase(n: *Node, a: std.mem.Allocator) u8 {
             forced = true;
             continue;
         }
-        if (item.term == 2) continue;
+        if (item.term >= 2) continue;
         return st;
     }
     return st;
@@ -3988,8 +4889,18 @@ fn arithText(a: std.mem.Allocator, expr: []const u8) ?i64 {
 }
 
 fn execArithCmd(n: *Node, a: std.mem.Allocator) u8 {
+    if (opt_x) traceText(std.mem.concat(a, u8, &.{ if (zsh_mode) "((  " else "((", if (zsh_mode) std.mem.trim(u8, n.words[0], " ") else n.words[0], if (zsh_mode) "  ))" else "))" }) catch "");
+    if (zsh_mode) {
+        const x = Z.calc(a, quotedOrFail(a, n.words[0]) catch return 1) catch {
+            // only this command fails
+            if (flow == .exit_ or flow == .discard) flow = .none;
+            return 2;
+        };
+        return @intFromBool(!x.truth());
+    }
     const v = arithText(a, n.words[0]) orelse {
         last_status = 1;
+        arith_reported = false;
         return 1;
     };
     return if (v != 0) 0 else 1;
@@ -4028,7 +4939,7 @@ fn execSelect(n: *Node, a: std.mem.Allocator) u8 {
     var show = true;
     while (true) {
         if (show) {
-            for (items.items, 0..) |it, k| u.errf("{d}) {s}\n", .{ k + 1, it });
+            if (zsh_mode) C.selectList(items.items) else for (items.items, 0..) |it, k| u.errf("{d}) {s}\n", .{ k + 1, it });
         }
         show = false;
         u.err(getVar("PS3") orelse "#? ");
@@ -4078,12 +4989,74 @@ fn execTime(n: *Node) u8 {
     const rs = @max(real_ms, 0);
     const us = @max(user_ms, 0);
     const ss = @max(sys_ms, 0);
-    if (n.has_in) {
+    if (zsh_mode) {
+        const what = n.children[0];
+        // nothing for what the shell does by itself
+        if (what.kind == .pipeline or what.kind == .subshell or what.kind == .simple and !staysHere(what)) C.printTimes(nodeText(A, what), rs, us, ss);
+        return st;
+    }
+    const format = if (n.has_in or posix) null else getVar("TIMEFORMAT");
+    if (format) |fm| {
+        if (fm.len > 0) printTimes(fm, rs, us, ss);
+    } else if (n.has_in) {
         u.errf("real {d}.{d:0>2}\nuser {d}.{d:0>2}\nsys {d}.{d:0>2}\n", .{ @divTrunc(rs, 1000), @divTrunc(@mod(rs, 1000), 10), @divTrunc(us, 1000), @divTrunc(@mod(us, 1000), 10), @divTrunc(ss, 1000), @divTrunc(@mod(ss, 1000), 10) });
     } else {
         u.errf("\nreal\t{d}m{d}.{d:0>3}s\nuser\t{d}m{d}.{d:0>3}s\nsys\t{d}m{d}.{d:0>3}s\n", .{ @divTrunc(rs, 60000), @divTrunc(@mod(rs, 60000), 1000), @mod(rs, 1000), @divTrunc(us, 60000), @divTrunc(@mod(us, 60000), 1000), @mod(us, 1000), @divTrunc(ss, 60000), @divTrunc(@mod(ss, 60000), 1000), @mod(ss, 1000) });
     }
     return st;
+}
+
+/// $TIMEFORMAT: %[p][l]R, U and S for the times, %P for the share of the CPU.
+fn printTimes(format: []const u8, real: i64, user: i64, sys: i64) void {
+    var arena = takeArena();
+    defer giveArena(&arena);
+    var o = u.Vec(u8).init(arena.allocator());
+    const f = ansiText(arena.allocator(), format);
+    var i: usize = 0;
+    while (i < f.len) : (i += 1) {
+        if (f[i] != '%' or i + 1 >= f.len) {
+            o.push(f[i]);
+            continue;
+        }
+        i += 1;
+        var digits: usize = 3;
+        if (std.ascii.isDigit(f[i]) and i + 1 < f.len) {
+            digits = @min(f[i] - '0', 3);
+            i += 1;
+        }
+        const long = f[i] == 'l' and i + 1 < f.len;
+        if (long) i += 1;
+        const ms: i64 = switch (f[i]) {
+            'R' => real,
+            'U' => user,
+            'S' => sys,
+            'P' => {
+                const share = if (real == 0) 0 else @divTrunc((user + sys) * 10000, real);
+                o.pushSlice(u.allocPrint(arena.allocator(), "{d}.{d:0>2}", .{ @divTrunc(share, 100), @as(u32, @intCast(@mod(share, 100))) }) catch "");
+                continue;
+            },
+            else => {
+                if (f[i] != '%') o.push('%');
+                o.push(f[i]);
+                continue;
+            },
+        };
+        var secs = @divTrunc(ms, 1000);
+        if (long) {
+            o.pushSlice(fmtU(arena.allocator(), @divTrunc(secs, 60)));
+            o.push('m');
+            secs = @mod(secs, 60);
+        }
+        o.pushSlice(fmtU(arena.allocator(), secs));
+        if (digits > 0) {
+            const part = u.allocPrint(arena.allocator(), "{d:0>3}", .{@as(u32, @intCast(@mod(ms, 1000)))}) catch "000";
+            o.push('.');
+            o.pushSlice(part[0..digits]);
+        }
+        if (long) o.push('s');
+    }
+    o.push('\n');
+    u.err(o.items);
 }
 
 // ----- [[ ... ]] -----
@@ -4092,6 +5065,8 @@ const DB = struct {
     t: []const []const u8,
     i: usize = 0,
     bad: bool = false,
+    code: u8 = 0, // an error that is no syntax error
+    seen: []const u8 = "", // for set -x
 
     fn peek(self: *DB) ?[]const u8 {
         return if (self.i < self.t.len) self.t[self.i] else null;
@@ -4112,11 +5087,22 @@ const DB = struct {
         return std.mem.indexOfScalar(u8, "abcdefghkprstuwxzGLNOSnovR", tok[1]) != null;
     }
 
+    /// zsh shows all that it looked at in one line, the others every test.
+    fn trace(self: *DB, parts: []const []const u8) void {
+        const t = std.mem.concat(self.a, u8, parts) catch return;
+        if (!zsh_mode) return traceText(std.mem.concat(self.a, u8, &.{ "[[ ", t, " ]]" }) catch "");
+        self.note(t);
+    }
+    fn note(self: *DB, t: []const u8) void {
+        if (opt_x and zsh_mode) self.seen = std.mem.concat(self.a, u8, &.{ self.seen, " ", t }) catch "";
+    }
+
     fn orExpr(self: *DB, live: bool) bool {
         var r = self.andExpr(live);
         while (self.peek()) |t| {
             if (!std.mem.eql(u8, t, "||")) break;
             self.i += 1;
+            if (live and !r) self.note("||");
             const r2 = self.andExpr(live and !r);
             r = r or r2;
         }
@@ -4128,6 +5114,7 @@ const DB = struct {
         while (self.peek()) |t| {
             if (!std.mem.eql(u8, t, "&&")) break;
             self.i += 1;
+            if (live and r) self.note("&&");
             const r2 = self.notExpr(live and r);
             r = r and r2;
         }
@@ -4137,6 +5124,7 @@ const DB = struct {
     fn notExpr(self: *DB, live: bool) bool {
         if (self.peek()) |t| if (std.mem.eql(u8, t, "!")) {
             self.i += 1;
+            if (live) self.note("!");
             return !self.notExpr(live);
         };
         return self.primary(live);
@@ -4169,7 +5157,9 @@ const DB = struct {
             const arg_raw = self.t[self.i];
             self.i += 1;
             if (!live) return false;
-            return self.unary(t[1], self.word(arg_raw));
+            const arg = self.word(arg_raw);
+            if (opt_x) self.trace(&.{ t, " ", quoteAsNeeded(self.a, arg) });
+            return self.unary(t[1], arg);
         }
         self.i += 1;
         if (self.peek()) |op| if (isBinary(op) and self.i + 1 < self.t.len) {
@@ -4187,10 +5177,16 @@ const DB = struct {
         switch (op) {
             'z' => return arg.len == 0,
             'n' => return arg.len > 0,
-            'o' => return optEnabled(arg),
-            'v' => return getVar(arg) != null or std.mem.indexOfScalar(u8, arg, '[') != null and lookup(self.a, arg) != null,
+            'o' => {
+                if (zsh_mode and Z.findOption(arg) == null) {
+                    serr("no such option: {s}", .{arg});
+                    self.code = 3;
+                }
+                return optEnabled(arg);
+            },
+            'v' => return isSet(self.a, arg),
             't' => return u.isTty(std.fmt.parseInt(i32, arg, 10) catch return false),
-            'R' => return false,
+            'R' => return if (vars.get(arg)) |v| v.nameref else false,
             else => {},
         }
         var path = u.PathZ{};
@@ -4227,12 +5223,13 @@ const DB = struct {
 
     fn binary(self: *DB, lhs_raw: []const u8, op: []const u8, rhs_raw: []const u8) bool {
         const lhs = self.word(lhs_raw);
+        if (opt_x) self.trace(&.{ quoteAsNeeded(self.a, lhs), " ", op, " ", self.word(rhs_raw) });
         if (std.mem.eql(u8, op, "==") or std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "!=")) {
             const pat = patternFrom(self.a, rhs_raw, false) catch {
                 self.bad = true;
                 return false;
             };
-            const m = fnmAlwaysExt(pat, lhs);
+            const m = if (zsh_mode) G.test_(self.a, pat, lhs) else fnmAlwaysExt(pat, lhs);
             return if (op[0] == '!') !m else m;
         }
         if (std.mem.eql(u8, op, "=~")) return self.regexMatch(lhs, rhs_raw);
@@ -4242,9 +5239,29 @@ const DB = struct {
         if (op[1] == 'n' and op[2] == 't' or op[1] == 'o' and op[2] == 't' or op[1] == 'e' and op[2] == 'f') {
             const l = u.stat(lhs, true);
             const r = u.stat(rhs, true);
-            if (std.mem.eql(u8, op, "-nt")) return l != null and (r == null or l.?.mtime > r.?.mtime or (l.?.mtime == r.?.mtime and l.?.mtime_nsec > r.?.mtime_nsec));
-            if (std.mem.eql(u8, op, "-ot")) return r != null and (l == null or l.?.mtime < r.?.mtime or (l.?.mtime == r.?.mtime and l.?.mtime_nsec < r.?.mtime_nsec));
+            if (std.mem.eql(u8, op, "-nt")) return l != null and (r == null and !zsh_mode or r != null) and (r == null or l.?.mtime > r.?.mtime or (l.?.mtime == r.?.mtime and l.?.mtime_nsec > r.?.mtime_nsec));
+            if (std.mem.eql(u8, op, "-ot")) return r != null and (l == null and !zsh_mode or l != null) and (l == null or l.?.mtime < r.?.mtime or (l.?.mtime == r.?.mtime and l.?.mtime_nsec < r.?.mtime_nsec));
             return l != null and r != null and l.?.dev == r.?.dev and l.?.ino == r.?.ino;
+        }
+        if (zsh_mode) {
+            const x = Z.calc(self.a, lhs) catch {
+                self.bad = true;
+                return false;
+            };
+            const y = Z.calc(self.a, rhs) catch {
+                self.bad = true;
+                return false;
+            };
+            if (x == .f or y == .f) {
+                const l = x.float();
+                const r = y.float();
+                return switch (op[1]) {
+                    'e' => l == r,
+                    'n' => l != r,
+                    'l' => if (op[2] == 't') l < r else l <= r,
+                    else => if (op[2] == 't') l > r else l >= r,
+                };
+            }
         }
         const li = arithText(self.a, lhs) orelse {
             self.bad = true;
@@ -4271,7 +5288,7 @@ const DB = struct {
         e.finish();
         var pat = u.Vec(u8).init(self.a);
         for (e.fields.items) |f| for (f.buf, 0..) |ch, k| {
-            if (f.q[k] and std.mem.indexOfScalar(u8, "\\.[]{}()*+?^$|", ch) != null) pat.push('\\');
+            if (!zsh_mode and f.q[k] and std.mem.indexOfScalar(u8, "\\.[]{}()*+?^$|", ch) != null) pat.push('\\');
             pat.push(ch);
         };
         var re = regex.Regex.init(pat.items, true, nocasematch) orelse {
@@ -4291,8 +5308,11 @@ const DB = struct {
 fn execDbracket(n: *Node, a: std.mem.Allocator) u8 {
     var db = DB{ .a = a, .t = n.words };
     const r = db.orExpr(true);
+    if (db.seen.len > 0) traceText(std.mem.concat(a, u8, &.{ "[[", db.seen, " ]]" }) catch "");
+    if (db.code != 0) return db.code;
     if (db.bad or db.i < db.t.len) {
-        if (last_status == 0 or !db.bad) u.err("sh: conditional expression: syntax error\n");
+        if (flow != .none) return 1;
+        if (last_status == 0 or !db.bad) serr("conditional expression: syntax error", .{});
         last_status = 2;
         return 2;
     }
@@ -4302,21 +5322,43 @@ fn execDbracket(n: *Node, a: std.mem.Allocator) u8 {
 var nocasematch = false;
 
 fn optEnabled(name: []const u8) bool {
-    if (std.mem.eql(u8, name, "errexit")) return opt_e;
-    if (std.mem.eql(u8, name, "errtrace")) return opt_E;
-    if (std.mem.eql(u8, name, "nounset")) return opt_u;
-    if (std.mem.eql(u8, name, "noglob")) return opt_f;
-    if (std.mem.eql(u8, name, "xtrace")) return opt_x;
-    if (std.mem.eql(u8, name, "verbose")) return opt_v;
-    if (std.mem.eql(u8, name, "noexec")) return opt_n;
-    if (std.mem.eql(u8, name, "noclobber")) return opt_C;
-    if (std.mem.eql(u8, name, "allexport")) return opt_a;
-    if (std.mem.eql(u8, name, "pipefail")) return opt_pipefail;
-    if (std.mem.eql(u8, name, "braceexpand")) return opt_B;
+    if (zsh_mode) {
+        const o = Z.findOption(name) orelse return false;
+        return Z.opt(o.opt) == o.value;
+    }
+    for (set_opts) |so| if (std.mem.eql(u8, so.name, name)) return so.on.*;
     return false;
 }
 
 fn setRematch(a: std.mem.Allocator, m: ?regex.Match, text: []const u8) void {
+    if (zsh_mode) {
+        const mm = m orelse return;
+        const base: i64 = @intFromBool(!Z.opt(.ksharrays));
+        var list = u.Vec([]const u8).init(a);
+        var from = u.Vec([]const u8).init(a);
+        var to = u.Vec([]const u8).init(a);
+        for (mm.groups, 0..) |g0, ix| {
+            const g = g0 orelse {
+                if (ix > 0) for ([_]*u.Vec([]const u8){ &list, &from, &to }, 0..) |v, k| v.push(if (k == 0) "" else "-1");
+                continue;
+            };
+            const b = fmtU(a, @as(i64, @intCast(charCount(text[0..g.start]))) + base);
+            const e = fmtU(a, @as(i64, @intCast(charCount(text[0..g.end]))) + base - 1);
+            if (ix == 0) {
+                _ = setVar("MATCH", text[g.start..g.end]);
+                _ = setVar("MBEGIN", b);
+                _ = setVar("MEND", e);
+                continue;
+            }
+            list.push(text[g.start..g.end]);
+            from.push(b);
+            to.push(e);
+        }
+        setArrayVar("match", list.items);
+        setArrayVar("mbegin", from.items);
+        setArrayVar("mend", to.items);
+        return;
+    }
     const v = getOrCreateVar("BASH_REMATCH") orelse return;
     const ar = newArr(false);
     if (m) |mm| {
@@ -4334,14 +5376,36 @@ fn setRematch(a: std.mem.Allocator, m: ?regex.Match, text: []const u8) void {
 // ----- simple commands -----
 const inproc_applets = [_][]const u8{ "echo", "printf", "test", "[", "[[", "true", "false", "kill", "pwd", "basename", "dirname" };
 
+pub fn isDisabled(name: []const u8) bool {
+    return disabled.count() > 0 and disabled.contains(name);
+}
 fn isInproc(name: []const u8) bool {
+    if (zsh_mode and (std.mem.eql(u8, name, "echo") or std.mem.eql(u8, name, "pwd") or std.mem.eql(u8, name, "test") or std.mem.eql(u8, name, "[") or std.mem.eql(u8, name, "kill"))) return false;
+    if (disabled.count() > 0 and disabled.contains(name)) return false;
     for (inproc_applets) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
 }
 
-const builtin_names = [_][]const u8{ ":", ".", "source", "break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set", "shift", "times", "trap", "unset", "alias", "unalias", "cd", "read", "command", "type", "hash", "wait", "umask", "getopts", "local", "ulimit", "jobs", "fg", "bg", "let", "declare", "typeset", "mapfile", "readarray", "shopt", "pushd", "popd", "dirs", "disown", "builtin", "complete", "compopt", "bind", "history" };
+const builtin_names = [_][]const u8{ ":", ".", "source", "break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set", "shift", "times", "trap", "unset", "alias", "unalias", "cd", "read", "command", "type", "hash", "wait", "umask", "getopts", "local", "ulimit", "jobs", "fg", "bg", "let", "declare", "typeset", "mapfile", "readarray", "shopt", "pushd", "popd", "dirs", "disown", "builtin", "complete", "compopt", "compgen", "bind", "history", "fc", "caller", "enable", "help", "logout", "suspend" };
+pub var disabled: std.StringHashMapUnmanaged(void) = .{}; // enable -n
+
+/// What bash knows as builtin commands ("dirname" and the like only run without a new process).
+pub fn isShellBuiltin(name: []const u8) bool {
+    if (std.mem.eql(u8, name, "basename") or std.mem.eql(u8, name, "dirname") or std.mem.eql(u8, name, "[[")) return false;
+    return isBuiltin(name) or isInproc(name);
+}
+/// Their names, sorted.
+pub fn builtinNames(a: std.mem.Allocator) []const []const u8 {
+    var o = u.Vec([]const u8).init(a);
+    o.pushSlice(&builtin_names);
+    for (inproc_applets) |x| if (isShellBuiltin(x) and !isBuiltin(x)) o.push(x);
+    u.sort([]const u8, o.items, {}, u.lessText);
+    return o.items;
+}
 
 fn isBuiltin(name: []const u8) bool {
+    if (disabled.count() > 0 and disabled.contains(name)) return false;
+    if (zsh_mode) return C.isBuiltin(name) and !isInproc(name);
     for (builtin_names) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
 }
@@ -4352,7 +5416,7 @@ fn isSpecial(name: []const u8) bool {
     return false;
 }
 
-fn findCmd(a: std.mem.Allocator, name: []const u8, path: []const u8) ?[]const u8 {
+pub fn findCmd(a: std.mem.Allocator, name: []const u8, path: []const u8) ?[]const u8 {
     if (std.mem.indexOfScalar(u8, name, '/') != null) return name;
     var it = std.mem.splitScalar(u8, path, ':');
     while (it.next()) |dir| {
@@ -4366,9 +5430,58 @@ fn findCmd(a: std.mem.Allocator, name: []const u8, path: []const u8) ?[]const u8
     return null;
 }
 
+/// Every place of PATH that has it.
+pub fn findAll(a: std.mem.Allocator, name: []const u8) []const []const u8 {
+    var o = u.Vec([]const u8).init(a);
+    var it = std.mem.splitScalar(u8, getVar("PATH") orelse "", ':');
+    while (it.next()) |dir| if (findCmd(a, name, dir)) |p| o.push(p);
+    return o.items;
+}
+
 fn appletFn(name: []const u8) ?*const fn ([]const []const u8) u8 {
     return @import("main.zig").findApplet(name);
 }
+
+/// Where commands were found (`hash`); emptied when PATH changes.
+const Hashed = struct { path: []const u8, hits: u32 };
+pub var hashed: std.StringHashMapUnmanaged(Hashed) = .{};
+
+pub fn remember(name: []const u8, path: []const u8, hits: u32) void {
+    if (hashed.getPtr(name)) |h| {
+        A.free(h.path);
+        h.* = .{ .path = own(path), .hits = hits };
+    } else hashed.put(A, own(name), .{ .path = own(path), .hits = hits }) catch {};
+}
+/// Before a command is started: look it up once and count its use.
+fn countCommand(a: std.mem.Allocator, name: []const u8) void {
+    if (!opt_h or std.mem.indexOfScalar(u8, name, '/') != null) return;
+    if (hashed.getPtr(name)) |h| {
+        if (u.stat(h.path, true) != null) {
+            h.hits += 1;
+            return;
+        }
+    }
+    if (findCmd(a, name, getVar("PATH") orelse "/bin:/usr/bin")) |p| remember(name, p, 1);
+}
+
+/// The name for what does not come from a file.
+fn shellName() []const u8 {
+    return if (bash_mode) arg0 else "sh";
+}
+
+/// Does the file start like a program, not like a script?
+fn looksBinary(path: []const u8) bool {
+    var file = u.File.open(path, .{ .ACCMODE = .RDONLY }, 0) orelse return false;
+    defer file.close();
+    var buf: [256]u8 = undefined;
+    const head = buf[0..file.read(&buf)];
+    const first = head[0 .. std.mem.indexOfScalar(u8, head, '\n') orelse head.len];
+    return std.mem.indexOfScalar(u8, first, 0) != null;
+}
+
+var exec_name: ?[]const u8 = null; // exec -a
+var exec_clear = false; // exec -c
+var exec_builtin = false; // started by `exec`
 
 /// exec an external command (never returns on success); returns exit status on failure
 fn execExternal(a: std.mem.Allocator, argv: []const []const u8, assigns: []const []const u8) u8 {
@@ -4377,69 +5490,178 @@ fn execExternal(a: std.mem.Allocator, argv: []const []const u8, assigns: []const
         path = as[5..];
     };
     const name = argv[0];
-    var resolved = findCmd(a, name, path);
+    const known = if (assigns.len == 0 and opt_h) hashed.get(name) else null;
+    var resolved = if (known != null and u.stat(known.?.path, true) != null) known.?.path else findCmd(a, name, path);
     var use_applet = false;
     if (resolved == null) {
         if (std.mem.indexOfScalar(u8, name, '/') == null and appletFn(name) != null) {
             use_applet = true;
             resolved = std.mem.span(@as([*:0]const u8, @ptrCast(u.selfExe().ptr)));
         } else {
-            u.errf("sh: {s}: not found\n", .{name});
+            if (funcs.get("command_not_found_handle")) |body| if (bash_mode) {
+                var hv = u.Vec([]const u8).init(a);
+                hv.push("command_not_found_handle");
+                hv.pushSlice(argv);
+                const st = callFunction(body, hv.items);
+                return if (flow == .exit_) @intCast(flow_n & 0xff) else st;
+            };
+            if (zsh_mode) {
+                if (funcs.get("command_not_found_handler")) |body| {
+                    var hv = u.Vec([]const u8).init(a);
+                    hv.push("command_not_found_handler");
+                    hv.pushSlice(argv);
+                    const st = callFunction(body, hv.items);
+                    return if (flow == .exit_) @intCast(flow_n & 0xff) else st;
+                }
+                serr("command not found: {s}", .{name});
+            } else if (bash_mode and exec_builtin) serr("exec: {s}: not found", .{name}) else serr("{s}: {s}", .{ name, if (bash_mode) "command not found" else "not found" });
             return 127;
         }
     }
     var argv_z = u.Vec([:0]const u8).init(a);
     for (argv) |x| argv_z.push(u.zstr(x));
-    const envp = u.envp(assigns);
+    if (exec_name) |x| argv_z.items[0] = u.zstr(x);
+    const envp = if (exec_clear) u.argvp(&.{}) else u.envp(assigns);
     const exe = u.zstr(resolved.?);
     const rc = linux.execve(exe.ptr, u.argvp(argv_z.items), envp);
     const en = u.errno(rc);
+    if (en == .NOEXEC and bash_mode and looksBinary(resolved.?)) {
+        serr("{s}: cannot execute binary file: Exec format error", .{name});
+        return 126;
+    }
     if (en == .NOEXEC and !use_applet) {
         // script without a shebang: run it with this shell
         var sv = u.Vec([:0]const u8).init(a);
-        sv.push(u.zstr("sh"));
+        sv.push(if (bash_mode) "bash" else if (zsh_mode) "zsh" else "sh");
         sv.push(exe);
         for (argv[1..]) |x| sv.push(u.zstr(x));
         _ = linux.execve(u.selfExe().ptr, u.argvp(sv.items), envp);
     }
+    if (zsh_mode) {
+        const missing = en == .NOENT and u.stat(resolved.?, true) != null;
+        if (missing) serr("{s}: bad interpreter: no such file or directory", .{name}) else serr("{s}: {s}", .{ if (u.isDir(resolved.?)) "permission denied" else lowerErr(en), name });
+        return if (en == .NOENT) 127 else 126;
+    }
     if (en == .NOENT) {
-        u.errf("sh: {s}: not found\n", .{name});
+        const there = bash_mode and u.stat(resolved.?, true) != null;
+        serr("{s}: {s}", .{ name, if (there) "cannot execute: required file not found" else if (bash_mode) "No such file or directory" else "not found" });
         return 127;
     }
-    u.errf("sh: {s}: {s}\n", .{ name, u.strerr(en) });
+    if (bash_mode and u.isDir(resolved.?)) {
+        serr("{s}: Is a directory", .{name});
+        return 126;
+    }
+    serr("{s}: {s}", .{ name, u.strerr(en) });
     return 126;
 }
 
+/// zsh: the assignments before a command, in the same line.
+var trace_lead: []const u8 = "";
 fn xtrace(argv: []const []const u8) void {
     if (!opt_x) return;
-    var o = u.Vec(u8).init(A);
-    const ps4 = getVar("PS4") orelse "+ ";
-    o.pushSlice(ps4);
+    var arena = takeArena();
+    defer giveArena(&arena);
+    var o = u.Vec(u8).init(arena.allocator());
+    o.pushSlice(trace_lead);
+    trace_lead = "";
     for (argv, 0..) |x, i| {
         if (i > 0) o.push(' ');
-        o.pushSlice(x);
+        o.pushSlice(if (zsh_mode) (if (i == 0) x else C.quote(arena.allocator(), x)) else quoteAsNeeded(arena.allocator(), x));
     }
+    traceText(o.items);
+}
+/// One line of `set -x`: $PS4, whose first character is repeated for eval and the like, and `text`.
+pub fn traceText(text: []const u8) void {
+    var arena = takeArena();
+    defer giveArena(&arena);
+    const a = arena.allocator();
+    opt_x = false;
+    defer opt_x = true;
+    const saved = last_status;
+    const ps4 = getVar("PS4") orelse "+ ";
+    const lead = if (zsh_mode) C.promptPlain(a, ps4) else quotedText(a, ps4);
+    last_status = saved;
+    var o = u.Vec(u8).init(a);
+    if (lead.len > 0 and !zsh_mode) o.pushN(lead[0], @max(run_depth, 1) - 1);
+    o.pushSlice(lead);
+    o.pushSlice(text);
     o.push('\n');
+    if (getVar("BASH_XTRACEFD")) |fd| if (parseInt(fd)) |n| if (bash_mode and n > 0) {
+        _ = linux.write(@intCast(n), o.items.ptr, o.items.len);
+        return;
+    };
     u.err(o.items);
 }
 
 const LocalSave = struct { name: []const u8, old: ?Var };
 var locals = u.Vec(LocalSave).init(A);
 
-var func_names = u.Vec([]const u8).init(A);
 var trap_return: ?[]const u8 = null;
 var trap_return_depth: u32 = 0;
 
-fn callFunction(body: *Node, argv: []const []const u8) u8 {
+pub fn isLocalHere(name: []const u8) bool {
+    for (locals.items[local_base..]) |l| if (std.mem.eql(u8, l.name, name)) return true;
+    return false;
+}
+/// zsh: a new parameter that goes away with the function; tied ones stay what they are.
+pub fn makeLocal(name0: []const u8) void {
+    const name = sameParameter(name0);
+    const old = vars.get(name);
+    locals.push(.{ .name = own(name), .old = copyVar(old) });
+    const exported = old != null and old.?.exported and !Z.opt(.kshtypeset) and Z.tieOf(name) != null;
+    const list = old != null and old.?.arr != null and Z.tieOf(name) != null;
+    const e = vars.fetchRemove(name);
+    if (e) |kv| {
+        freeVar(kv.value);
+        A.free(kv.key);
+    }
+    const v = getOrCreateVar(name) orelse return;
+    v.val = own("");
+    v.local = true;
+    v.exported = exported;
+    if (list) setArr(v, newArr(false));
+}
+var local_base: usize = 0;
+
+pub fn callFunction(body0: *Node, argv: []const []const u8) u8 {
+    var body = body0;
+    if (body.kind == .autoload) {
+        var arena = takeArena();
+        defer giveArena(&arena);
+        const by_path = body.name;
+        body = C.load(arena.allocator(), if (std.mem.indexOfScalar(u8, by_path, '/') != null) by_path else argv[0]) orelse return 1;
+    }
+    const outer_options = Z.on;
+    const outer_emulation = Z.emulation;
+    const outer_exit = trap_exit;
+    const outer_base = local_base;
+    local_base = locals.items.len;
+    defer local_base = outer_base;
+    if (zsh_mode) trap_exit = null; // functions have one of their own
     if (func_depth > 1000) {
-        u.err("sh: function nesting too deep\n");
+        serr("function nesting too deep", .{});
         return 1;
     }
     const saved_args = pos_args;
     pos_args = ownArgs(argv[1..]);
     func_depth += 1;
-    func_names.push(argv[0]);
+    const line = cur_line;
+    const source = cur_source;
+    frames.push(.{ .name = argv[0], .source = func_source.get(argv[0]) orelse shellName(), .line = line, .first = if (body.kind == .list) 0 else body.line });
+    // getopts starts again in every function of zsh
+    const outer_pos = optind_pos;
+    var outer_optind: i64 = 1;
+    if (zsh_mode) {
+        outer_optind = parseInt(getVar("OPTIND") orelse "1") orelse 1;
+        if (outer_optind != 1) _ = setVar("OPTIND", "1");
+        optind_pos = 0;
+    }
+    if (frames.items.len > 1 or !cmd_mode) cur_source = if (cmd_mode and std.mem.eql(u8, frames.items[frames.items.len - 1].source, shellName())) "" else frames.items[frames.items.len - 1].source;
+    if (trap_debug != null and opt_T) beforeCommand(body);
     const base = locals.items.len;
+    // functions do not inherit the RETURN trap without `set -T`
+    const outer_return = trap_return_depth;
+    trap_return_depth = if (opt_T) func_depth else 0;
     const st = execNode(body);
     var rs = st;
     if (flow == .return_) {
@@ -4453,7 +5675,32 @@ fn callFunction(body: *Node, argv: []const []const u8) u8 {
             last_status = sv;
         }
     };
-    func_names.pop();
+    trap_return_depth = outer_return;
+    if (zsh_mode) {
+        var num: [24]u8 = undefined;
+        const now = getVar("OPTIND") orelse "";
+        const before = u.bufPrint(&num, "{d}", .{outer_optind}) catch "1";
+        if (!std.mem.eql(u8, now, before)) _ = setVar("OPTIND", before);
+        optind_pos = outer_pos;
+        if (trap_exit != null) {
+            const sv = last_status;
+            last_status = rs;
+            runExitTrap();
+            last_status = sv;
+        }
+        trap_exit = outer_exit;
+        if (Z.opt(.localoptions)) {
+            const keep = .{ Z.opt(.privileged), Z.opt(.restricted) };
+            Z.on = outer_options;
+            Z.on[@intFromEnum(Z.Opt.privileged)] = keep[0];
+            Z.on[@intFromEnum(Z.Opt.restricted)] = keep[1];
+            Z.emulation = outer_emulation;
+            Z.syncOptions();
+        }
+    }
+    frames.pop();
+    cur_line = line;
+    cur_source = source;
     func_depth -= 1;
     // restore locals
     while (locals.items.len > base) {
@@ -4483,10 +5730,70 @@ fn giveArena(arena: *std.heap.ArenaAllocator) void {
     spare_count += 1;
 }
 
+/// The parameters that `typeset a=(...)` is about to give a list to.
+var pending_lists: []const Pend = &.{};
+pub fn isPending(name: []const u8) bool {
+    for (pending_lists) |p| if (std.mem.eql(u8, p.name, name)) return true;
+    return false;
+}
+
+/// A command from the builtin `noglob` and the like.
+pub fn runNamed(a: std.mem.Allocator, argv: []const []const u8) u8 {
+    if (funcs.get(argv[0])) |body| return callFunction(body, argv);
+    if (isInproc(argv[0]) or isBuiltin(argv[0])) return runOwn(a, argv);
+    return runExternal(a, argv);
+}
+fn runOwn(a: std.mem.Allocator, argv: []const []const u8) u8 {
+    if (isInproc(argv[0])) return if (std.mem.eql(u8, argv[0], "kill")) appletFn("kill").?(killArgs(a, argv)[1..]) else runInproc(a, argv);
+    return runBuiltin(a, argv);
+}
+/// Past what zsh does differently: the builtins that both shells share.
+pub fn runEngine(a: std.mem.Allocator, argv: []const []const u8) u8 {
+    if (isInproc(argv[0])) return runOwn(a, argv);
+    in_engine = true;
+    defer in_engine = false;
+    return runBuiltin(a, argv);
+}
+var in_engine = false;
+
+/// `command name`: no function; a program if there is one.
+pub fn runExternal(a: std.mem.Allocator, argv: []const []const u8) u8 {
+    const name = argv[0];
+    if ((isBuiltin(name) or isInproc(name)) and findCmd(a, name, getVar("PATH") orelse "") == null or isSpecial(name)) return runOwn(a, argv);
+    const pid_raw = forkShell();
+    if (u.errno(pid_raw) != .SUCCESS) return 1;
+    if (pid_raw == 0) {
+        jcChild(0, true);
+        childInit();
+        childRestoreSignals();
+        linux.exit_group(execExternal(a, argv, &.{}));
+    }
+    const pid: i32 = @intCast(pid_raw);
+    jcParent(pid, 0, true);
+    return waitJob(&.{pid}, pid, null, std.mem.join(A, " ", argv) catch name, false);
+}
+
+/// alias -s: file.txt stands for `command file.txt`
+fn bySuffix(a: std.mem.Allocator, argv: []const []const u8) ?u8 {
+    if (C.saliases.count() == 0) return null;
+    const dot = std.mem.lastIndexOfScalar(u8, argv[0], '.') orelse return null;
+    if (dot == 0) return null;
+    const cmd = C.saliases.get(argv[0][dot + 1 ..]) orelse return null;
+    var o = u.Vec(u8).init(a);
+    o.pushSlice(cmd);
+    for (argv) |x| {
+        o.push(' ');
+        o.pushSlice(quoteSingle(a, x));
+    }
+    return evalString(o.items);
+}
+
 fn execSimple(n: *Node, in_place: bool) u8 {
     const ps_mark = ps_list.items.len;
     defer psCleanup(ps_mark);
     cur_line = n.line;
+    beforeCommand(n);
+    if (flow != .none) return last_status;
     cmdsub_status = 0;
     var arena = takeArena();
     defer giveArena(&arena);
@@ -4507,27 +5814,48 @@ fn execSimple(n: *Node, in_place: bool) u8 {
         }
         words_use = fw.items;
     }
-    const argv = expandWords(a, words_use, decl) catch return if (last_status == 0) 1 else last_status;
-
-    // assignments
-    var assign_strs = u.Vec([]const u8).init(a);
-    for (n.assigns) |as| {
-        if (!isPlainAssign(as)) {
-            assign_strs.push("");
-            continue;
+    G.no_match = false;
+    var dash = false;
+    const no_glob = opt_f;
+    if (zsh_mode) while (words_use.len > 1 and !funcs.contains(words_use[0])) {
+        // words that change how the rest is run
+        if (std.mem.eql(u8, words_use[0], "noglob")) opt_f = true else if (std.mem.eql(u8, words_use[0], "-")) dash = true else if (!std.mem.eql(u8, words_use[0], "nocorrect")) break;
+        words_use = words_use[1..];
+    };
+    const expanded = expandWords(a, words_use, decl);
+    opt_f = no_glob;
+    var argv = expanded catch {
+        if (G.no_match and flow == .exit_ and words_use.len > 0 and !staysHere(n)) {
+            // a program is not run then, but the shell goes on
+            flow = .none;
+            last_status = 1;
+            errCheck(1);
+            return 1;
         }
-        const v = expandOne(a, as.value, true) catch return if (last_status == 0) 1 else last_status;
-        assign_strs.push(u.allocPrint(a, "{s}={s}", .{ as.name, v }) catch return 1);
+        return if (last_status == 0) 1 else last_status;
+    };
+    if (zsh_mode and n.words.len == 0 and n.assigns.len == 0 and n.redirs.len > 0) {
+        // < file shows it, > file takes what is typed
+        const reads = n.redirs.len == 1 and n.redirs[0].op == .in;
+        argv = a.dupe([]const u8, &.{if (reads and u.isTty(1)) getVar("READNULLCMD") orelse "more" else getVar("NULLCMD") orelse "cat"}) catch return 1;
     }
 
+    // assignments
     if (argv.len == 0) {
+        // one after the other: in x=1 y=$x the second sees the first
         var st: u8 = cmdsub_status;
-        for (n.assigns, 0..) |as, i| {
-            const eq = assign_strs.items[i];
-            const okay = if (isPlainAssign(as)) setVar(as.name, eq[as.name.len + 1 ..]) else applyAssign(a, as);
+        var shown: []const u8 = "";
+        defer if (shown.len > 0) traceText(shown);
+        for (n.assigns) |as| {
+            const plain = isPlainAssign(as) and !zsh_mode;
+            const value = if (plain) expandOne(a, as.value, true) catch return if (last_status == 0) 1 else last_status else as.value;
+            if (opt_x and !zsh_mode) traceText(std.mem.concat(a, u8, &.{ as.name, if (as.append) "+=" else "=", if (plain) quoteAsNeeded(a, value) else value }) catch "");
+            const okay = if (plain) setVar(as.name, value) else applyAssign(a, as);
+            if (opt_x and zsh_mode) shown = std.mem.concat(a, u8, &.{ shown, as.name, if (as.append) "+=" else "=", Z.assigned, " " }) catch "";
+            st = cmdsub_status;
             if (!okay) {
                 st = 1;
-                giveUp(fatalCode());
+                if (posix) giveUp(fatalCode()) else giveUpLine(1);
             }
         }
         if (n.redirs.len > 0) {
@@ -4538,11 +5866,53 @@ fn execSimple(n: *Node, in_place: bool) u8 {
         errCheck(st);
         return st;
     }
+    // here too, but only until the last one has its value
+    var assign_strs = u.Vec([]const u8).init(a);
+    {
+        var before = u.Vec(struct { name: []const u8, old: ?Var }).init(a);
+        defer while (before.items.len > 0) {
+            const b = before.items[before.items.len - 1];
+            before.pop();
+            restoreVar(b.name, b.old);
+        };
+        for (n.assigns, 0..) |as, i| {
+            if (!isPlainAssign(as)) {
+                assign_strs.push("");
+                continue;
+            }
+            const v = expandOne(a, as.value, true) catch return if (last_status == 0) 1 else last_status;
+            assign_strs.push(u.allocPrint(a, "{s}={s}", .{ as.name, v }) catch return 1);
+            const used = for (n.assigns[i + 1 ..]) |x| {
+                if (std.mem.indexOfAny(u8, x.value, "$`") != null) break true;
+            } else false;
+            const old = vars.get(as.name);
+            if (used and (old == null or !old.?.readonly)) {
+                before.push(.{ .name = as.name, .old = copyVar(old) });
+                _ = setVar(as.name, v);
+            }
+        }
+    }
+    if (opt_x) for (n.assigns, 0..) |as, i| {
+        const value = if (isPlainAssign(as)) quoteAsNeeded(a, assign_strs.items[i][as.name.len + 1 ..]) else as.value;
+        const text = std.mem.concat(a, u8, &.{ as.name, if (as.append) "+=" else "=", value }) catch "";
+        if (zsh_mode) trace_lead = std.mem.concat(a, u8, &.{ trace_lead, text, " " }) catch "" else traceText(text);
+    };
 
     xtrace(argv);
     const name = argv[0];
+    defer if (!in_place) {
+        const old = last_arg;
+        last_arg = own(argv[argv.len - 1]);
+        if (old.len > 0) A.free(old);
+    };
 
     const func = funcs.get(name);
+    if (zsh_mode and func == null and !isInproc(name)) {
+        if (bySuffix(a, argv)) |st| return st;
+        if (interactive and argv.len == 1 and Z.opt(.autocd) and !isBuiltin(name) and !in_subshell and u.isDir(name)) {
+            if (std.mem.indexOfScalar(u8, name, '/') != null or findCmd(a, name, getVar("PATH") orelse "") == null) return runBuiltin(a, &.{ "cd", name });
+        }
+    }
     const builtin = func == null and isBuiltin(name);
     const inproc = func == null and !builtin and isInproc(name);
 
@@ -4557,7 +5927,7 @@ fn execSimple(n: *Node, in_place: bool) u8 {
         }
         // temporary assignments (persistent for special builtins)
         var olds = u.Vec(struct { name: []const u8, old: ?Var }).init(a);
-        const persist = builtin and isSpecial(name);
+        const persist = builtin and posix and isSpecial(name);
         for (n.assigns, 0..) |as, i| {
             const eq = assign_strs.items[i];
             const base = if (std.mem.indexOfScalar(u8, as.name, '[')) |b| as.name[0..b] else as.name;
@@ -4574,18 +5944,21 @@ fn execSimple(n: *Node, in_place: bool) u8 {
         if (func) |body| {
             st = callFunction(body, argv);
         } else if (builtin) {
+            const outer_lists = pending_lists;
+            pending_lists = pend.items;
             st = runBuiltin(a, argv);
+            pending_lists = outer_lists;
             if (pend.items.len > 0) {
                 const ps = applyPending(a, pend.items);
                 if (st == 0) st = ps;
             }
-        } else if (std.mem.eql(u8, name, "kill") and argv.len > 1) {
+        } else if (std.mem.eql(u8, name, "kill") and argv.len > 1 and !std.mem.eql(u8, argv[1], "-l")) {
             const kargs = killArgs(a, argv);
             st = appletFn("kill").?(kargs[1..]);
         } else if (std.mem.eql(u8, name, "printf") and argv.len >= 3 and std.mem.eql(u8, argv[1], "-v")) {
             st = printfToVar(a, argv);
         } else {
-            st = appletFn(name).?(argv[1..]);
+            st = runInproc(a, argv);
         }
         for (olds.items) |o| {
             restoreVar(o.name, o.old);
@@ -4604,15 +5977,25 @@ fn execSimple(n: *Node, in_place: bool) u8 {
         const code = execExternal(a, argv, assign_strs.items);
         linux.exit_group(code);
     }
+    if (bash_mode and n.assigns.len == 0) countCommand(a, name);
+    // the processes of `> a > b` have to be children of the shell that waits for them
+    const shared = hasShared(n.redirs);
+    var kept = u.Vec(Saved).init(A);
+    if (shared and !applyRedirs(a, n.redirs, &kept)) {
+        restoreFds(&kept);
+        return 1;
+    }
+    if (dash) exec_name = std.mem.concat(a, u8, &.{ "-", name }) catch null;
+    defer exec_name = null;
     const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) {
-        u.err("sh: fork failed\n");
+        serr("fork failed", .{});
         return 1;
     }
     if (pid_raw == 0) {
         jcChild(0, true);
         childInit();
-        if (!applyRedirs(a, n.redirs, null)) linux.exit_group(1);
+        if (!shared and !applyRedirs(a, n.redirs, null)) linux.exit_group(1);
         childRestoreSignals();
         const code = execExternal(a, argv, assign_strs.items);
         linux.exit_group(code);
@@ -4620,39 +6003,77 @@ fn execSimple(n: *Node, in_place: bool) u8 {
     jcParent(@intCast(pid_raw), 0, true);
     const one = [1]i32{@intCast(pid_raw)};
     const st = waitJob(&one, @intCast(pid_raw), n, "", false);
+    if (shared) restoreFds(&kept);
     checkTraps();
     errCheck(st);
     return st;
 }
 
-fn printfToVar(a: std.mem.Allocator, argv: []const []const u8) u8 {
-    const target = argv[2];
-    const mfd = linux.memfd_create("sh-printf", 0);
-    if (!u.ok(mfd)) return 1;
-    const fd: i32 = @intCast(mfd);
-    const saved = linux.dup(1);
-    if (!u.ok(saved)) return 1;
-    _ = linux.dup2(fd, 1);
-    u.flush();
-    const st = appletFn("printf").?(argv[3..]);
-    u.flush();
-    _ = linux.dup2(@intCast(saved), 1);
-    _ = linux.close(@intCast(saved));
-    _ = u.seek(@intCast(fd), 0, 0);
-    var all = u.Vec(u8).init(a);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const r = linux.read(fd, &buf, buf.len);
-        if (!u.ok(r) or r == 0) break;
-        all.pushSlice(buf[0..r]);
+/// The applets that work as builtins.
+fn runInproc(a: std.mem.Allocator, argv: []const []const u8) u8 {
+    const name = argv[0];
+    if (name.len == 4 and sh_xpg_echo and std.mem.eql(u8, name, "echo")) {
+        var v = u.Vec([]const u8).init(a);
+        v.push("-e");
+        v.pushSlice(argv[1..]);
+        return appletFn(name).?(v.items);
     }
-    _ = linux.close(fd);
+    if (std.mem.eql(u8, name, "pwd")) physical: {
+        // the way that the shell came here, if it still leads here
+        for (argv[1..]) |x| if (!std.mem.eql(u8, x, "-L")) break :physical;
+        const w = getVar("PWD") orelse break :physical;
+        const x = u.stat(w, true) orelse break :physical;
+        const y = u.stat(".", true) orelse break :physical;
+        if (w.len == 0 or w[0] != '/' or x.ino != y.ino or x.dev != y.dev) break :physical;
+        u.outf("{s}\n", .{w});
+        return 0;
+    }
+    if (argv.len == 2 and std.mem.eql(u8, name, "kill") and (std.mem.eql(u8, argv[1], "-l") or std.mem.eql(u8, argv[1], "-L"))) return if (zsh_mode) C.listSignals() else listSignals();
+    if (bash_mode and std.mem.eql(u8, name, "kill")) {
+        if (argv.len < 2) return builtinErr("kill", "usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]", .{}, 2);
+        if (argv.len > 3 and std.mem.eql(u8, argv[1], "-l")) {
+            var st: u8 = 0;
+            for (argv[2..]) |x| st |= runInproc(a, &.{ "kill", "-l", x });
+            return st;
+        }
+        if (argv.len == 3 and std.mem.eql(u8, argv[1], "-l") and !std.ascii.isDigit(if (argv[2].len > 0) argv[2][0] else '0')) {
+            const sig = sigByName(argv[2]) orelse return builtinErr("kill", "{s}: invalid signal specification", .{argv[2]}, 1);
+            u.outf("{d}\n", .{sig});
+            return 0;
+        }
+    }
+    return appletFn(name).?(argv[1..]);
+}
+
+/// The table of `trap -l` and `kill -l`.
+fn listSignals() u8 {
+    var o = u.Vec(u8).init(A);
+    defer o.deinit();
+    var n: usize = 1;
+    var col: usize = 0;
+    while (n <= 64) : (n += 1) {
+        if (n == 32 or n == 33) continue;
+        var buf: [32]u8 = undefined;
+        const text = if (n < 32) u.bufPrint(&buf, "{d: >2}) SIG{s}", .{ n, u.signals[n] }) else if (n == 34) u.bufPrint(&buf, "34) SIGRTMIN", .{}) else if (n == 64) u.bufPrint(&buf, "64) SIGRTMAX", .{}) else if (n < 50) u.bufPrint(&buf, "{d}) SIGRTMIN+{d}", .{ n, n - 34 }) else u.bufPrint(&buf, "{d}) SIGRTMAX-{d}", .{ n, 64 - n });
+        o.pushSlice(text catch "");
+        col += 1;
+        o.push(if (col % 5 == 0 or n == 64) '\n' else '\t');
+    }
+    u.out(o.items);
+    return 0;
+}
+
+pub fn printfToVar(a: std.mem.Allocator, argv: []const []const u8) u8 {
+    const target = argv[2];
+    const cap = Capture.start() orelse return 1;
+    const st = appletFn("printf").?(argv[3..]);
+    const text = cap.end(a);
     if (splitSubscript(target)) |ss| {
-        if (!setElem(a, ss.name, ss.sub, all.items, false)) return 1;
+        if (!setElem(a, ss.name, ss.sub, text, false)) return 1;
     } else if (!validName(target)) {
-        u.errf("sh: printf: `{s}': not a valid identifier\n", .{target});
+        serr("printf: `{s}': not a valid identifier", .{target});
         return 2;
-    } else if (!setVar(target, all.items)) return 1;
+    } else if (!setVar(target, text)) return 1;
     return st;
 }
 
@@ -4674,11 +6095,46 @@ fn childRestoreSignals() void {
 }
 
 // ===================== builtins =====================
-fn parseInt(s: []const u8) ?i64 {
+pub fn parseInt(s: []const u8) ?i64 {
     return std.fmt.parseInt(i64, s, 10) catch null;
 }
 
-fn quoteSingle(a: std.mem.Allocator, s: []const u8) []const u8 {
+/// Characters that only $'...' can show.
+fn hasControl(s: []const u8) bool {
+    for (s) |ch| if (ch < 32 or ch == 127) return true;
+    return false;
+}
+fn quoteAnsi(a: std.mem.Allocator, s: []const u8) []const u8 {
+    var o = u.Vec(u8).init(a);
+    o.pushSlice("$'");
+    for (s) |ch| switch (ch) {
+        7 => o.pushSlice("\\a"),
+        8 => o.pushSlice("\\b"),
+        9 => o.pushSlice("\\t"),
+        10 => o.pushSlice("\\n"),
+        11 => o.pushSlice("\\v"),
+        12 => o.pushSlice("\\f"),
+        13 => o.pushSlice("\\r"),
+        27 => o.pushSlice("\\E"),
+        '\\', '\'' => o.pushSlice(&.{ '\\', ch }),
+        0...6, 14...26, 28...31, 127 => o.pushSlice(u.allocPrint(a, "\\{o:0>3}", .{ch}) catch ""),
+        else => o.push(ch),
+    };
+    o.push('\'');
+    return o.items;
+}
+pub fn quoteAlways(a: std.mem.Allocator, s: []const u8) []const u8 {
+    return if (hasControl(s)) quoteAnsi(a, s) else quoteSingle(a, s);
+}
+/// Quoted only if the shell would read it differently otherwise.
+pub fn quoteAsNeeded(a: std.mem.Allocator, s: []const u8) []const u8 {
+    if (s.len == 0) return "''";
+    if (hasControl(s)) return quoteAnsi(a, s);
+    for (s, 0..) |ch, i| if (std.mem.indexOfScalar(u8, " '\"\\|&;()<>!{}*[]?^$`", ch) != null or i == 0 and (ch == '#' or ch == '~')) return quoteSingle(a, s);
+    return s;
+}
+
+pub fn quoteSingle(a: std.mem.Allocator, s: []const u8) []const u8 {
     var o = u.Vec(u8).init(a);
     o.push('\'');
     for (s) |ch| {
@@ -4690,12 +6146,12 @@ fn quoteSingle(a: std.mem.Allocator, s: []const u8) []const u8 {
     return o.items;
 }
 
-fn builtinErr(comptime name: []const u8, comptime fmt: []const u8, args: anytype, status: u8) u8 {
-    u.errf("sh: " ++ name ++ ": " ++ fmt ++ "\n", args);
+pub fn builtinErr(comptime name: []const u8, comptime fmt: []const u8, args: anytype, status: u8) u8 {
+    if (zsh_mode) warnFrom(name, fmt, args) else serr(name ++ ": " ++ fmt, args);
     return status;
 }
 
-fn sigByName(s: []const u8) ?usize {
+pub fn sigByName(s: []const u8) ?usize {
     if (std.mem.eql(u8, s, "EXIT") or std.mem.eql(u8, s, "0")) return 0;
     if (std.mem.eql(u8, s, "ERR")) return 65;
     if (std.mem.eql(u8, s, "RETURN")) return 66;
@@ -4707,12 +6163,21 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
     const name = argv[0];
     const args = argv[1..];
     const eq = std.mem.eql;
+    if (zsh_mode and !in_engine) {
+        if (C.run(a, argv)) |st| return st;
+    }
+    in_engine = false;
     if (eq(u8, name, ":")) return 0;
+    if (zsh_mode and args.len > 0 and (eq(u8, name, "exit") or eq(u8, name, "return") or eq(u8, name, "break") or eq(u8, name, "continue"))) if (parseInt(args[0]) == null) {
+        // they take expressions
+        return runEngine(a, &.{ name, fmtU(a, (Z.calc(a, args[0]) catch return 1).int()) });
+    };
     if (eq(u8, name, "exit")) {
         var code: u8 = last_status;
         if (args.len > 0) {
             const v = parseInt(args[0]) orelse {
-                u.errf("sh: exit: Illegal number: {s}\n", .{args[0]});
+                serr("exit: {s}{s}", .{ if (bash_mode) "" else "Illegal number: ", args[0] });
+                if (!posix) serr("exit: numeric argument required", .{});
                 flow = .exit_;
                 flow_n = 2;
                 return 2;
@@ -4725,7 +6190,14 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
     }
     if (eq(u8, name, "return")) {
         var code: u8 = last_status;
-        if (args.len > 0) code = @intCast((parseInt(args[0]) orelse 0) & 0xff);
+        if (args.len > 0) code = @intCast((parseInt(args[0]) orelse blk: {
+            serr("return: {s}: numeric argument required", .{args[0]});
+            break :blk 2;
+        }) & 0xff);
+        if (bash_mode and func_depth == 0 and source_depth == 0) {
+            serr("return: can only `return' from a function or sourced script", .{});
+            return 2;
+        }
         flow = .return_;
         flow_n = code;
         return code;
@@ -4749,20 +6221,31 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
             if (i > 0) o.push(' ');
             o.pushSlice(x);
         }
+        if (zsh_mode) return evalText(o.items);
         return evalString(o.items);
     }
     if (eq(u8, name, ".") or eq(u8, name, "source")) {
-        if (args.len == 0) return builtinErr(".", "filename argument required", .{}, 2);
+        if (args.len == 0) return if (zsh_mode) builtinErr(".", "not enough arguments", .{}, 1) else builtinErr(".", "filename argument required", .{}, 2);
         var path: []const u8 = args[0];
+        if (zsh_mode and eq(u8, name, "source") and std.mem.indexOfScalar(u8, path, '/') == null and u.stat(path, true) != null) path = std.mem.concat(a, u8, &.{ "./", path }) catch path;
         if (std.mem.indexOfScalar(u8, path, '/') == null) {
-            if (findCmdAny(a, path, getVar("PATH") orelse "/bin:/usr/bin")) |p| path = p;
+            if (findCmdAny(a, path, getVar("PATH") orelse "/bin:/usr/bin")) |p| path = p else if (zsh_mode) {
+                warnFrom(name, "no such file or directory: {s}", .{path});
+                return 127;
+            }
         }
-        const text = readWhole(path) orelse return builtinErr(".", "{s}: No such file or directory", .{path}, 1);
+        const text = readWhole(path) orelse {
+            if (!zsh_mode) return builtinErr(".", "{s}: No such file or directory", .{path}, 1);
+            warnFrom(name, "no such file or directory: {s}", .{path});
+            return 127;
+        };
         const saved = pos_args;
         if (args.len > 1) {
             pos_args = ownArgs(args[1..]);
         }
-        const st = runText(text, null);
+        const line = cur_line;
+        const st = sourceText(text, own(path));
+        cur_line = line;
         if (args.len > 1) setArgs(saved);
         var rs = st;
         if (flow == .return_) {
@@ -4772,9 +6255,39 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
         return rs;
     }
     if (eq(u8, name, "exec")) {
-        if (args.len == 0) return 0;
+        var i: usize = 0;
+        var login = false;
+        exec_name = null;
+        exec_clear = false;
+        while (i < args.len and args[i].len > 1 and args[i][0] == '-') : (i += 1) {
+            if (eq(u8, args[i], "--")) {
+                i += 1;
+                break;
+            }
+            for (args[i][1..], 1..) |ch, k| switch (ch) {
+                'c' => exec_clear = true,
+                'l' => login = true,
+                'a' => {
+                    if (k + 1 < args[i].len) exec_name = args[i][k + 1 ..] else {
+                        i += 1;
+                        if (i >= args.len) return builtinErr("exec", "-a: option requires an argument", .{}, 2);
+                        exec_name = args[i];
+                    }
+                    break;
+                },
+                else => return builtinErr("exec", "-{c}: invalid option", .{ch}, 2),
+            };
+        }
+        if (i >= args.len) return 0;
+        exec_builtin = true;
+        defer exec_builtin = false;
+        if (login) exec_name = std.mem.concat(a, u8, &.{ "-", exec_name orelse args[i] }) catch null;
         childRestoreSignals();
-        const code = execExternal(a, args, &.{});
+        if (jc) tcRestore();
+        const code = execExternal(a, args[i..], &.{});
+        exec_name = null;
+        exec_clear = false;
+        if (bash_mode and shoptGet("execfail")) return code;
         if (!interactive) {
             flow = .exit_;
             flow_n = code;
@@ -4793,12 +6306,20 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
         return 0;
     }
     if (eq(u8, name, "times")) {
-        u.out("0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n");
+        var t: c.struct_tms = undefined;
+        _ = c.times(&t);
+        const hz: i64 = @intCast(c.sysconf(c._SC_CLK_TCK));
+        for ([_]i64{ t.tms_utime, t.tms_stime, t.tms_cutime, t.tms_cstime }, 0..) |v, k| {
+            const ms = @divTrunc(v * 1000, hz);
+            u.outf("{d}m{d}.{d:0>3}s{s}", .{ @divTrunc(ms, 60000), @divTrunc(@mod(ms, 60000), 1000), @as(u32, @intCast(@mod(ms, 1000))), if (k % 2 == 0) " " else "\n" });
+        }
         return 0;
     }
     if (eq(u8, name, "trap")) return builtinTrap(a, args);
     if (eq(u8, name, "unset")) {
         var funcs_mode = false;
+        var vars_mode = false;
+        var ref_mode = false;
         var st: u8 = 0;
         for (args) |x| {
             if (eq(u8, x, "-f")) {
@@ -4807,10 +6328,18 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
             }
             if (eq(u8, x, "-v")) {
                 funcs_mode = false;
+                vars_mode = true;
                 continue;
             }
+            if (eq(u8, x, "-n")) {
+                ref_mode = true;
+                continue;
+            }
+            if (eq(u8, x, "--")) continue;
             if (funcs_mode) {
                 _ = funcs.remove(x);
+                _ = func_exported.remove(x);
+                u.unsetVar(std.mem.concat(a, u8, &.{ "BASH_FUNC_", x, "%%" }) catch continue);
             } else if (splitSubscript(x)) |ss| {
                 if (vars.getPtr(ss.name)) |vp| {
                     if (ss.sub.len == 1 and (ss.sub[0] == '@' or ss.sub[0] == '*')) {
@@ -4820,7 +6349,9 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
                         arrSync(vp);
                     } else if ((arithText(a, ss.sub) orelse 1) == 0) _ = unsetVar(ss.name);
                 }
-            } else if (!unsetVar(x)) st = 1;
+            } else if (!vars_mode and !ref_mode and !vars.contains(x) and funcs.contains(x)) {
+                _ = funcs.remove(x);
+            } else if (!unsetVar(if (ref_mode) x else resolveRef(x))) st = 1;
         }
         return st;
     }
@@ -4840,7 +6371,7 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
             } else if (aliases.get(x)) |v| {
                 u.outf("alias {s}={s}\n", .{ x, quoteSingle(a, v) });
             } else {
-                u.errf("sh: alias: {s}: not found\n", .{x});
+                serr("alias: {s}: not found", .{x});
                 st = 1;
             }
         }
@@ -4854,7 +6385,7 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
                 continue;
             }
             if (!aliases.remove(x)) {
-                u.errf("sh: unalias: {s}: not found\n", .{x});
+                serr("unalias: {s}: not found", .{x});
                 st = 1;
             }
         }
@@ -4864,7 +6395,7 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
     if (eq(u8, name, "read")) return builtinRead(a, args);
     if (eq(u8, name, "command")) return builtinCommand(a, args);
     if (eq(u8, name, "type")) return builtinType(a, args);
-    if (eq(u8, name, "hash")) return 0;
+    if (eq(u8, name, "hash")) return builtinHash(a, args);
     if (eq(u8, name, "wait")) return builtinWait(args);
     if (eq(u8, name, "umask")) return builtinUmask(args);
     if (eq(u8, name, "getopts")) return builtinGetopts(a, args);
@@ -4876,11 +6407,36 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
     if (eq(u8, name, "popd")) return builtinPopd(a, args);
     if (eq(u8, name, "dirs")) return builtinDirs(a, args);
     if (eq(u8, name, "disown")) return builtinDisown(a, args);
-    if (eq(u8, name, "complete") or eq(u8, name, "compopt") or eq(u8, name, "bind") or eq(u8, name, "history")) return 0;
+    if (eq(u8, name, "bind")) return 0;
+    if (eq(u8, name, "compopt")) return B.builtinCompopt(args);
+    if (eq(u8, name, "complete") or eq(u8, name, "compgen")) return B.builtinComplete(a, args, name[4] == 'g');
+    if (eq(u8, name, "history")) return B.builtinHistory(a, args);
+    if (eq(u8, name, "fc")) return B.builtinFc(a, args);
+    if (eq(u8, name, "help")) return B.builtinHelp(a, args);
+    if (eq(u8, name, "caller")) return builtinCaller(args);
+    if (eq(u8, name, "enable")) return builtinEnable(a, args);
+    if (eq(u8, name, "logout")) {
+        if (!login_shell) return builtinErr("logout", "not login shell: use `exit'", .{}, 1);
+        flow = .exit_;
+        flow_n = last_status;
+        return last_status;
+    }
+    if (eq(u8, name, "suspend")) {
+        if (!jc) return builtinErr("suspend", "cannot suspend: no job control", .{}, 1);
+        setSignal(20, .dfl);
+        _ = linux.kill(0, linux.SIG.STOP);
+        setSignal(20, .ign);
+        tcSetPgrp(shell_pgid);
+        return 0;
+    }
     if (eq(u8, name, "builtin")) {
         if (args.len == 0) return 0;
         if (isBuiltin(args[0])) return runBuiltin(a, args);
-        if (isInproc(args[0])) return appletFn(args[0]).?(args[1..]);
+        if (isInproc(args[0])) return runInproc(a, args);
+        if (zsh_mode) {
+            serr("no such builtin: {s}", .{args[0]});
+            return 1;
+        }
         return builtinErr("builtin", "{s}: not a shell builtin", .{args[0]}, 1);
     }
     if (eq(u8, name, "ulimit")) return builtinUlimit(args);
@@ -4889,13 +6445,16 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
     if (eq(u8, name, "bg")) return builtinFg(a, args, true);
     if (eq(u8, name, "let")) {
         var v: i64 = 0;
-        for (args) |x| v = evalArith(a, x) catch return 1;
+        for (args) |x| v = evalArith(a, x) catch {
+            arith_reported = false;
+            return 1;
+        };
         return if (v == 0) 1 else 0;
     }
     return 127;
 }
 
-fn readWhole(path: []const u8) ?[]const u8 {
+pub fn readWhole(path: []const u8) ?[]const u8 {
     var f = u.File.open(path, .{ .ACCMODE = .RDONLY }, 0) orelse return null;
     defer f.close();
     var all = u.Vec(u8).init(A);
@@ -4906,6 +6465,129 @@ fn readWhole(path: []const u8) ?[]const u8 {
         all.pushSlice(buf[0..n]);
     }
     return all.items;
+}
+
+/// The commands of a file, run in this shell.
+fn sourceText(text: []const u8, path: []const u8) u8 {
+    const source = cur_source;
+    const line = cur_line;
+    const debug = trap_debug;
+    if (!opt_T) trap_debug = null;
+    frames.push(.{ .name = "source", .source = path, .line = line });
+    cur_source = path;
+    source_depth += 1;
+    const st = runText(text, null, 1);
+    source_depth -= 1;
+    frames.pop();
+    cur_source = source;
+    if (!opt_T and trap_debug == null) trap_debug = debug;
+    return st;
+}
+pub var source_depth: u32 = 0;
+
+fn builtinCaller(args: []const []const u8) u8 {
+    const n = if (args.len > 0) parseInt(args[0]) orelse return builtinErr("caller", "{s}: invalid number", .{args[0]}, 2) else 0;
+    const count: i64 = @intCast(frames.items.len);
+    if (func_depth == 0 and source_depth == 0 or n < 0 or n >= count) return 1;
+    const at: usize = @intCast(count - 1 - n);
+    const fr = frames.items[at];
+    const outer = if (at > 0) frames.items[at - 1] else null;
+    if (args.len == 0) {
+        u.outf("{d} {s}\n", .{ fr.line, if (outer) |o| o.source else "NULL" });
+        return 0;
+    }
+    const o = outer orelse return 1;
+    u.outf("{d} {s} {s}\n", .{ fr.line, o.name, o.source });
+    return 0;
+}
+
+fn builtinEnable(a: std.mem.Allocator, args: []const []const u8) u8 {
+    var off = false;
+    var all = false;
+    var special = false;
+    var i: usize = 0;
+    while (i < args.len and args[i].len > 1 and args[i][0] == '-') : (i += 1) for (args[i][1..]) |ch| switch (ch) {
+        'n' => off = true,
+        'a' => all = true,
+        'p' => {},
+        's' => special = true,
+        else => return builtinErr("enable", "-{c}: invalid option", .{ch}, 2),
+    };
+    if (i >= args.len) {
+        for (builtinNames(a)) |nm| {
+            const dead = disabled.contains(nm);
+            if (special and !isSpecial(nm) or !all and dead != off) continue;
+            u.outf("enable {s}{s}\n", .{ if (dead) "-n " else "", nm });
+        }
+        var it = disabled.keyIterator();
+        while (it.next()) |k| if ((off or all) and !special and !isListed(k.*)) u.outf("enable -n {s}\n", .{k.*});
+        return 0;
+    }
+    var st: u8 = 0;
+    for (args[i..]) |nm| {
+        if (!isListed(nm) and !disabled.contains(nm)) {
+            _ = builtinErr("enable", "{s}: not a shell builtin", .{nm}, 1);
+            st = 1;
+        } else if (off) {
+            disabled.put(A, own(nm), {}) catch {};
+        } else _ = disabled.remove(nm);
+    }
+    return st;
+}
+fn isListed(name: []const u8) bool {
+    return !disabled.contains(name) and isShellBuiltin(name);
+}
+
+fn builtinHash(a: std.mem.Allocator, args: []const []const u8) u8 {
+    var mode: u8 = 0;
+    var list = false;
+    var path: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len and args[i].len > 1 and args[i][0] == '-') : (i += 1) for (args[i][1..]) |ch| switch (ch) {
+        'r' => hashed.clearRetainingCapacity(),
+        'd', 't' => mode = ch,
+        'l' => list = true,
+        'p' => {
+            i += 1;
+            if (i >= args.len) return builtinErr("hash", "-p: option requires an argument", .{}, 2);
+            path = args[i];
+            break;
+        },
+        else => return builtinErr("hash", "-{c}: invalid option", .{ch}, 2),
+    };
+    const names = args[i..];
+    if (names.len == 0) {
+        if (args.len > 0 and !list) return 0;
+        if (hashed.count() == 0) {
+            if (bash_mode) u.out("hash: hash table empty\n");
+            return 0;
+        }
+        if (!list) u.out("hits\tcommand\n");
+        var it = hashed.iterator();
+        while (it.next()) |en| if (list) u.outf("builtin hash -p {s} {s}\n", .{ en.value_ptr.path, en.key_ptr.* }) else u.outf("{d: >4}\t{s}\n", .{ en.value_ptr.hits, en.value_ptr.path });
+        return 0;
+    }
+    var st: u8 = 0;
+    for (names) |nm| {
+        if (path) |p| {
+            remember(nm, p, 0);
+            continue;
+        }
+        if (mode == 0) {
+            if (std.mem.indexOfScalar(u8, nm, '/') != null or isListed(nm) or funcs.contains(nm)) continue;
+            if (findCmd(a, nm, getVar("PATH") orelse "/bin:/usr/bin")) |p| {
+                remember(nm, p, 0);
+                continue;
+            }
+            if (appletFn(nm) != null) continue;
+        } else if (hashed.get(nm)) |h| {
+            if (mode == 'd') _ = hashed.remove(nm) else if (names.len > 1) u.outf("{s}\t{s}\n", .{ nm, h.path }) else u.outf("{s}\n", .{h.path});
+            continue;
+        }
+        _ = builtinErr("hash", "{s}: not found", .{nm}, 1);
+        st = 1;
+    }
+    return st;
 }
 
 fn findCmdAny(a: std.mem.Allocator, name: []const u8, path: []const u8) ?[]const u8 {
@@ -4922,17 +6604,47 @@ fn builtinExport(a: std.mem.Allocator, readonly: bool, args: []const []const u8)
     var print = false;
     var any = false;
     var st: u8 = 0;
+    var off = false;
+    var functions = false;
+    var options = true;
     for (args) |x| {
-        if (std.mem.eql(u8, x, "-p")) {
-            print = true;
+        if (options and std.mem.eql(u8, x, "--")) {
+            options = false;
             continue;
         }
-        if (x.len > 0 and x[0] == '-' and x.len > 1) continue;
+        if (options and x.len > 1 and x[0] == '-') {
+            for (x[1..]) |ch| switch (ch) {
+                'p' => print = true,
+                'n' => off = !readonly,
+                'f' => functions = true,
+                'a', 'A' => if (!readonly) return builtinErr("export", "-{c}: invalid option", .{ch}, 2),
+                else => {
+                    serr("{s}: -{c}: invalid option", .{ if (readonly) "readonly" else "export", ch });
+                    return 2;
+                },
+            };
+            continue;
+        }
         any = true;
+        if (functions) {
+            if (readonly) continue;
+            if (!exportFunction(a, x, !off)) {
+                serr("export: {s}: not a function", .{x});
+                st = 1;
+            }
+            continue;
+        }
+        if (off) {
+            if (vars.getPtr(x[0 .. std.mem.indexOfScalar(u8, x, '=') orelse x.len])) |p| {
+                p.exported = false;
+                u.unsetVar(x);
+            }
+            continue;
+        }
         const e = std.mem.indexOfScalar(u8, x, '=');
         const nm = if (e) |i| x[0..i] else x;
         if (!validName(nm)) {
-            u.errf("sh: {s}: {s}: bad variable name\n", .{ if (readonly) "readonly" else "export", x });
+            serr("{s}: `{s}': not a valid identifier", .{ if (readonly) "readonly" else "export", x });
             st = 1;
             continue;
         }
@@ -4955,41 +6667,49 @@ fn builtinExport(a: std.mem.Allocator, readonly: bool, args: []const []const u8)
             if (readonly and en.value_ptr.readonly or !readonly and en.value_ptr.exported) names.push(en.key_ptr.*);
         }
         u.sort([]const u8, names.items, {}, u.lessText);
-        for (names.items) |k| u.outf("{s} {s}={s}\n", .{ if (readonly) "readonly" else "export", k, quoteSingle(a, vars.get(k).?.val) });
+        if (!posix) {
+            for (names.items) |k| declPrintVar(a, k, vars.get(k).?);
+        } else for (names.items) |k| u.outf("{s} {s}={s}\n", .{ if (readonly) "readonly" else "export", k, quoteSingle(a, vars.get(k).?.val) });
     }
     return st;
 }
 
-fn setOpt(ch: u8, on: bool) bool {
-    switch (ch) {
-        'e' => opt_e = on,
-        'E' => opt_E = on,
-        'u' => opt_u = on,
-        'f' => opt_f = on,
-        'x' => opt_x = on,
-        'v' => opt_v = on,
-        'n' => opt_n = on,
-        'C' => opt_C = on,
-        'a' => opt_a = on,
-        'm', 'b', 'h', 'i', 'l', 's', 'B', 'H', 'P', 'T', 'p', 'k', 't' => {},
-        else => return false,
+fn exportFunction(a: std.mem.Allocator, name: []const u8, on: bool) bool {
+    const body = funcs.get(name) orelse return false;
+    const key = std.mem.concat(a, u8, &.{ "BASH_FUNC_", name, "%%" }) catch return false;
+    if (!on) {
+        _ = func_exported.remove(name);
+        u.unsetVar(key);
+        return true;
     }
+    func_exported.put(A, funcs.getKey(name).?, {}) catch return false;
+    var o = u.Vec(u8).init(a);
+    Print.function(&o, "", body);
+    u.setEnv(key, std.mem.trimEnd(u8, o.items, "\n"));
     return true;
 }
 
-fn setNamedOpt(name: []const u8, on: bool) bool {
-    const map = [_]struct { n: []const u8, c: u8 }{
-        .{ .n = "errexit", .c = 'e' }, .{ .n = "errtrace", .c = 'E' }, .{ .n = "nounset", .c = 'u' }, .{ .n = "noglob", .c = 'f' }, .{ .n = "xtrace", .c = 'x' },
-        .{ .n = "verbose", .c = 'v' }, .{ .n = "noexec", .c = 'n' }, .{ .n = "noclobber", .c = 'C' }, .{ .n = "allexport", .c = 'a' },
-    };
-    if (std.mem.eql(u8, name, "pipefail")) {
-        opt_pipefail = on;
+fn setOpt(ch: u8, on: bool) bool {
+    for (set_opts) |so| if (so.ch == ch and ch != 0) {
+        so.on.* = on;
         return true;
-    }
-    for (map) |m| if (std.mem.eql(u8, m.n, name)) return setOpt(m.c, on);
-    const ign = [_][]const u8{ "monitor", "notify", "ignoreeof", "vi", "emacs", "posix", "nolog", "physical", "hashall", "braceexpand" };
-    for (ign) |x| if (std.mem.eql(u8, x, name)) return true;
+    };
     return false;
+}
+
+pub fn setNamedOpt(name: []const u8, on: bool) bool {
+    for (set_opts) |so| if (std.mem.eql(u8, so.name, name)) {
+        so.on.* = on;
+        if (so.on == &posix) posix = on or !bash_mode; // `sh` stays what it is
+        return true;
+    };
+    return false;
+}
+
+fn listSetOpts(commands: bool) void {
+    for (set_opts) |so| {
+        if (commands) u.outf("set {s}o {s}\n", .{ if (so.on.*) "-" else "+", so.name }) else u.outf("{s: <15}\t{s}\n", .{ so.name, if (so.on.*) "on" else "off" });
+    }
 }
 
 fn builtinSet(a: std.mem.Allocator, args: []const []const u8) u8 {
@@ -4998,7 +6718,12 @@ fn builtinSet(a: std.mem.Allocator, args: []const []const u8) u8 {
         var it = vars.iterator();
         while (it.next()) |en| names.push(en.key_ptr.*);
         u.sort([]const u8, names.items, {}, u.lessText);
-        for (names.items) |k| u.outf("{s}={s}\n", .{ k, quoteSingle(a, vars.get(k).?.val) });
+        for (names.items) |k| {
+            const v = vars.get(k).?;
+            const text = if (v.arr != null) std.mem.trimStart(u8, declText(a, k, v)[8..], "-aAilurx ") else u.allocPrint(a, "{s}={s}", .{ k, if (v.val.len == 0) "" else quoteAsNeeded(a, v.val) }) catch continue;
+            u.outf("{s}\n", .{if (v.arr != null) text[(std.mem.indexOf(u8, text, k) orelse 0)..] else text});
+        }
+        if (!posix) printFunctions(a);
         return 0;
     }
     var i: usize = 0;
@@ -5008,23 +6733,26 @@ fn builtinSet(a: std.mem.Allocator, args: []const []const u8) u8 {
             i += 1;
             break;
         }
+        if (std.mem.eql(u8, x, "-")) {
+            // the rest are parameters, and -x and -v are switched off
+            opt_x = false;
+            opt_v = false;
+            i += 1;
+            if (i >= args.len) return 0;
+            break;
+        }
         if (x.len < 2 or (x[0] != '-' and x[0] != '+')) break;
         const on = x[0] == '-';
-        if (x.len == 2 and x[1] == 'o') {
-            if (i + 1 >= args.len) {
-                const lst = [_]struct { n: []const u8, v: bool }{
-                    .{ .n = "allexport", .v = opt_a },  .{ .n = "errexit", .v = opt_e }, .{ .n = "errtrace", .v = opt_E },   .{ .n = "noclobber", .v = opt_C },
-                    .{ .n = "noexec", .v = opt_n },     .{ .n = "noglob", .v = opt_f },    .{ .n = "nounset", .v = opt_u },
-                    .{ .n = "pipefail", .v = opt_pipefail }, .{ .n = "verbose", .v = opt_v }, .{ .n = "xtrace", .v = opt_x },
-                };
-                for (lst) |l| u.outf("{s: <20}{s}\n", .{ l.n, if (l.v) "on" else "off" });
-                return 0;
-            }
-            i += 1;
-            if (!setNamedOpt(args[i], on)) return builtinErr("set", "Illegal option -o {s}", .{args[i]}, 2);
-            continue;
+        for (x[1..]) |ch| {
+            if (ch == 'o') {
+                if (i + 1 >= args.len) {
+                    listSetOpts(!on);
+                    return 0;
+                }
+                i += 1;
+                if (!setNamedOpt(args[i], on)) return builtinErr("set", "{s}: invalid option name", .{args[i]}, 2);
+            } else if (!setOpt(ch, on)) return builtinErr("set", "{c}{c}: invalid option", .{ x[0], ch }, 2);
         }
-        for (x[1..]) |ch| if (!setOpt(ch, on)) return builtinErr("set", "Illegal option {c}{c}", .{ x[0], ch }, 2);
     }
     if (i <= args.len and (i > 0 and std.mem.eql(u8, args[i - 1], "--") or i < args.len)) {
         setArgs(ownArgs(args[i..]));
@@ -5032,12 +6760,25 @@ fn builtinSet(a: std.mem.Allocator, args: []const []const u8) u8 {
     return 0;
 }
 
-fn builtinTrap(a: std.mem.Allocator, args: []const []const u8) u8 {
+/// The name in what `trap` prints.
+fn trapName(a: std.mem.Allocator, sig: usize) []const u8 {
+    if (sig == 0) return "EXIT";
+    if (sig == 65 and zsh_mode) return "ZERR";
+    if (sig >= 65) return ([_][]const u8{ "ERR", "RETURN", "DEBUG" })[sig - 65];
+    const nm = if (sig < u.signals.len) u.signals[sig] else fmtU(a, sig);
+    return if (posix or zsh_mode) nm else std.mem.concat(a, u8, &.{ "SIG", nm }) catch nm;
+}
+
+pub fn builtinTrap(a: std.mem.Allocator, args0: []const []const u8) u8 {
+    var args = args0;
+    if (args.len > 0 and std.mem.eql(u8, args[0], "-l") and !zsh_mode) return listSignals();
+    if (args.len > 1 and std.mem.eql(u8, args[0], "--")) args = args[1..];
     if (args.len >= 1 and std.mem.eql(u8, args[0], "-p") and args.len > 1) {
         for (args[1..]) |nm| {
             const sg = sigByName(nm) orelse continue;
-            const cmd2: ?[]const u8 = if (sg == 0) trap_exit else if (sg == 65) trap_err else if (sg == 66) trap_return else if (sg < 65) trap_cmd[sg] else null;
-            if (cmd2) |cc| u.outf("trap -- {s} {s}\n", .{ quoteSingle(a, cc), nm });
+            const cmd2: ?[]const u8 = if (sg == 0) trap_exit else if (sg == 65) trap_err else if (sg == 66) trap_return else if (sg == 67) trap_debug else if (sg < 65) trap_cmd[sg] else null;
+            const empty: ?[]const u8 = if (sg > 0 and sg < 65 and trap_ign[sg]) "" else null;
+            if (cmd2 orelse empty) |cc| u.outf("trap -- {s} {s}\n", .{ quoteSingle(a, cc), if (posix) nm else trapName(a, sg) });
         }
         return 0;
     }
@@ -5048,10 +6789,11 @@ fn builtinTrap(a: std.mem.Allocator, args: []const []const u8) u8 {
             const cmd: ?[]const u8 = if (sig == 0) (if (use_parent) parent_exit else trap_exit) else if (sig == 65) (if (use_parent) parent_err else trap_err) else (if (use_parent) parent_trap_cmd[sig] else trap_cmd[sig]);
             const ign = sig > 0 and sig < 65 and (if (use_parent) parent_trap_ign[sig] else trap_ign[sig]);
             if (cmd == null and !ign) continue;
-            var nb: [16]u8 = undefined;
-            const nm: []const u8 = if (sig == 0) "EXIT" else if (sig == 65) "ERR" else (if (sig < @import("util.zig").signals.len) u.signals[sig] else u.bufPrint(&nb, "{d}", .{sig}) catch "?");
-            u.outf("trap -- {s} {s}\n", .{ quoteSingle(a, cmd orelse ""), nm });
+            if (zsh_mode and C.trapIsFunction(a, cmd orelse "")) continue;
+            u.outf("trap -- {s} {s}\n", .{ quoteSingle(a, cmd orelse ""), trapName(a, sig) });
         }
+        if (trap_return) |t| u.outf("trap -- {s} RETURN\n", .{quoteSingle(a, t)});
+        if (trap_debug) |t| u.outf("trap -- {s} DEBUG\n", .{quoteSingle(a, t)});
         return 0;
     }
     var i: usize = 0;
@@ -5068,7 +6810,7 @@ fn builtinTrap(a: std.mem.Allocator, args: []const []const u8) u8 {
     trap_touched = true;
     for (args[i..]) |s| {
         const sig = sigByName(s) orelse {
-            u.errf("sh: trap: {s}: bad trap\n", .{s});
+            if (zsh_mode) warnFrom("trap", "undefined signal: {s}", .{s}) else serr("trap: {s}: {s}", .{ s, if (bash_mode) "invalid signal specification" else "bad trap" });
             st = 1;
             continue;
         };
@@ -5082,10 +6824,11 @@ fn builtinTrap(a: std.mem.Allocator, args: []const []const u8) u8 {
             trap_return = if (stored != null and stored.?.len == 0) null else stored;
             trap_return_depth = func_depth;
         } else if (sig == 67) {
-            // DEBUG traps are accepted but never fire
+            trap_debug = if (stored != null and stored.?.len == 0) null else stored;
+            trap_debug_depth = frames.items.len;
         } else {
             if (sig == 9 or sig == 19) {
-                u.errf("sh: trap: {s}: cannot trap\n", .{s});
+                serr("trap: {s}: cannot trap", .{s});
                 st = 1;
                 continue;
             }
@@ -5102,14 +6845,14 @@ fn builtinTrap(a: std.mem.Allocator, args: []const []const u8) u8 {
             } else {
                 trap_cmd[sig] = null;
                 trap_ign[sig] = false;
-                setSignal(sig, if (interactive and (sig == 2 or sig == 3 or sig == 15)) .ign else .dfl);
+                setSignal(sig, if (interactive and sig == 2 and (bash_mode or zsh_mode)) .catch_ else if (interactive and (sig == 2 or sig == 3 or sig == 15)) .ign else .dfl);
             }
         }
     }
     return st;
 }
 
-fn normalizePath(a: std.mem.Allocator, path: []const u8) []const u8 {
+pub fn normalizePath(a: std.mem.Allocator, path: []const u8) []const u8 {
     var parts = u.Vec([]const u8).init(a);
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |p| {
@@ -5129,7 +6872,7 @@ fn normalizePath(a: std.mem.Allocator, path: []const u8) []const u8 {
     return o.items;
 }
 
-fn builtinCd(a: std.mem.Allocator, args: []const []const u8) u8 {
+pub fn builtinCd(a: std.mem.Allocator, args: []const []const u8) u8 {
     var physical = false;
     var i: usize = 0;
     while (i < args.len and args[i].len > 1 and args[i][0] == '-' and !std.mem.eql(u8, args[i], "-")) : (i += 1) {
@@ -5149,6 +6892,7 @@ fn builtinCd(a: std.mem.Allocator, args: []const []const u8) u8 {
         dir = getVar("OLDPWD") orelse return builtinErr("cd", "OLDPWD not set", .{}, 1);
         print = true;
     } else dir = args[i];
+    if (bash_mode and i + 1 < args.len) return builtinErr("cd", "too many arguments", .{}, 1);
     if (dir.len == 0) return 0;
     var target = dir;
     if (dir[0] != '/' and !std.mem.startsWith(u8, dir, "./") and !std.mem.startsWith(u8, dir, "../") and !std.mem.eql(u8, dir, ".") and !std.mem.eql(u8, dir, "..")) {
@@ -5171,7 +6915,7 @@ fn builtinCd(a: std.mem.Allocator, args: []const []const u8) u8 {
     defer z.deinit();
     const rc = linux.chdir(z.set(target));
     if (!u.ok(rc)) {
-        u.errf("sh: cd: {s}: {s}\n", .{ dir, u.strerr(u.errno(rc)) });
+        serr("cd: {s}: {s}", .{ dir, u.strerr(u.errno(rc)) });
         return 1;
     }
     var newpwd: []const u8 = undefined;
@@ -5256,7 +7000,12 @@ const ByteInput = struct {
     }
 };
 
-fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
+/// The names of `read` may be elements: read "a[1]"
+pub fn setReadVar(a: std.mem.Allocator, name: []const u8, val: []const u8) bool {
+    if (zsh_mode or bash_mode) if (splitSubscript(name)) |s| if (s.rest.len == 0 and s.sub.len > 0 and validName(s.name)) return setElem(a, s.name, s.sub, val, false);
+    return setVar(name, val);
+}
+pub fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
     var raw = false;
     var prompt: ?[]const u8 = null;
     var delim: ?u8 = '\n';
@@ -5265,6 +7014,9 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
     var arr_name: ?[]const u8 = null;
     var fd: i32 = 0;
     var timeout_ms: ?i32 = null;
+    var silent = false;
+    var edit = false;
+    var initial: []const u8 = "";
     var i: usize = 0;
     while (i < args.len and args[i].len > 1 and args[i][0] == '-') : (i += 1) {
         if (std.mem.eql(u8, args[i], "--")) {
@@ -5276,7 +7028,8 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
             const ch = args[i][k];
             switch (ch) {
                 'r' => raw = true,
-                's', 'e' => {},
+                's' => silent = true,
+                'e', 'E' => edit = true,
                 'p', 'd', 'n', 'N', 'a', 't', 'u', 'i' => {
                     var optarg: []const u8 = "";
                     if (k + 1 < args[i].len) {
@@ -5288,6 +7041,7 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
                     k = args[i].len;
                     switch (ch) {
                         'p' => prompt = optarg,
+                        'i' => initial = optarg,
                         'd' => delim = if (optarg.len == 0) 0 else optarg[0],
                         'n', 'N' => {
                             nchars = std.fmt.parseInt(usize, optarg, 10) catch return builtinErr("read", "{s}: invalid number", .{optarg}, 2);
@@ -5306,7 +7060,34 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
             }
         }
     }
-    if (prompt) |pr| if (u.isTty(fd)) u.err(pr);
+    const tty = u.isTty(fd);
+    if (edit and tty and fd == 0 and arr_name == null and nchars == null) {
+        const text = B.readEdited(a, prompt orelse "", initial) orelse return 1;
+        const names = args[i..];
+        if (names.len == 0) return @intFromBool(!setVar("REPLY", text));
+        const none = a.alloc(bool, text.len) catch return 1;
+        @memset(none, false);
+        var w = ReadWords{ .text = text, .escaped = none, .ifs = Ifs.get() };
+        for (names[0 .. names.len - 1]) |nm| _ = setReadVar(a, nm, w.next() orelse "");
+        return @intFromBool(!setReadVar(a, names[names.len - 1], w.rest()));
+    }
+    if (prompt) |pr| if (tty) u.err(pr);
+    // -s, and input that does not end with a line
+    var modes: linux.termios = undefined;
+    const special_mode = tty and (silent or nchars != null or delim != '\n') and u.ok(linux.tcgetattr(fd, &modes));
+    if (special_mode) {
+        var t = modes;
+        if (silent) t.lflag.ECHO = false;
+        if (nchars != null or delim != '\n') {
+            t.lflag.ICANON = false;
+            t.cc[@intFromEnum(linux.V.MIN)] = 1;
+            t.cc[@intFromEnum(linux.V.TIME)] = 0;
+        }
+        _ = linux.tcsetattr(fd, .DRAIN, &t);
+    }
+    defer if (special_mode) {
+        _ = linux.tcsetattr(fd, .DRAIN, &modes);
+    };
     var vnames = u.Vec([]const u8).init(a);
     vnames.pushSlice(args[i..]);
     if (vnames.items.len == 0 and arr_name == null) vnames.push("REPLY");
@@ -5384,8 +7165,8 @@ fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
         return status;
     }
     const last = vnames.items.len - 1;
-    for (vnames.items[0..last]) |vn| if (!setVar(vn, words.next() orelse "")) return 2;
-    return if (setVar(vnames.items[last], words.rest())) status else 1;
+    for (vnames.items[0..last]) |vn| if (!setReadVar(a, vn, words.next() orelse "")) return 2;
+    return if (setReadVar(a, vnames.items[last], words.rest())) status else 1;
 }
 
 /// Splits a line for `read`; what followed a backslash separates nothing.
@@ -5430,6 +7211,7 @@ const ReadWords = struct {
 
 // ----- declare / typeset / local -----
 fn declQuote(a: std.mem.Allocator, sv: []const u8) []const u8 {
+    if (hasControl(sv)) return quoteAnsi(a, sv);
     var o = u.Vec(u8).init(a);
     o.push('"');
     for (sv) |ch| {
@@ -5444,15 +7226,19 @@ fn declFlagString(a: std.mem.Allocator, v: Var) []const u8 {
     var o = u.Vec(u8).init(a);
     if (v.arr) |ar| o.push(if (ar.assoc) 'A' else 'a');
     if (v.integer) o.push('i');
-    if (v.lower) o.push('l');
+    if (v.nameref) o.push('n');
     if (v.readonly) o.push('r');
-    if (v.upper) o.push('u');
     if (v.exported) o.push('x');
+    if (v.lower) o.push('l');
+    if (v.upper) o.push('u');
     if (o.items.len == 0) return "--";
     return u.allocPrint(a, "-{s}", .{o.items}) catch "--";
 }
 
 fn declPrintVar(a: std.mem.Allocator, name: []const u8, v: Var) void {
+    u.outf("{s}\n", .{declText(a, name, v)});
+}
+fn declText(a: std.mem.Allocator, name: []const u8, v: Var) []const u8 {
     if (v.arr) |ar| {
         var o = u.Vec(u8).init(a);
         for (ar.keys.items, 0..) |k, i| {
@@ -5463,15 +7249,27 @@ fn declPrintVar(a: std.mem.Allocator, name: []const u8, v: Var) void {
             };
             if (plain) o.pushSlice(u.allocPrint(a, "[{s}]={s}", .{ k, declQuote(a, ar.vals.items[i]) }) catch "") else o.pushSlice(u.allocPrint(a, "[{s}]={s}", .{ declQuote(a, k), declQuote(a, ar.vals.items[i]) }) catch "");
         }
-        u.outf("declare {s} {s}=({s}{s})\n", .{ declFlagString(a, v), name, o.items, if (ar.assoc and o.items.len > 0) " " else "" });
-        return;
+        return u.allocPrint(a, "declare {s} {s}=({s}{s})", .{ declFlagString(a, v), name, o.items, if (ar.assoc and o.items.len > 0) " " else "" }) catch "";
     }
-    u.outf("declare {s} {s}={s}\n", .{ declFlagString(a, v), name, declQuote(a, v.val) });
+    return u.allocPrint(a, "declare {s} {s}={s}", .{ declFlagString(a, v), name, declQuote(a, v.val) }) catch "";
+}
+
+fn functionText(a: std.mem.Allocator, name: []const u8) []const u8 {
+    var o = u.Vec(u8).init(a);
+    Print.function(&o, name, funcs.get(name) orelse return "");
+    return o.items;
+}
+fn printFunctions(a: std.mem.Allocator) void {
+    var names = u.Vec([]const u8).init(a);
+    var it = funcs.keyIterator();
+    while (it.next()) |k| names.push(k.*);
+    u.sort([]const u8, names.items, {}, u.lessText);
+    for (names.items) |k| u.out(functionText(a, k));
 }
 
 const DFlags = struct { nameref: i8 = 0, arr: i8 = 0, assoc: i8 = 0, int: i8 = 0, ro: i8 = 0, exp: i8 = 0, low: i8 = 0, up: i8 = 0, print: bool = false, func: bool = false, funcnames: bool = false, global: bool = false };
 
-fn sortedVarNames(a: std.mem.Allocator) []const []const u8 {
+pub fn sortedVarNames(a: std.mem.Allocator) []const []const u8 {
     var names = u.Vec([]const u8).init(a);
     var it = vars.iterator();
     while (it.next()) |en| names.push(en.key_ptr.*);
@@ -5482,7 +7280,7 @@ fn sortedVarNames(a: std.mem.Allocator) []const []const u8 {
 fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool) u8 {
     const cmd = if (is_local) "local" else "declare";
     if (is_local and func_depth == 0) {
-        u.errf("sh: local: can only be used in a function\n", .{});
+        serr("local: can only be used in a function", .{});
         return 1;
     }
     var fl = DFlags{};
@@ -5509,7 +7307,7 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
                 'n' => fl.nameref = on,
                 't' => {},
                 else => {
-                    u.errf("sh: {s}: -{c}: invalid option\n", .{ cmd, ch });
+                    serr("{s}: -{c}: invalid option", .{ cmd, ch });
                     return 2;
                 },
             }
@@ -5522,19 +7320,25 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
             var it = funcs.iterator();
             while (it.next()) |en| fnames.push(en.key_ptr.*);
             u.sort([]const u8, fnames.items, {}, u.lessText);
-            if (fl.funcnames) for (fnames.items) |fnm_| u.outf("declare -f {s}\n", .{fnm_});
+            if (!fl.funcnames) printFunctions(a) else for (fnames.items) |x| {
+                const exported = func_exported.contains(x);
+                if (fl.exp == 1 and !exported) continue;
+                u.outf("declare -f{s} {s}\n", .{ if (exported) "x" else "", x });
+            }
             return 0;
         }
         var st: u8 = 0;
         for (names) |nm| {
             if (funcs.contains(nm)) {
-                if (fl.funcnames) u.outf("{s}\n", .{nm});
+                if (fl.exp != 0) {
+                    _ = exportFunction(a, nm, fl.exp == 1);
+                } else if (fl.funcnames) u.outf("{s}\n", .{nm}) else if (fl.ro == 0) u.out(functionText(a, nm));
             } else st = 1;
         }
         return st;
     }
     if (names.len == 0) {
-        if (fl.print) {
+        if (fl.print or fl.arr == 1 or fl.assoc == 1 or fl.exp == 1 or fl.ro == 1 or fl.int == 1) {
             for (sortedVarNames(a)) |k| {
                 const v = vars.get(k).?;
                 if (fl.arr == 1 and (v.arr == null or v.arr.?.assoc)) continue;
@@ -5568,13 +7372,13 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
             elem = ss.sub;
         };
         if (!validName(nm)) {
-            u.errf("sh: {s}: `{s}': not a valid identifier\n", .{ cmd, x });
+            serr("{s}: `{s}': not a valid identifier", .{ cmd, x });
             st = 1;
             continue;
         }
         if (fl.print) {
             const v = vars.get(nm) orelse {
-                u.errf("sh: {s}: {s}: not found\n", .{ cmd, nm });
+                serr("{s}: {s}: not found", .{ cmd, nm });
                 st = 1;
                 continue;
             };
@@ -5608,7 +7412,7 @@ fn builtinDeclare(a: std.mem.Allocator, args: []const []const u8, is_local: bool
             continue;
         };
         if (v0.readonly and (value != null or any_flag)) {
-            u.errf("sh: {s}: {s}: readonly variable\n", .{ cmd, nm });
+            serr("{s}: {s}: readonly variable", .{ cmd, nm });
             st = 1;
             continue;
         }
@@ -5667,6 +7471,7 @@ fn arrayLitWord(w: []const u8) ?Pend {
 
 fn isDeclCmd(w: []const u8) bool {
     const names = [_][]const u8{ "declare", "typeset", "local", "readonly", "export" };
+    if (zsh_mode and (std.mem.eql(u8, w, "integer") or std.mem.eql(u8, w, "float"))) return true;
     for (names) |x| if (std.mem.eql(u8, x, w)) return true;
     return false;
 }
@@ -5691,6 +7496,8 @@ fn builtinMapfile(a: std.mem.Allocator, args: []const []const u8) u8 {
     var strip = false;
     var count: usize = 0;
     var origin: ?i64 = null;
+    var callback: ?[]const u8 = null;
+    var quantum: usize = 5000;
     var skip: usize = 0;
     var fd: i32 = 0;
     var i: usize = 0;
@@ -5716,6 +7523,8 @@ fn builtinMapfile(a: std.mem.Allocator, args: []const []const u8) u8 {
                     switch (ch) {
                         'd' => delim = if (optarg.len == 0) 0 else optarg[0],
                         'n' => count = std.fmt.parseInt(usize, optarg, 10) catch return builtinErr("mapfile", "{s}: invalid line count", .{optarg}, 2),
+                        'C' => callback = optarg,
+                        'c' => quantum = @max(1, std.fmt.parseInt(usize, optarg, 10) catch return builtinErr("mapfile", "{s}: invalid callback quantum", .{optarg}, 2)),
                         'O' => origin = std.fmt.parseInt(i64, optarg, 10) catch return builtinErr("mapfile", "{s}: invalid array origin", .{optarg}, 2),
                         's' => skip = std.fmt.parseInt(usize, optarg, 10) catch return builtinErr("mapfile", "{s}: invalid line count", .{optarg}, 2),
                         'u' => fd = std.fmt.parseInt(i32, optarg, 10) catch return builtinErr("mapfile", "{s}: invalid file descriptor specification", .{optarg}, 2),
@@ -5762,6 +7571,9 @@ fn builtinMapfile(a: std.mem.Allocator, args: []const []const u8) u8 {
             continue;
         }
         if (got_delim and !strip) line.push(delim);
+        if (callback) |cb| if ((nread + 1) % quantum == 0) {
+            _ = evalString(u.allocPrint(a, "{s} {d} {s}", .{ cb, idx, quoteSingle(a, line.items) }) catch "");
+        };
         arrPut(ar, fmtU(a, idx), line.items);
         idx += 1;
         nread += 1;
@@ -5772,8 +7584,8 @@ fn builtinMapfile(a: std.mem.Allocator, args: []const []const u8) u8 {
 }
 
 // ----- shopt -----
-const shopt_names = [_][]const u8{ "assoc_expand_once", "autocd", "cdable_vars", "cdspell", "checkhash", "checkjobs", "checkwinsize", "cmdhist", "compat31", "compat32", "compat40", "compat41", "compat42", "compat43", "compat44", "complete_fullquote", "direxpand", "dirspell", "dotglob", "execfail", "expand_aliases", "extdebug", "extglob", "extquote", "failglob", "force_fignore", "globasciiranges", "globskipdots", "globstar", "gnu_errfmt", "histappend", "histreedit", "histverify", "hostcomplete", "huponexit", "inherit_errexit", "interactive_comments", "lastpipe", "lithist", "localvar_inherit", "localvar_unset", "login_shell", "mailwarn", "no_empty_cmd_completion", "nocaseglob", "nocasematch", "noexpand_translation", "nullglob", "patsub_replacement", "progcomp", "progcomp_alias", "promptvars", "restricted_shell", "shift_verbose", "sourcepath", "varredir_close", "xpg_echo" };
-var shopt_on: [shopt_names.len]bool = blk: {
+pub const shopt_names = [_][]const u8{ "assoc_expand_once", "autocd", "cdable_vars", "cdspell", "checkhash", "checkjobs", "checkwinsize", "cmdhist", "compat31", "compat32", "compat40", "compat41", "compat42", "compat43", "compat44", "complete_fullquote", "direxpand", "dirspell", "dotglob", "execfail", "expand_aliases", "extdebug", "extglob", "extquote", "failglob", "force_fignore", "globasciiranges", "globskipdots", "globstar", "gnu_errfmt", "histappend", "histreedit", "histverify", "hostcomplete", "huponexit", "inherit_errexit", "interactive_comments", "lastpipe", "lithist", "localvar_inherit", "localvar_unset", "login_shell", "mailwarn", "no_empty_cmd_completion", "nocaseglob", "nocasematch", "noexpand_translation", "nullglob", "patsub_replacement", "progcomp", "progcomp_alias", "promptvars", "restricted_shell", "shift_verbose", "sourcepath", "varredir_close", "xpg_echo" };
+pub var shopt_on: [shopt_names.len]bool = blk: {
     @setEvalBranchQuota(100000);
     var arr: [shopt_names.len]bool = @splat(false);
     const defaults = [_][]const u8{ "checkwinsize", "cmdhist", "complete_fullquote", "extquote", "force_fignore", "globasciiranges", "globskipdots", "hostcomplete", "interactive_comments", "patsub_replacement", "progcomp", "promptvars", "sourcepath" };
@@ -5786,9 +7598,13 @@ var sh_nullglob = false;
 var sh_lastpipe = false;
 var lastpipe_ran = false;
 var lastpipe_status: u8 = 0;
-var sh_dotglob = false;
+pub var sh_dotglob = false;
+var sh_globstar = false;
+var sh_failglob = false;
+var sh_nocaseglob = false;
+var sh_xpg_echo = false;
 
-fn shoptIndex(name: []const u8) ?usize {
+pub fn shoptIndex(name: []const u8) ?usize {
     for (shopt_names, 0..) |nm, idx| if (std.mem.eql(u8, nm, name)) return idx;
     return null;
 }
@@ -5800,6 +7616,10 @@ fn shoptSync(idx: usize) void {
     if (std.mem.eql(u8, nm, "lastpipe")) sh_lastpipe = shopt_on[idx];
     if (std.mem.eql(u8, nm, "dotglob")) sh_dotglob = shopt_on[idx];
     if (std.mem.eql(u8, nm, "nocasematch")) nocasematch = shopt_on[idx];
+    if (std.mem.eql(u8, nm, "globstar")) sh_globstar = shopt_on[idx];
+    if (std.mem.eql(u8, nm, "failglob")) sh_failglob = shopt_on[idx];
+    if (std.mem.eql(u8, nm, "nocaseglob")) sh_nocaseglob = shopt_on[idx];
+    if (std.mem.eql(u8, nm, "xpg_echo")) sh_xpg_echo = shopt_on[idx];
 }
 
 fn builtinShopt(a: std.mem.Allocator, args: []const []const u8) u8 {
@@ -5824,8 +7644,16 @@ fn builtinShopt(a: std.mem.Allocator, args: []const []const u8) u8 {
     }
     const names = args[i..];
     if (oopt) {
-        if (mode == 0) return builtinSet(a, &.{ "-o" });
         var st: u8 = 0;
+        if (mode == 0) {
+            if (names.len == 0) return builtinSet(a, &.{if (print) "+o" else "-o"});
+            for (names) |nm| {
+                const on = optEnabled(nm);
+                if (!on) st = 1;
+                if (print) u.outf("set {s}o {s}\n", .{ if (on) "-" else "+", nm }) else if (!quiet) u.outf("{s: <15}\t{s}\n", .{ nm, if (on) "on" else "off" });
+            }
+            return st;
+        }
         for (names) |nm| {
             const sa = [_][]const u8{ if (mode == 's') "-o" else "+o", nm };
             if (builtinSet(a, &sa) != 0) st = 1;
@@ -5843,7 +7671,7 @@ fn builtinShopt(a: std.mem.Allocator, args: []const []const u8) u8 {
     var st: u8 = 0;
     for (names) |nm| {
         const idx = shoptIndex(nm) orelse {
-            u.errf("sh: shopt: {s}: invalid shell option name\n", .{nm});
+            serr("shopt: {s}: invalid shell option name", .{nm});
             st = 1;
             continue;
         };
@@ -5860,9 +7688,9 @@ fn builtinShopt(a: std.mem.Allocator, args: []const []const u8) u8 {
 }
 
 // ----- directory stack -----
-var dstack = u.Vec([]const u8).init(A);
+pub var dstack = u.Vec([]const u8).init(A);
 
-fn curDir(a: std.mem.Allocator) []const u8 {
+pub fn curDir(a: std.mem.Allocator) []const u8 {
     if (getVar("PWD")) |p| return p;
     var buf: [4096]u8 = undefined;
     const r = linux.getcwd(&buf, buf.len);
@@ -5870,7 +7698,7 @@ fn curDir(a: std.mem.Allocator) []const u8 {
     return "/";
 }
 
-fn tildeAbbrev(a: std.mem.Allocator, path: []const u8, long: bool) []const u8 {
+pub fn tildeAbbrev(a: std.mem.Allocator, path: []const u8, long: bool) []const u8 {
     if (long) return path;
     const home = getVar("HOME") orelse return path;
     if (home.len == 0 or std.mem.eql(u8, home, "/")) return path;
@@ -6008,7 +7836,7 @@ fn builtinPopd(a: std.mem.Allocator, args: []const []const u8) u8 {
 }
 
 // ----- type -----
-const reserved_words = [_][]const u8{ "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do", "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc" };
+pub const reserved_words = [_][]const u8{ "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do", "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc" };
 
 fn isKeyword(w: []const u8) bool {
     for (reserved_words) |x| if (std.mem.eql(u8, x, w)) return true;
@@ -6048,7 +7876,7 @@ fn builtinType(a: std.mem.Allocator, args: []const []const u8) u8 {
         var found = false;
         const path = getVar("PATH") orelse "/bin:/usr/bin";
         if (!big_p) {
-            if (aliases.get(x) != null) {
+            if (aliasesOn() and aliases.get(x) != null) {
                 found = true;
                 if (t_mode) u.out("alias\n") else if (!p_mode) u.outf("{s} is aliased to `{s}'\n", .{ x, aliases.get(x).? });
                 if (!all) continue;
@@ -6060,10 +7888,10 @@ fn builtinType(a: std.mem.Allocator, args: []const []const u8) u8 {
             }
             if (funcs.contains(x)) {
                 found = true;
-                if (t_mode) u.out("function\n") else if (!p_mode) u.outf("{s} is a function\n", .{x});
+                if (t_mode) u.out("function\n") else if (!p_mode) u.outf("{s} is a function\n{s}", .{ x, functionText(a, x) });
                 if (!all) continue;
             }
-            if (isBuiltin(x) or isInproc(x)) {
+            if (isShellBuiltin(x)) {
                 found = true;
                 if (t_mode) u.out("builtin\n") else if (!p_mode) u.outf("{s} is a shell builtin\n", .{x});
                 if (!all) continue;
@@ -6077,7 +7905,7 @@ fn builtinType(a: std.mem.Allocator, args: []const []const u8) u8 {
         }
         if (!found) {
             st = 1;
-            if (!t_mode and !p_mode and !big_p) u.errf("sh: type: {s}: not found\n", .{x});
+            if (!t_mode and !p_mode and !big_p) serr("type: {s}: not found", .{x});
         }
     }
     return st;
@@ -6088,17 +7916,25 @@ fn describeCmd(a: std.mem.Allocator, name: []const u8, verbose: bool) bool {
         if (verbose) u.outf("{s} is aliased to `{s}'\n", .{ name, v }) else u.outf("alias {s}={s}\n", .{ name, quoteSingle(a, v) });
         return true;
     }
-    if (funcs.get(name) != null) {
-        if (verbose) u.outf("{s} is a function\n", .{name}) else u.outf("{s}\n", .{name});
+    if (isKeyword(name)) {
+        if (verbose) u.outf("{s} is a shell keyword\n", .{name}) else u.outf("{s}\n", .{name});
         return true;
     }
-    if (isBuiltin(name) or isInproc(name)) {
+    if (funcs.get(name) != null) {
+        if (verbose) u.outf("{s} is a function\n{s}", .{ name, functionText(a, name) }) else u.outf("{s}\n", .{name});
+        return true;
+    }
+    if (isShellBuiltin(name)) {
         if (verbose) u.outf("{s} is a shell builtin\n", .{name}) else u.outf("{s}\n", .{name});
         return true;
     }
+    if (hashed.get(name)) |h| if (verbose) {
+        u.outf("{s} is hashed ({s})\n", .{ name, h.path });
+        return true;
+    };
     if (findCmd(a, name, getVar("PATH") orelse "/bin:/usr/bin")) |p| {
         if (std.mem.indexOfScalar(u8, name, '/') != null and u.stat(p, true) == null) {
-            if (verbose) u.errf("sh: type: {s}: not found\n", .{name});
+            if (verbose) serr("type: {s}: not found", .{name});
             return false;
         }
         if (verbose) u.outf("{s} is {s}\n", .{ name, p }) else u.outf("{s}\n", .{p});
@@ -6108,7 +7944,7 @@ fn describeCmd(a: std.mem.Allocator, name: []const u8, verbose: bool) bool {
         if (verbose) u.outf("{s} is a shell builtin\n", .{name}) else u.outf("{s}\n", .{name});
         return true;
     }
-    if (verbose) u.errf("sh: type: {s}: not found\n", .{name});
+    if (verbose) serr("type: {s}: not found", .{name});
     return false;
 }
 
@@ -6122,6 +7958,19 @@ fn builtinCommand(a: std.mem.Allocator, args: []const []const u8) u8 {
         }
         for (args[i][1..]) |ch| {
             if (ch == 'v' or ch == 'V') mode = ch;
+            if (ch == 'p') {
+                // the standard utilities
+                const old = own(getVar("PATH") orelse "");
+                defer A.free(old);
+                _ = setVar("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+                defer _ = setVar("PATH", old);
+                var rest = u.Vec([]const u8).init(a);
+                if (args[i].len == 2) rest.pushSlice(args[i + 1 ..]) else {
+                    rest.push(if (std.mem.indexOfScalar(u8, args[i], 'V') != null) "-V" else "-v");
+                    rest.pushSlice(args[i + 1 ..]);
+                }
+                return builtinCommand(a, rest.items);
+            }
         }
     }
     if (i >= args.len) return 0;
@@ -6135,7 +7984,9 @@ fn builtinCommand(a: std.mem.Allocator, args: []const []const u8) u8 {
     const argv = args[i..];
     const name = argv[0];
     if (isBuiltin(name)) return runBuiltin(a, argv);
-    if (isInproc(name)) return appletFn(name).?(argv[1..]);
+    if (std.mem.eql(u8, name, "printf") and argv.len >= 3 and std.mem.eql(u8, argv[1], "-v")) return printfToVar(a, argv);
+    if (isInproc(name)) return runInproc(a, argv);
+    if (bash_mode) countCommand(a, name);
     const pid_raw = forkShell();
     if (u.errno(pid_raw) != .SUCCESS) return 1;
     if (pid_raw == 0) {
@@ -6149,11 +8000,46 @@ fn builtinCommand(a: std.mem.Allocator, args: []const []const u8) u8 {
     return waitJob(&.{pid}, pid, null, std.mem.join(A, " ", argv) catch name, false);
 }
 
-fn builtinWait(args: []const []const u8) u8 {
-    if (args.len > 0 and std.mem.eql(u8, args[0], "-n")) {
-        if (jobs.items.len == 0) return 127;
+fn builtinWait(args0: []const []const u8) u8 {
+    var args = args0;
+    var any = false;
+    var pid_var: ?[]const u8 = null;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        for (args[0][1..]) |ch| switch (ch) {
+            'n' => any = true,
+            'f' => {},
+            'p' => {
+                if (args.len < 2) return builtinErr("wait", "-p: option requires an argument", .{}, 2);
+                args = args[1..];
+                pid_var = args[0];
+                _ = unsetVar(args[0]);
+                break;
+            },
+            '-' => {},
+            else => return builtinErr("wait", "-{c}: invalid option", .{ch}, 2),
+        };
+        args = args[1..];
+    }
+    if (any) {
+        const wanted = struct {
+            fn in(list: []const []const u8, j: Job) bool {
+                if (list.len == 0) return true;
+                for (list) |x| if (x.len > 0 and x[0] == '%') {
+                    if (jobBySpec(x)) |k| if (jobs.items[k].pid == j.pid) return true;
+                } else if (parseInt(x) orelse 0 == j.pid) return true;
+                return false;
+            }
+        }.in;
         while (true) {
-            for (jobs.items, 0..) |*j, k| if (jobDone(j)) return takeJob(k);
+            var left = false;
+            for (jobs.items, 0..) |*j, k| if (wanted(args, j.*)) {
+                left = true;
+                if (!jobDone(j)) continue;
+                var buf: [16]u8 = undefined;
+                if (pid_var) |v| _ = setVar(v, u.bufPrint(&buf, "{d}", .{j.pid}) catch "");
+                return takeJob(k);
+            };
+            if (!left) return 127;
             var status: u32 = 0;
             const rc = linux.wait4(-1, &status, 0, null);
             if (!u.ok(rc)) {
@@ -6182,7 +8068,7 @@ fn builtinWait(args: []const []const u8) u8 {
     for (args) |x| {
         if (x.len > 0 and x[0] == '%') {
             const k = jobBySpec(x) orelse {
-                u.errf("sh: wait: {s}: no such job\n", .{x});
+                serr("wait: {s}: no such job", .{x});
                 st = 127;
                 continue;
             };
@@ -6202,20 +8088,25 @@ fn builtinWait(args: []const []const u8) u8 {
             continue;
         }
         st = waitFor(@intCast(pid));
+        var buf: [16]u8 = undefined;
+        if (pid_var) |v| _ = setVar(v, u.bufPrint(&buf, "{d}", .{pid}) catch "");
     }
     return st;
 }
 
 fn builtinUmask(args: []const []const u8) u8 {
     var symbolic = false;
+    var reusable = false;
     var i: usize = 0;
-    if (i < args.len and std.mem.eql(u8, args[i], "-S")) {
-        symbolic = true;
-        i += 1;
-    }
+    while (i < args.len and args[i].len > 1 and args[i][0] == '-') : (i += 1) for (args[i][1..]) |ch| switch (ch) {
+        'S' => symbolic = true,
+        'p' => reusable = true,
+        else => return builtinErr("umask", "-{c}: invalid option", .{ch}, 2),
+    };
     const cur = u.umask(0);
     _ = u.umask(cur);
     if (i >= args.len) {
+        if (reusable) u.out(if (symbolic) "umask -S " else "umask ");
         if (symbolic) {
             const perms = 0o777 & ~cur;
             var o: [32]u8 = undefined;
@@ -6272,7 +8163,7 @@ fn builtinGetopts(a: std.mem.Allocator, args: []const []const u8) u8 {
     if (!valid) {
         if (silent) _ = setVar("OPTARG", &[_]u8{ch}) else {
             _ = unsetVar("OPTARG");
-            u.errf("sh: Illegal option -{c}\n", .{ch});
+            if (!bash_mode) serr("Illegal option -{c}", .{ch}) else if (parseInt(getVar("OPTERR") orelse "1") orelse 1 != 0) u.errf("{s}: illegal option -- {c}\n", .{ arg0, ch });
         }
         _ = setVar(vname, "?");
     } else if (at.? + 1 < optstring.len and optstring[at.? + 1] == ':') {
@@ -6295,7 +8186,7 @@ fn builtinGetopts(a: std.mem.Allocator, args: []const []const u8) u8 {
                 _ = setVar(vname, ":");
             } else {
                 _ = unsetVar("OPTARG");
-                u.errf("sh: Missing argument for -{c}\n", .{ch});
+                if (!bash_mode) serr("Missing argument for -{c}", .{ch}) else if (parseInt(getVar("OPTERR") orelse "1") orelse 1 != 0) u.errf("{s}: option requires an argument -- {c}\n", .{ arg0, ch });
                 _ = setVar(vname, "?");
             }
             _ = setVar("OPTIND", fmtU(a, optind));
@@ -6344,6 +8235,17 @@ fn builtinUlimit(args: []const []const u8) u8 {
                     scale = 1;
                 },
                 'v' => resource = c.RLIMIT_AS,
+                'e', 'i', 'q', 'r', 'x', 'R' => {
+                    resource = switch (ch) {
+                        'e' => c.RLIMIT_NICE,
+                        'i' => c.RLIMIT_SIGPENDING,
+                        'q' => c.RLIMIT_MSGQUEUE,
+                        'r' => c.RLIMIT_RTPRIO,
+                        'x' => c.RLIMIT_LOCKS,
+                        else => c.RLIMIT_RTTIME,
+                    };
+                    scale = 1;
+                },
                 'H' => hard = true,
                 'S' => hard = false,
                 'a' => all = true,
@@ -6353,29 +8255,43 @@ fn builtinUlimit(args: []const []const u8) u8 {
         } else value = x;
     }
     if (all) {
-        const items = [_]struct { n: []const u8, r: c_int, s: u64 }{
-            .{ .n = "core file size          (blocks, -c)", .r = c.RLIMIT_CORE, .s = 1024 },
-            .{ .n = "data seg size           (kbytes, -d)", .r = c.RLIMIT_DATA, .s = 1024 },
-            .{ .n = "file size               (blocks, -f)", .r = c.RLIMIT_FSIZE, .s = 1024 },
-            .{ .n = "max locked memory       (kbytes, -l)", .r = c.RLIMIT_MEMLOCK, .s = 1024 },
-            .{ .n = "open files                      (-n)", .r = c.RLIMIT_NOFILE, .s = 1 },
-            .{ .n = "stack size              (kbytes, -s)", .r = c.RLIMIT_STACK, .s = 1024 },
-            .{ .n = "cpu time               (seconds, -t)", .r = c.RLIMIT_CPU, .s = 1 },
-            .{ .n = "max user processes              (-u)", .r = c.RLIMIT_NPROC, .s = 1 },
-            .{ .n = "virtual memory          (kbytes, -v)", .r = c.RLIMIT_AS, .s = 1024 },
+        const Item = struct { n: []const u8, how: []const u8, r: c_int, s: u64 = 1 };
+        const items = [_]Item{
+            .{ .n = "real-time non-blocking time", .how = "(microseconds, -R)", .r = c.RLIMIT_RTTIME },
+            .{ .n = "core file size", .how = "(blocks, -c)", .r = c.RLIMIT_CORE, .s = 1024 },
+            .{ .n = "data seg size", .how = "(kbytes, -d)", .r = c.RLIMIT_DATA, .s = 1024 },
+            .{ .n = "scheduling priority", .how = "(-e)", .r = c.RLIMIT_NICE },
+            .{ .n = "file size", .how = "(blocks, -f)", .r = c.RLIMIT_FSIZE, .s = 1024 },
+            .{ .n = "pending signals", .how = "(-i)", .r = c.RLIMIT_SIGPENDING },
+            .{ .n = "max locked memory", .how = "(kbytes, -l)", .r = c.RLIMIT_MEMLOCK, .s = 1024 },
+            .{ .n = "max memory size", .how = "(kbytes, -m)", .r = c.RLIMIT_RSS, .s = 1024 },
+            .{ .n = "open files", .how = "(-n)", .r = c.RLIMIT_NOFILE },
+            .{ .n = "pipe size", .how = "(512 bytes, -p)", .r = -1 },
+            .{ .n = "POSIX message queues", .how = "(bytes, -q)", .r = c.RLIMIT_MSGQUEUE },
+            .{ .n = "real-time priority", .how = "(-r)", .r = c.RLIMIT_RTPRIO },
+            .{ .n = "stack size", .how = "(kbytes, -s)", .r = c.RLIMIT_STACK, .s = 1024 },
+            .{ .n = "cpu time", .how = "(seconds, -t)", .r = c.RLIMIT_CPU },
+            .{ .n = "max user processes", .how = "(-u)", .r = c.RLIMIT_NPROC },
+            .{ .n = "virtual memory", .how = "(kbytes, -v)", .r = c.RLIMIT_AS, .s = 1024 },
+            .{ .n = "file locks", .how = "(-x)", .r = c.RLIMIT_LOCKS },
         };
         for (items) |it| {
+            u.outf("{s: <28}{s: >18} ", .{ it.n, it.how });
+            if (it.r < 0) {
+                u.out("8\n");
+                continue;
+            }
             var rl: c.struct_rlimit = undefined;
             _ = c.getrlimit(@intCast(it.r), &rl);
             const v = if (hard) rl.rlim_max else rl.rlim_cur;
-            if (v == c.RLIM_INFINITY) u.outf("{s} unlimited\n", .{it.n}) else u.outf("{s} {d}\n", .{ it.n, v / it.s });
+            if (v == c.RLIM_INFINITY) u.out("unlimited\n") else u.outf("{d}\n", .{v / it.s});
         }
         return 0;
     }
     var rl: c.struct_rlimit = undefined;
     if (c.getrlimit(@intCast(resource), &rl) != 0) return 1;
     if (value) |v| {
-        const nv: c.rlim_t = if (std.mem.eql(u8, v, "unlimited")) c.RLIM_INFINITY else (std.fmt.parseInt(c.rlim_t, v, 10) catch return builtinErr("ulimit", "bad number: {s}", .{v}, 2)) * scale;
+        const nv: c.rlim_t = if (std.mem.eql(u8, v, "unlimited")) c.RLIM_INFINITY else if (std.mem.eql(u8, v, "hard")) rl.rlim_max else if (std.mem.eql(u8, v, "soft")) rl.rlim_cur else (std.fmt.parseInt(c.rlim_t, v, 10) catch return builtinErr("ulimit", "bad number: {s}", .{v}, 2)) * scale;
         if (hard) rl.rlim_max = nv else rl.rlim_cur = nv;
         if (!hard) {} else if (rl.rlim_cur > rl.rlim_max) rl.rlim_cur = rl.rlim_max;
         if (c.setrlimit(@intCast(resource), &rl) != 0) return builtinErr("ulimit", "cannot modify limit: Operation not permitted", .{}, 1);
@@ -6387,15 +8303,40 @@ fn builtinUlimit(args: []const []const u8) u8 {
 }
 
 // ===================== script execution =====================
+/// What has been typed of a command that goes on, for %_ in PS2.
+pub var pending_text: []const u8 = "";
 const Feeder = struct {
+    aborted: bool = false, // Ctrl-C on a continuation line
+
     /// append the next input line to buf; false at EOF
     fn fill(self: *Feeder, buf: *u.Vec(u8), first: bool) bool {
-        _ = self;
         if (interactive) {
             if (first) jcNotify(A);
-            const ps = if (first) (getVar("PS1") orelse (if (c.geteuid() == 0) "# " else "$ ")) else (getVar("PS2") orelse "> ");
-            u.err(ps);
+            if (bash_mode or zsh_mode) {
+                if (first) {
+                    if (zsh_mode) {
+                        C.hook("precmd", &.{});
+                        C.endPartialLine();
+                    } else B.promptCommand();
+                }
+                if (flow != .none) return false;
+                if (B.editing()) switch (B.readCommand(first)) {
+                    .line => |text| {
+                        buf.pushSlice(text);
+                        buf.push('\n');
+                        return true;
+                    },
+                    .interrupt => {
+                        self.aborted = true;
+                        return false;
+                    },
+                    .eof => return false,
+                };
+                const text = getVar(if (first) "PS1" else "PS2") orelse "";
+                u.err(if (zsh_mode) C.unmarked(A, C.promptMarked(A, text)) else B.promptText(A, text));
+            } else u.err(if (first) (getVar("PS1") orelse (if (c.geteuid() == 0) "# " else "$ ")) else (getVar("PS2") orelse "> "));
         }
+        const from = buf.items.len;
         var got = false;
         var in = ByteInput.init(0);
         defer in.done();
@@ -6406,37 +8347,106 @@ const Feeder = struct {
             if (b == '\n') break;
         }
         if (got and (buf.items.len == 0 or buf.items[buf.items.len - 1] != '\n')) buf.push('\n');
+        if (got and opt_history) B.addHistory(std.mem.trimEnd(u8, buf.items[from..], "\n"), first);
         return got;
     }
 };
 
-fn evalString(text: []const u8) u8 {
-    return runText(text, null);
+pub fn evalString(text: []const u8) u8 {
+    return runText(text, null, @max(cur_line, 1));
+}
+/// eval of zsh: its messages count the lines of the text.
+fn evalText(text: []const u8) u8 {
+    const outer = script_name;
+    const line = cur_line;
+    defer {
+        script_name = outer;
+        cur_line = line;
+    }
+    if (func_depth == 0) script_name = "(eval)";
+    return runText(text, null, if (func_depth == 0) 1 else @max(cur_line, 1));
 }
 
-fn runText(text0: []const u8, feeder: ?*Feeder) u8 {
+/// A syntax error, with the line that it is in as bash shows it.
+fn syntaxError(p: *P.Parser, text: []const u8, incomplete: bool) void {
+    if (zsh_mode) {
+        const outer = cur_line;
+        defer cur_line = outer;
+        cur_line = p.line;
+        if (interactive and cur_source.len == 0) cur_line = 0;
+        if (incomplete and P.unclosed != 0 and P.unclosed != ')' and P.unclosed != '}') return serr("unmatched {c}", .{P.unclosed});
+        if (incomplete and P.unclosed == '}') return serr("closing brace expected", .{});
+        if (incomplete and text.len > 0 and text[text.len - 1] != '\n') {
+            // -c and eval: the last word
+            var arena = takeArena();
+            defer giveArena(&arena);
+            const w = Z.lexWords(arena.allocator(), text);
+            if (w.len > 0) return serr("parse error near `{s}'", .{w[w.len - 1]});
+        }
+        const t = P.err_token;
+        const end = incomplete or t.len == 0 or std.mem.eql(u8, t, "newline");
+        return serr("parse error near `{s}'", .{if (end) "\\n" else t});
+    }
+    if (!bash_mode) {
+        if (incomplete) serr("{d}: Syntax error: end of file unexpected", .{p.line}) else serr("{d}: {s}", .{ p.line, P.err_msg });
+        return;
+    }
+    var arena = takeArena();
+    defer giveArena(&arena);
+    const a = arena.allocator();
+    const outer = cur_line;
+    defer cur_line = outer;
+    // an unexpected end of line is on the line before
+    cur_line = if (!incomplete and std.mem.eql(u8, P.err_token, "newline")) p.line - 1 else p.line;
+    const how: []const u8 = if (interactive) "" else if (run_depth > 1 and source_depth == 0) "eval: " else if (cmd_string_mode and cur_source.len == 0) "-c: " else "";
+    const name = if (cur_source.len > 0) cur_source else if (cmd_mode or interactive) shellName() else arg0;
+    const where = if (interactive) u.allocPrint(a, "{s}: ", .{name}) catch "" else u.allocPrint(a, "{s}: {s}line {d}: ", .{ name, how, cur_line }) catch "";
+    if (incomplete) {
+        if (P.unclosed != 0) u.errf("{s}unexpected EOF while looking for matching `{c}'\n", .{ where, P.unclosed }) else u.errf("{s}syntax error: unexpected end of file\n", .{where});
+        return;
+    }
+    u.errf("{s}syntax error near unexpected token `{s}'\n", .{ where, if (P.err_token.len == 0) "end of file" else P.err_token });
+    var at = @min(p.pos, text.len);
+    if (at > 0 and (at == text.len or std.mem.eql(u8, P.err_token, "newline"))) at -= 1;
+    const from = if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |k| k + 1 else 0;
+    const to = std.mem.indexOfScalarPos(u8, text, from, '\n') orelse text.len;
+    if (!interactive) u.errf("{s}`{s}'\n", .{ where, text[from..to] });
+}
+
+fn runText(text0: []const u8, feeder: ?*Feeder, first_line: u32) u8 {
     var buf = u.Vec(u8).init(A);
     buf.pushSlice(text0);
     // function bodies stay in use: their tree and source text are kept
     var keep_text = feeder != null;
     defer if (!keep_text) buf.deinit();
+    run_depth += 1;
+    defer run_depth -= 1;
     var start: usize = 0;
     var st: u8 = last_status;
-    var base_line: u32 = 1;
-    var fresh = true;
-    if (feeder != null and buf.items.len == 0) {
-        // nothing buffered yet: the first prompt is shown by fill()
-    }
+    var base_line: u32 = first_line;
+    const bad: u8 = if (zsh_mode) 1 else 2; // the status of syntax errors
     while (true) {
         if (flow == .exit_ or flow == .return_ or flow == .discard) break;
+        P.unclosed = 0;
+        P.any_func_name = bash_mode and !posix or zsh_mode;
+        P.zsh = zsh_mode;
         var p = P.Parser.init(buf.items[start..]);
-        p.aliases = aliasLookup;
+        p.aliases = if (aliasesOn()) aliasLookup else null;
+        if (zsh_mode) {
+            if (C.galiases.count() > 0 and aliasesOn()) p.any_alias = C.globalAlias;
+            p.comments = !interactive or feeder == null or Z.opt(.interactivecomments);
+        }
         p.line = base_line;
         var arena = takeArena();
         const functions = P.functions;
-        defer if (P.functions == functions) giveArena(&arena) else {
-            keep_text = true;
-        };
+        defer {
+            if (cur_cmd) |n| {
+                // the EXIT trap may still ask for it
+                if (trap_exit != null and run_depth == 1) cur_cmd_text = nodeText(A, n);
+                cur_cmd = null;
+            }
+            if (P.functions == functions) giveArena(&arena) else keep_text = true;
+        }
         const parsed = blk: {
             const outer = P.A;
             P.A = arena.allocator();
@@ -6445,34 +8455,53 @@ fn runText(text0: []const u8, feeder: ?*Feeder) u8 {
         } catch |e| {
             if (e == error.Incomplete) {
                 if (feeder) |f| {
-                    if (f.fill(&buf, false)) continue;
+                    pending_text = buf.items[start..];
+                    const more = f.fill(&buf, false);
+                    pending_text = "";
+                    if (more) continue;
+                    if (f.aborted) {
+                        f.aborted = false;
+                        last_status = 130;
+                        buf.items.len = 0;
+                        start = 0;
+                        continue;
+                    }
                 }
-                u.errf("sh: {d}: Syntax error: end of file unexpected\n", .{p.line});
-                st = 2;
-                last_status = 2;
+                syntaxError(&p, buf.items[start..], true);
+                st = bad;
+                last_status = bad;
+                if (interactive and feeder != null and B.editing()) {
+                    buf.items.len = 0;
+                    start = 0;
+                    continue;
+                }
                 if (interactive) break;
+                if (!posix and run_depth > 1) return bad;
                 flow = .exit_;
-                flow_n = 2;
-                return 2;
+                flow_n = bad;
+                return bad;
             }
-            u.errf("sh: {d}: {s}\n", .{ p.line, P.err_msg });
-            st = 2;
-            last_status = 2;
-            if (!interactive) {
+            syntaxError(&p, buf.items[start..], false);
+            st = bad;
+            last_status = bad;
+            if (!interactive or zsh_mode and run_depth > 1) {
+                if (!posix and run_depth > 1) return bad;
                 flow = .exit_;
-                flow_n = 2;
-                return 2;
+                flow_n = bad;
+                return bad;
             }
             // interactive: drop the rest of the line and go on
             const eol = std.mem.indexOfScalarPos(u8, buf.items, start, '\n') orelse buf.items.len;
             start = @min(eol + 1, buf.items.len);
-            fresh = true;
             continue;
         };
         if (parsed == null) {
             if (feeder) |f| {
-                if (f.fill(&buf, fresh)) {
-                    fresh = false;
+                // nothing but empty lines so far: the next one starts a command
+                if (f.fill(&buf, true)) continue;
+                if (f.aborted) {
+                    f.aborted = false;
+                    last_status = 130;
                     continue;
                 }
             }
@@ -6480,41 +8509,48 @@ fn runText(text0: []const u8, feeder: ?*Feeder) u8 {
         }
         if (feeder != null and p.ended_by_eof) {
             // the command ended only because the buffer did; more input may continue it
-            if (f2Fill(feeder.?, &buf)) continue;
+            pending_text = buf.items[start..];
+            const more = feeder.?.fill(&buf, false);
+            pending_text = "";
+            if (more) continue;
         }
-        fresh = true;
         const consumed: usize = @intCast(@as(isize, @intCast(p.pos)) - p.delta);
         if (opt_v) u.err(buf.items[start .. start + @min(consumed, buf.items.len - start)]);
         start += consumed;
         base_line = p.line;
-        if (!opt_n) st = execNode(parsed.?);
-        if (flow == .discard) {
+        if (interactive and bash_mode and feeder != null) if (getVar("PS0")) |ps| u.err(B.promptText(A, ps));
+        if (interactive and zsh_mode and feeder != null) {
+            const typed = std.mem.trim(u8, buf.items[start - @min(consumed, start) .. @min(start, buf.items.len)], "\n");
+            C.hook("preexec", &.{ typed, typed, typed });
+        }
+        if (!opt_n or interactive) st = execNode(parsed.?);
+        if (flow == .discard and (run_depth == 1 or posix)) {
             flow = .none;
-            st = 1;
-            last_status = 1;
+            if (last_status == 0 or posix) last_status = 1;
+            st = last_status;
+            if (bash_mode and opt_e and !interactive) {
+                flow = .exit_;
+                flow_n = st;
+            }
+            if (interactive and (bash_mode or zsh_mode) and feeder != null) {
+                // the rest of what was typed goes with it
+                if (st == 130) u.err("\n");
+                start = buf.items.len;
+            }
         }
         checkTraps();
         reapBg();
-        if (flow != .none) break;
+        if (opt_t and flow == .none and run_depth == 1 and !interactive) break;
+        if (flow != .none) {
+            if (flow == .discard and run_depth == 1) flow = .none else break;
+        }
         if (feeder != null and start >= buf.items.len) {
-            // everything consumed: next command needs a fresh prompt
+            // everything consumed: the next command needs a fresh prompt
             buf.items.len = 0;
             start = 0;
-            if (!interactive) continue;
-            if (!feederPrompt(feeder.?, &buf)) break;
-            fresh = false;
         }
     }
     return st;
-}
-
-fn f2Fill(f: *Feeder, buf: *u.Vec(u8)) bool {
-    // continuation read: no prompt for non-interactive input, PS2 when interactive
-    return f.fill(buf, false);
-}
-
-fn feederPrompt(f: *Feeder, buf: *u.Vec(u8)) bool {
-    return f.fill(buf, true);
 }
 
 fn runExitTrap() void {
@@ -6525,8 +8561,10 @@ fn runExitTrap() void {
         const sfn = flow_n;
         flow = .none;
         _ = evalString(cmd);
-        flow = sf;
-        flow_n = sfn;
+        if (!bash_mode or flow != .exit_) {
+            flow = sf;
+            flow_n = sfn;
+        }
         last_status = saved;
     }
 }
@@ -6535,6 +8573,9 @@ fn initShell() void {
     pos_args = u.Vec([]const u8).init(A);
     shell_pid = @intCast(c.getpid());
     start_time = u.nowSecs();
+    _ = linux.getrandom(std.mem.asBytes(&rand_state), 4, 0);
+    rand_state &= 0x7fffffff;
+    test_applet.shell_test = testHook;
     @import("printf.zig").bash_mode = true;
     for (u.raw_env) |kv| {
         const p = kv orelse continue;
@@ -6568,86 +8609,519 @@ fn initShell() void {
     if (!vars.contains("PATH")) _ = setVar("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
 }
 
+var cmd_string_mode = false;
+var from_stdin = false;
+pub var login_shell = false;
+
 pub fn runApplet(args: []const []const u8) u8 {
     initShell();
+    return runArgs(args);
+}
+
+/// The version of bash whose features the shell has.
+pub const bash_version = "5.2.37(1)-cmdbox";
+
+pub fn setArrayVar(name: []const u8, list: []const []const u8) void {
+    const v = getOrCreateVar(name) orelse return;
+    const ar = newArr(false);
+    var buf: [16]u8 = undefined;
+    for (list, 0..) |x, i| arrPut(ar, u.bufPrint(&buf, "{d}", .{i}) catch "", x);
+    setArr(v, ar);
+}
+fn setDefault(name: []const u8, value: []const u8) void {
+    if (!vars.contains(name)) _ = setVar(name, value);
+}
+
+/// The way to call this shell again, for $BASH.
+fn bashPath() []const u8 {
+    const me = std.mem.sliceTo(u.raw_argv[0], 0);
+    if (std.mem.eql(u8, u.basename(me), "bash")) {
+        if (std.mem.indexOfScalar(u8, me, '/') != null) return me;
+        if (findCmd(A, "bash", getVar("PATH") orelse "")) |p| return p;
+    }
+    return u.selfExe();
+}
+
+/// The parameters that zsh starts with.
+fn zshDefaults() void {
+    const arch = @tagName(@import("builtin").cpu.arch);
+    const machine = if (std.mem.eql(u8, arch, "x86")) "i686" else arch;
+    var host: [65]u8 = @splat(0);
+    _ = c.gethostname(&host, 64);
+    const h = std.mem.sliceTo(&host, 0);
+    for ([_][2][]const u8{
+        .{ "IFS", " \t\n\x00" },     .{ "ZSH_VERSION", Z.version },      .{ "ZSH_PATCHLEVEL", "cmdbox" },   .{ "NULLCMD", "cat" },
+        .{ "READNULLCMD", "more" },  .{ "WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>" }, .{ "HOST", h },     .{ "CPUTYPE", machine },
+        .{ "MACHTYPE", machine },    .{ "OSTYPE", "linux-gnu" },         .{ "VENDOR", "pc" },              .{ "HISTSIZE", "30" },
+        .{ "SAVEHIST", "0" },        .{ "KEYTIMEOUT", "40" },            .{ "LISTMAX", "100" },            .{ "FCEDIT", "vi" },
+        .{ "PS2", "%_> " },          .{ "PS3", "?# " },                  .{ "PS4", "+%N:%i> " },           .{ "TMPPREFIX", "/tmp/zsh" },
+        .{ "TIMEFMT", "%J  %U user %S system %P cpu %*E total" },       .{ "ZSH_ARGZERO", arg0 },         .{ "OPTIND", "1" },
+        .{ "PS1", "%m%# " },         .{ "RPROMPT", "" },                 .{ "SPROMPT", "zsh: correct '%R' to '%r' [nyae]? " },
+    }) |x| {
+        // PS1 and the like may come from outside
+        if (vars.contains(x[0]) and (x[0][0] == 'P' or std.mem.eql(u8, x[0], "TMPPREFIX") or std.mem.eql(u8, x[0], "READNULLCMD") or std.mem.eql(u8, x[0], "NULLCMD"))) continue;
+        dropVar(x[0]);
+        _ = setVar(x[0], x[1]);
+    }
+    if (std.mem.startsWith(u8, getVar("PS1") orelse "", "\\")) _ = setVar("PS1", "%m%# "); // from a bash
+    if (c.getpwuid(c.getuid())) |pw| {
+        if (!vars.contains("LOGNAME")) _ = markExport("LOGNAME", std.mem.span(pw.*.pw_name));
+        if (!vars.contains("HOME")) _ = markExport("HOME", std.mem.span(pw.*.pw_dir));
+    }
+    for ([_][]const u8{ "OPTIND", "SHLVL", "HISTSIZE", "SAVEHIST", "KEYTIMEOUT", "LISTMAX" }) |x| if (vars.getPtr(x)) |v| {
+        v.integer = true;
+    };
+    var buf: [24]u8 = undefined;
+    const level = parseInt(getVar("SHLVL") orelse "0") orelse 0;
+    _ = markExport("SHLVL", u.bufPrint(&buf, "{d}", .{@max(level, 0) + 1}) catch "1");
+    var arena = takeArena();
+    defer giveArena(&arena);
+    const a = arena.allocator();
+    if (!vars.contains("FPATH")) _ = setVar("FPATH", "/usr/local/share/zsh/site-functions:/usr/share/zsh/site-functions:/usr/share/zsh/5.9/functions");
+    for ([_][2][]const u8{ .{ "PATH", "path" }, .{ "FPATH", "fpath" }, .{ "CDPATH", "cdpath" }, .{ "MANPATH", "manpath" }, .{ "MODULE_PATH", "module_path" }, .{ "FIGNORE", "fignore" }, .{ "MAILPATH", "mailpath" }, .{ "PSVAR", "psvar" } }) |x| Z.tie(a, x[0], x[1], ":");
+    aliases.put(A, own("run-help"), own("man")) catch {};
+    aliases.put(A, own("which-command"), own("whence")) catch {};
+}
+
+/// A startup file: /etc/NAME, then .NAME of the user.
+fn zshStartup(name: []const u8) void {
+    if (flow != .none) return;
+    if (Z.opt(.globalrcs) or std.mem.eql(u8, name, "zshenv")) {
+        const path = std.mem.concat(A, u8, &.{ "/etc/", name }) catch return;
+        const got = sourceIfThere(path);
+        // without a file that does it: what all login shells read
+        if (!got and std.mem.eql(u8, name, "zprofile")) {
+            const on = Z.on;
+            const as = Z.emulation;
+            Z.emulate("sh", false);
+            _ = sourceIfThere("/etc/profile");
+            Z.on = on;
+            Z.emulation = as;
+            Z.syncOptions();
+        }
+    }
+    if (flow != .none or !Z.opt(.rcs)) return;
+    _ = sourceIfThere(std.mem.concat(A, u8, &.{ getVar("ZDOTDIR") orelse homeOf("") orelse return, "/.", name }) catch return);
+}
+
+pub fn runZsh(args: []const []const u8) u8 {
+    zsh_mode = true;
+    posix = false;
+    P.zsh = true;
+    @import("printf.zig").shell_escapes = true;
+    arg0 = "zsh";
+    const me = std.mem.sliceTo(u.raw_argv[0], 0);
+    if (me.len > 0 and !std.mem.startsWith(u8, u.basename(me), "cmdbox")) arg0 = me;
+    login_shell = me[0] == '-';
+    initShell();
+    zshDefaults();
+    Z.syncOptions();
+
+    var cmd: ?[]const u8 = null;
+    var wants_cmd = false;
+    var read_stdin = false;
+    var set_i: ?bool = null;
+    var i: usize = 0;
+    options: while (i < args.len and args[i].len > 0 and (args[i][0] == '-' or args[i][0] == '+')) {
+        const w = args[i];
+        const on = w[0] == '-';
+        i += 1;
+        if (w.len == 1 or std.mem.eql(u8, w, "--")) break;
+        if (std.mem.startsWith(u8, w, "--")) {
+            const o = w[2..];
+            if (std.mem.eql(u8, o, "version")) {
+                u.outf("zsh {s} (cmdbox)\n", .{Z.version});
+                return 0;
+            }
+            if (std.mem.eql(u8, o, "help")) {
+                u.out("Usage: zsh [OPTION]... [ARG]...\n  -c        take the first argument as a command\n  -i        interactive\n  -l        login shell\n  -s        commands from standard input\n  -f        no startup files\n  -o NAME   set an option (see `setopt' and `set -o')\n  --emulate MODE, --version, --help\n");
+                return 0;
+            }
+            if (std.mem.eql(u8, o, "emulate") and i < args.len) {
+                Z.emulate(args[i], true);
+                i += 1;
+                continue;
+            }
+            const f = Z.findOption(o) orelse {
+                u.errf("zsh: no such option: {s}\n", .{o});
+                return 1;
+            };
+            Z.setOpt(f.opt, f.value);
+            continue;
+        }
+        for (w[1..], 1..) |ch, k| switch (ch) {
+            'c' => wants_cmd = true,
+            's' => read_stdin = true,
+            'i' => set_i = on,
+            'l' => login_shell = on,
+            'b' => break :options,
+            'o' => {
+                var name = w[k + 1 ..];
+                if (name.len == 0) {
+                    if (i >= args.len) return C.run(A, &.{ "set", if (on) "-o" else "+o" }) orelse 0;
+                    name = args[i];
+                    i += 1;
+                }
+                const f = Z.findOption(name) orelse {
+                    u.errf("zsh: no such option: {s}\n", .{name});
+                    return 1;
+                };
+                if (f.opt == .login) login_shell = f.value == on else if (f.opt == .interactive) set_i = f.value == on else Z.setOpt(f.opt, f.value == on);
+                break;
+            },
+            else => {
+                const l = Z.optionLetter(ch) orelse {
+                    u.errf("zsh: bad option: -{c}\n", .{ch});
+                    return 1;
+                };
+                Z.setOpt(l.opt, l.value == on);
+            },
+        };
+    }
+    if (wants_cmd) {
+        if (i >= args.len) {
+            u.err("zsh: string expected after -c\n");
+            return 1;
+        }
+        cmd = args[i];
+        i += 1;
+        if (i < args.len) {
+            arg0 = args[i];
+            script_name = arg0;
+            i += 1;
+        }
+    }
+    var text: []const u8 = cmd orelse "";
+    const from_file = cmd == null and !read_stdin and i < args.len;
+    if (from_file) {
+        const path = args[i];
+        i += 1;
+        text = readWhole(path) orelse {
+            const there = u.stat(path, true) != null;
+            u.errf("zsh: can't open input file: {s}\n", .{path});
+            return if (there) 126 else 127;
+        };
+        if (u.isDir(path)) {
+            u.errf("zsh: can't open input file: {s}\n", .{path});
+            return 126;
+        }
+        arg0 = path;
+        script_name = path;
+    }
+    _ = setVar("ZSH_ARGZERO", arg0);
+    setArgs(ownArgs(args[i..]));
+    from_stdin = cmd == null and !from_file;
+    interactive = set_i orelse (from_stdin and u.isTty(0) and u.isTty(2));
+    cmd_mode = cmd != null;
+    if (cmd) |t| _ = setVar("ZSH_EXECUTION_STRING", t);
+    Z.on[@intFromEnum(Z.Opt.interactive)] = interactive;
+    Z.on[@intFromEnum(Z.Opt.login)] = login_shell;
+    Z.on[@intFromEnum(Z.Opt.shinstdin)] = from_stdin;
+    Z.on[@intFromEnum(Z.Opt.zle)] = interactive and B.editing();
+    opt_history = interactive;
+    setupSignals();
+    Z.on[@intFromEnum(Z.Opt.monitor)] = jc;
+    Z.syncOptions();
+
+    const shown = script_name;
+    script_name = "zsh";
+    zshStartup("zshenv");
+    if (login_shell) zshStartup("zprofile");
+    if (interactive) zshStartup("zshrc");
+    if (login_shell) zshStartup("zlogin");
+    script_name = shown;
+    last_status = 0;
+    var st: u8 = 0;
+    if (flow == .none) {
+        if (from_stdin) {
+            if (interactive) B.loadHistory();
+            var f = Feeder{};
+            st = if (interactive) runText("", &f, 1) else runScriptStdin(&f);
+        } else st = runText(text, null, 1);
+    }
+    if (flow == .exit_) st = @intCast(flow_n & 0xff);
+    flow = .none;
+    last_status = st;
+    runExitTrap();
+    if (flow == .exit_) st = @intCast(flow_n & 0xff);
+    flow = .none;
+    if (login_shell) {
+        if (Z.opt(.rcs)) _ = sourceIfThere(std.mem.concat(A, u8, &.{ getVar("ZDOTDIR") orelse homeOf("") orelse "", "/.zlogout" }) catch "");
+        if (Z.opt(.rcs) and Z.opt(.globalrcs)) _ = sourceIfThere("/etc/zlogout");
+    }
+    flow = .none;
+    C.hook("zshexit", &.{});
+    if (interactive and from_stdin) B.saveHistory();
+    return st;
+}
+
+pub fn runBash(args0: []const []const u8) u8 {
+    bash_mode = true;
+    @import("printf.zig").shell_escapes = true;
+    posix = false;
+    arg0 = "bash";
+    const me = std.mem.sliceTo(u.raw_argv[0], 0);
+    if (me.len > 0 and !std.mem.startsWith(u8, u.basename(me), "cmdbox")) arg0 = me;
+    login_shell = me[0] == '-';
+    initShell();
+
+    const arch = @tagName(@import("builtin").cpu.arch);
+    const machine = if (std.mem.eql(u8, arch, "x86")) "i686" else arch;
+    const triple = std.mem.concat(A, u8, &.{ machine, "-pc-linux-gnu" }) catch "";
+    var host: [65]u8 = @splat(0);
+    _ = c.gethostname(&host, 64);
+    _ = setVar("BASH", bashPath());
+    _ = setVar("BASH_VERSION", bash_version);
+    setArrayVar("BASH_VERSINFO", &.{ "5", "2", "37", "1", "release", triple });
+    if (vars.getPtr("BASH_VERSINFO")) |v| v.readonly = true;
+    _ = setVar("IFS", " \t\n");
+    setDefault("HOSTNAME", std.mem.sliceTo(&host, 0));
+    _ = setVar("HOSTTYPE", machine);
+    _ = setVar("MACHTYPE", triple);
+    _ = setVar("OPTERR", "1");
+    setDefault("PS4", "+ ");
+    if (vars.getPtr("IFS")) |v| v.exported = false;
+    var buf: [24]u8 = undefined;
+    const level = parseInt(getVar("SHLVL") orelse "0") orelse 0;
+    _ = markExport("SHLVL", u.bufPrint(&buf, "{d}", .{@max(level, 0) + 1}) catch "1");
+    importFunctions();
+
+    // long options come first
+    var args = args0;
+    var norc = false;
+    var noprofile = false;
+    var rcfile: []const u8 = "";
+    while (args.len > 0 and args[0].len > 2 and std.mem.startsWith(u8, args[0], "--")) : (args = args[1..]) {
+        const o = args[0][2..];
+        const eq = std.mem.eql;
+        if (eq(u8, o, "version")) {
+            u.outf("cmdbox bash, version {s} ({s})\nA shell compatible with GNU bash, part of cmdbox. License: MPL-2.0\n", .{ bash_version, triple });
+            return 0;
+        } else if (eq(u8, o, "help")) {
+            u.out(B.usage);
+            return 0;
+        } else if (eq(u8, o, "login")) {
+            login_shell = true;
+        } else if (eq(u8, o, "norc")) {
+            norc = true;
+        } else if (eq(u8, o, "noprofile")) {
+            noprofile = true;
+        } else if (eq(u8, o, "noediting")) {
+            B.no_editing = true;
+        } else if (eq(u8, o, "posix")) {
+            posix = true;
+        } else if (eq(u8, o, "verbose")) {
+            opt_v = true;
+        } else if (eq(u8, o, "rcfile") or eq(u8, o, "init-file")) {
+            if (args.len < 2) {
+                u.errf("bash: --{s}: option requires an argument\n", .{o});
+                return 2;
+            }
+            args = args[1..];
+            rcfile = args[0];
+        } else {
+            u.errf("bash: {s}: invalid option\n{s}", .{ args[0], B.usage });
+            return 2;
+        }
+    }
+    startup = .{ .norc = norc, .noprofile = noprofile, .rcfile = rcfile };
+    return runArgs(args);
+}
+var startup: struct { norc: bool = false, noprofile: bool = false, rcfile: []const u8 = "" } = .{};
+
+/// Functions of an outer bash (`export -f`) come as BASH_FUNC_name%%=() { ... }.
+fn importFunctions() void {
+    for (u.raw_env) |kv| {
+        const s = std.mem.sliceTo(kv orelse continue, 0);
+        const eq = std.mem.indexOfScalar(u8, s, '=') orelse continue;
+        if (!std.mem.startsWith(u8, s, "BASH_FUNC_") or !std.mem.endsWith(u8, s[0..eq], "%%")) continue;
+        const name = s["BASH_FUNC_".len .. eq - 2];
+        const body = s[eq + 1 ..];
+        if (!std.mem.startsWith(u8, body, "() {")) continue;
+        // only a definition, nothing that would run
+        const text = std.mem.concat(A, u8, &.{ name, " ", body, "\n" }) catch continue;
+        P.any_func_name = true;
+        var p = P.Parser.init(text);
+        const list = (p.parseComplete() catch continue) orelse continue;
+        if (list.children.len != 1 or list.children[0].kind != .funcdef or list.ops[0] == '&') continue;
+        if (std.mem.trim(u8, text[@min(p.pos, text.len)..], " \t\n").len > 0) continue;
+        _ = execNode(list.children[0]);
+        if (funcs.getKey(name)) |k| {
+            func_exported.put(A, k, {}) catch {};
+            func_source.put(A, k, "environment") catch {};
+        }
+    }
+}
+
+fn sourceIfThere(path: []const u8) bool {
+    if (path.len == 0 or !u.ok(linux.access(u.zstr(path), 4)) or u.isDir(path)) return false;
+    const text = readWhole(path) orelse return false;
+    _ = sourceText(text, own(path));
+    if (flow == .return_) flow = .none;
+    return true;
+}
+fn homeFile(name: []const u8) []const u8 {
+    return std.mem.concat(A, u8, &.{ homeOf("") orelse return "", "/", name }) catch "";
+}
+/// The value of BASH_ENV or ENV is expanded and names a file.
+fn sourceNamed(variable: []const u8) void {
+    const v = getVar(variable) orelse return;
+    if (v.len > 0) _ = sourceIfThere(expandOne(A, v, true) catch return);
+}
+
+/// The files that are read before the first command.
+fn readStartupFiles() void {
+    if (!bash_mode) return;
+    const saved = last_status;
+    defer last_status = saved;
+    if (login_shell and !startup.noprofile) {
+        _ = sourceIfThere("/etc/profile");
+        for ([_][]const u8{ ".bash_profile", ".bash_login", ".profile" }) |name| if (!posix or name.len == 8) {
+            if (flow != .none or sourceIfThere(homeFile(name))) break;
+        };
+    } else if (interactive and !login_shell and !posix and !startup.norc) {
+        _ = sourceIfThere(if (startup.rcfile.len > 0) startup.rcfile else homeFile(".bashrc"));
+    }
+    if (posix and interactive) sourceNamed("ENV");
+    if (!interactive and !posix) sourceNamed("BASH_ENV");
+}
+
+fn interactiveDefaults() void {
+    if (!interactive or !bash_mode) return;
+    _ = shoptSet("expand_aliases", true);
+    setDefault("PS1", "\\s-\\v\\$ ");
+    setDefault("PS2", "> ");
+    opt_history = true;
+    opt_H = true;
+    if (!B.no_editing) opt_emacs = true;
+    setDefault("HISTFILE", homeFile(if (posix) ".sh_history" else ".bash_history"));
+    setDefault("HISTSIZE", "500");
+}
+
+fn runArgs(args: []const []const u8) u8 {
     var cmd_string: ?[]const u8 = null;
     var read_stdin = false;
     var force_interactive = false;
     var i: usize = 0;
     while (i < args.len) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--")) {
+        if (std.mem.eql(u8, a, "--") or std.mem.eql(u8, a, "-") and bash_mode) {
             i += 1;
             break;
         }
         if (a.len < 2 or (a[0] != '-' and a[0] != '+')) break;
         const on = a[0] == '-';
-        if (a.len == 2 and a[1] == 'o') {
-            if (i + 1 >= args.len) break;
-            if (!setNamedOpt(args[i + 1], on)) {
-                u.errf("sh: Illegal option -o {s}\n", .{args[i + 1]});
-                return 2;
-            }
-            i += 2;
-            continue;
-        }
-        var ok = true;
+        i += 1;
         for (a[1..]) |ch| {
             switch (ch) {
                 'c' => cmd_string = "",
                 's' => read_stdin = true,
                 'i' => force_interactive = true,
-                'l' => {},
+                'l' => login_shell = on,
+                'o' => {
+                    if (i >= args.len) {
+                        listSetOpts(!on);
+                        return 0;
+                    }
+                    if (!setNamedOpt(args[i], on)) {
+                        serr("{s}: invalid option name", .{args[i]});
+                        return 2;
+                    }
+                    i += 1;
+                },
+                'O' => if (bash_mode) {
+                    if (i >= args.len) {
+                        _ = builtinShopt(A, &.{if (on) "-s" else "-u"});
+                        return 0;
+                    }
+                    if (!shoptSet(args[i], on)) {
+                        serr("{s}: invalid shell option name", .{args[i]});
+                        return 2;
+                    }
+                    i += 1;
+                },
                 else => if (!setOpt(ch, on)) {
-                    u.errf("sh: Illegal option {c}{c}\n", .{ a[0], ch });
-                    ok = false;
+                    if (bash_mode) {
+                        u.errf("bash: {c}{c}: invalid option\n{s}", .{ a[0], ch, B.usage });
+                    } else serr("Illegal option {c}{c}", .{ a[0], ch });
+                    return 2;
                 },
             }
         }
-        if (!ok) return 2;
-        i += 1;
     }
+    if (login_shell) _ = shoptSet("login_shell", true);
     var st: u8 = 0;
     if (cmd_string != null) {
         if (i >= args.len) {
-            u.err("sh: -c requires an argument\n");
+            serr("-c: option requires an argument", .{});
             return 2;
         }
         const text = args[i];
         cmd_mode = true;
+        cmd_string_mode = true;
         i += 1;
         if (i < args.len) {
             arg0 = args[i];
             i += 1;
         }
         setArgs(ownArgs(args[i..]));
+        if (bash_mode) _ = setVar("BASH_EXECUTION_STRING", text);
         interactive = force_interactive;
+        interactiveDefaults();
         setupSignals();
-        st = runText(text, null);
+        readStartupFiles();
+        if (flow == .none) st = runText(text, null, 1);
     } else if (i < args.len and !read_stdin) {
-        const path = args[i];
+        var path = args[i];
+        if (bash_mode and u.stat(path, true) == null and std.mem.indexOfScalar(u8, path, '/') == null) {
+            if (findCmdAny(A, path, getVar("PATH") orelse "")) |p| path = p;
+        }
         arg0 = path;
         setArgs(ownArgs(args[i + 1 ..]));
+        if (bash_mode and u.isDir(path)) {
+            u.errf("bash: {s}: Is a directory\n", .{path});
+            return 126;
+        }
         const text = readWhole(path) orelse {
-            u.errf("sh: {s}: {s}\n", .{ path, "No such file or directory" });
-            return 127;
+            const there = u.stat(path, true) != null;
+            u.errf("{s}: {s}: {s}\n", .{ if (bash_mode) "bash" else "sh", path, if (there) "Permission denied" else "No such file or directory" });
+            return if (there) 126 else 127;
         };
+        if (bash_mode and looksBinary(path)) {
+            u.errf("bash: {s}: cannot execute binary file\n", .{path});
+            return 126;
+        }
         interactive = force_interactive;
+        interactiveDefaults();
         setupSignals();
-        st = runText(text, null);
+        readStartupFiles();
+        frames.push(.{ .name = "main", .source = path, .line = 0 });
+        cur_source = path;
+        if (flow == .none) st = runText(text, null, 1);
     } else {
         setArgs(ownArgs(args[i..]));
+        from_stdin = true;
         interactive = force_interactive or (u.isTty(0) and u.isTty(2));
+        interactiveDefaults();
         setupSignals();
+        readStartupFiles();
+        if (interactive and bash_mode) B.loadHistory();
         var f = Feeder{};
-        if (interactive) {
-            st = runText("", &f);
+        if (flow != .none) {} else if (interactive) {
+            st = runText("", &f, 1);
+            if (bash_mode and flow == .none) u.err(if (login_shell) "logout\n" else "exit\n");
         } else st = runScriptStdin(&f);
+        if (interactive and bash_mode) B.saveHistory();
     }
     if (flow == .exit_) st = @intCast(flow_n & 0xff);
     flow = .none;
+    last_status = st;
     runExitTrap();
     if (flow == .exit_) st = @intCast(flow_n & 0xff);
+    if (login_shell and interactive and !startup.noprofile) {
+        flow = .none;
+        _ = sourceIfThere(homeFile(".bash_logout"));
+    }
     return st;
 }
 
@@ -6656,14 +9130,15 @@ fn runScriptStdin(f: *Feeder) u8 {
     const saved_interactive = interactive;
     interactive = false;
     defer interactive = saved_interactive;
-    return runText("", f);
+    return runText("", f, 1);
 }
 
 fn setupSignals() void {
     if (interactive) {
-        setSignal(2, .ign);
+        setSignal(2, if (bash_mode or zsh_mode) .catch_ else .ign);
         setSignal(3, .ign);
         setSignal(15, .ign);
         jcInit();
+        opt_m = jc;
     }
 }

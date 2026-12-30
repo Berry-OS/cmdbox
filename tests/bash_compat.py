@@ -1,10 +1,13 @@
-"""Bash-extension conformance: runs each script through `cmdbox sh` and `bash` and compares
+"""Bash-extension conformance: runs each script through `cmdbox sh`, `cmdbox bash` and `bash` and compares
 stdout and exit status (stderr wording differs by design).  Skipped when bash is missing.
 usage: bash_compat.py <cmdbox>"""
 import os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 binary = str(Path(sys.argv[1]).resolve())
+if shutil.which('bash') and b'cmdbox' in subprocess.run(['bash', '--version'], capture_output=True).stdout:
+    print('skipped: bash is cmdbox itself, there is nothing to compare with')
+    sys.exit(0)
 if not shutil.which('bash'):
     print('bash not available: bash comparison skipped')
     sys.exit(0)
@@ -131,7 +134,7 @@ failures = []
 for c in cases:
     c = c.replace('\\n', '\n') if False else c
     outs = []
-    for argv in (['bash'], [binary, 'sh']):
+    for argv in (['bash'], [binary, 'sh'], [binary, 'bash']):
         with tempfile.TemporaryDirectory() as d:
             try:
                 r = subprocess.run(argv + ['-c', c], capture_output=True, timeout=10, input=b'', cwd=d,
@@ -140,8 +143,9 @@ for c in cases:
                 outs.append(('TIMEOUT',))
                 continue
             outs.append((r.stdout, r.returncode))
-    if outs[0] != outs[1]:
-        failures.append((c, outs[0], outs[1]))
+    for name, got in zip(('sh', 'bash'), outs[1:]):
+        if got != outs[0]:
+            failures.append((name, c, outs[0], got))
 if failures:
     for f in failures[:20]:
         print('FAIL', f)

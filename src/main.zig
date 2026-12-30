@@ -22,6 +22,7 @@ comptime {
 
 // A panic only has to say what went wrong: std's default handler would link the whole
 // DWARF/ELF unwinder (plus zstd and std.Progress) and reserve a 256 KiB signal stack.
+extern fn getauxval(kind: c_ulong) c_ulong;
 pub const panic = std.debug.FullPanic(panicMessage);
 fn panicMessage(msg: []const u8, _: ?usize) noreturn {
     @branchHint(.cold);
@@ -259,6 +260,8 @@ pub const applets = [_]Applet{
     // shell
     a("sh", shell.runApplet),
     a("ash", shell.runApplet),
+    a("bash", shell.runBash),
+    a("zsh", shell.runZsh),
     a("vi", @import("vi.zig").run),
     a("help", help),
 };
@@ -275,7 +278,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     util.raw_env = init.environ.block.slice;
     _ = locale.setlocale(locale.LC_ALL, "");
     const argv = util.raw_argv;
-    const self_name = util.basename(std.mem.sliceTo(argv[0], 0));
+    var self_name = util.basename(std.mem.sliceTo(argv[0], 0));
+    // a login shell is started as "-bash"
+    if (self_name.len > 1 and self_name[0] == '-') self_name = self_name[1..];
 
     if (std.mem.startsWith(u8, self_name, "cmdbox") or std.mem.eql(u8, self_name, "busybox")) {
         if (argv.len < 2) return usage();
@@ -307,9 +312,19 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (std.mem.eql(u8, self_name, "sh") or std.mem.eql(u8, self_name, "ash")) {
         return shell.runApplet(sliceArgs(argv[1..]));
     }
+    if (std.mem.eql(u8, self_name, "bash")) return shell.runBash(sliceArgs(argv[1..]));
+    if (std.mem.eql(u8, self_name, "zsh")) return shell.runZsh(sliceArgs(argv[1..]));
     if (findApplet(self_name)) |run| {
         util.applet_name = self_name;
         return runApplet(self_name, run, sliceArgs(argv[1..]));
+    }
+    // `exec -a name bash`: the file that was started still tells
+    const file: usize = getauxval(31); // AT_EXECFN
+    if (file != 0) {
+        const started = util.basename(std.mem.span(@as([*:0]const u8, @ptrFromInt(file))));
+        if (std.mem.eql(u8, started, "bash")) return shell.runBash(sliceArgs(argv[1..]));
+        if (std.mem.eql(u8, started, "zsh")) return shell.runZsh(sliceArgs(argv[1..]));
+        if (std.mem.eql(u8, started, "sh")) return shell.runApplet(sliceArgs(argv[1..]));
     }
     util.errf("{s}: applet not found\n", .{self_name});
     return 127;

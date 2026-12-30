@@ -1,0 +1,22 @@
+# /etc/zshrc - read by every interactive zsh; put your own settings into ~/.zshrc
+
+[[ $PROMPT = '%m%# ' ]] && PROMPT='[%n@%m %1~]%# '
+
+# Shells that are not login shells have not seen /etc/profile.d yet.
+if [[ ! -o login ]]; then
+    pathmunge() {
+        case ":$PATH:" in
+            *:"$1":*) ;;
+            *) if [ "$2" = after ]; then PATH=$PATH:$1; else PATH=$1:$PATH; fi ;;
+        esac
+    }
+    _etc_profile_d() {
+        emulate -L ksh
+        local i
+        for i in /etc/profile.d/*.sh; do
+            [ -r "$i" ] && . "$i" > /dev/null
+        done
+    }
+    _etc_profile_d
+    unset -f pathmunge _etc_profile_d
+fi

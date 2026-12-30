@@ -1,0 +1,7 @@
+# /etc/zprofile - read by zsh as a login shell: what all shells share
+_etc_profile() {
+    emulate -L ksh
+    [ -f /etc/profile ] && . /etc/profile
+}
+_etc_profile
+unset -f _etc_profile

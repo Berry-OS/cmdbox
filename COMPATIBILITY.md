@@ -84,7 +84,7 @@ ifconfig、netstat、route、usleep、help を実装している。
   alias unalias cd read command type hash wait umask getopts local ulimit jobs let`、および `echo printf test [ true false kill pwd`
 - **`set` オプション**: `-e -u -f -x -v -n -C -a`、`-o pipefail`、`set -o` の一覧
 - **`trap`**: `EXIT` / `ERR` / シグナル名・番号、`trap ''`（無視）、`trap -`（リセット）、一覧、サブシェルでのリセットと独自 EXIT トラップ
-- **Bash 拡張**（`tests/bash_compat.py` が 142 本のスクリプトを実物の `bash` と比較）: ブレース展開（列挙・`{1..10..2}`・`{01..05}`・`{a..e}`・入れ子）、
+- **Bash 拡張**（`tests/bash_compat.py` が 183 本のスクリプトを実物の `bash` と比較）: ブレース展開（列挙・`{1..10..2}`・`{01..05}`・`{a..e}`・入れ子）、
   `[[ ]]`（`== != =~ < > -eq … -nt -ot -ef`・`-v`・`&& || ! ( )`・`BASH_REMATCH`）、`(( ))`・`for (( ; ; ))`・算術の `++ -- N#数字 配列要素`、
   here-string `<<<`・`&>` `&>>`・`|&`・`{fd}>`（変数 fd）、`function` キーワード、`case` の `;&` `;;&`、`select`、`time` / `time -p`、
   プロセス置換 `<(cmd)` `>(cmd)`、`$(<file)`、extglob（`?( ) *( ) +( ) @( ) !( )`、`shopt -s extglob`、`[[ ]]` では常時）、
@@ -94,6 +94,15 @@ ifconfig、netstat、route、usleep、help を実装している。
   `read`（`-a -d -n -N -t -u -r -p`）、`printf -v`・`%q`・`%(fmt)T`、`shopt`（一覧・`-s -u -q -p`・`nullglob dotglob extglob lastpipe nocasematch` は動作に反映）、
   `pushd / popd / dirs`、`type -t/-a/-p/-P`、`builtin`、`wait -n`、`trap … RETURN`・`trap -p SIG`、`FUNCNAME`、`PIPESTATUS`、`BASH_REMATCH`、
   `UID EUID BASHPID SECONDS EPOCHSECONDS OSTYPE`
+- **`bash` アプレット**: `sh` と同じエンジンに、bash の起動方法・変数・メッセージ・対話機能を加えたもの。`tests/bash_applet.py` が
+  `tests/bash_cases.txt` の 278 本を実物の `bash` と比較し（標準出力・終了コード。中から呼ぶ `bash` も cmdbox のもの）、
+  `tests/bash_interactive.py` が pty 経由で対話操作 81 項目を確認する（`--real` を付けると同じ期待値を実物の bash で確かめられる）。
+  - 起動: `-c -i -l -s -o -O -n -x -e …`、`--login --norc --noprofile --rcfile --posix --noediting --version --help`、
+    `/etc/profile`・`~/.bash_profile`・`~/.bash_login`・`~/.profile`・`~/.bashrc`・`BASH_ENV`、`-bash` での起動（ログインシェル）
+  - 対話: 行編集（Emacs のキー・貼り付け・全角文字・折り返し）、履歴（`~/.bash_history`・`HIST*`・Ctrl-R・`history`・`fc`・`!!` `!$` `^a^b`）、
+    補完（ファイル・コマンド・変数・`complete` / `compgen` / `compopt`）、`PS0`〜`PS4` の `\u \h \w \$ …`、`PROMPT_COMMAND`
+  - 言語: `coproc`、`declare -f`・`export -f`、`trap … DEBUG / ERR / RETURN`、`${x@A}` などの `@` 変換、`${ 命令; }`、`globstar`・`failglob`・
+    `nocaseglob`・`GLOBIGNORE`、`TIMEFORMAT`、`caller` / `help` / `enable`、`command_not_found_handle`、`exec -a`、`BASH_SOURCE`・`BASH_LINENO`・`BASH_COMMAND`
 - **ジョブ制御**（対話時・端末あり。`tests/jobctl_compat.py` が pty 経由で確認）: `&`（`[1] pid` 表示）、`jobs`（`-l -p -r -s`、bash と同じ桁・`+`/`-` 印）、`fg` / `bg`、`%n %% %+ %- %str %?str`、Ctrl-Z で停止（パイプライン全体）、Ctrl-C、`kill %n`（プロセスグループへ送信）、`wait %n`、`disown`、終了ジョブの通知（`Done` / `Exit N` / `Terminated`）、端末属性の復元 終わったジョブは次のプロンプトの直前にだけ報告して一覧から外すので、同じ行の `cmd & kill %1; wait %1` は負荷が高くても終了状態を返す（bash は報告が先になると `no such job` になる）。報告後も `wait PID` は直近 64 個の終了状態を返す。
 - **対話**: PS1/PS2、複数行入力、Ctrl-C（130）、構文エラーからの復帰、Ctrl-D
 - PATH に無いアプレット名はこのバイナリ自身で実行する（`cmdbox sh -c 'ls'` でも動く）
@@ -101,8 +110,11 @@ ifconfig、netstat、route、usleep、help を実装している。
 ## 残る差分・未検証部分
 
 - **全アプレットの全オプションは未実装。** help/version の出力や診断文言も GNU と異なる。
-- シェルは `coproc`、`declare -f` による関数本体の出力、`trap … DEBUG`（受け付けるだけで発火しない）、
-  `compgen` / `caller` / `help` / `enable`、`${x@A}` 等の一部 `@` 変換、対話時の行編集・履歴を実装していない。
+- `sh` は対話時の行編集・履歴を持たない（`bash` にはある）。
+- `bash` は制限付きシェル（`-r`）・`set -o vi` のキー操作・`bind` によるキー変更・`extdebug`・スクリプト内の `set -m`・メール確認・
+  メッセージの翻訳を実装していない（`bind` は受け付けて何もしない）。`bash --version` と `BASH_VERSION` は `5.2.37(1)-cmdbox` と名乗る。
+  `declare -f` は `$( … )` の内側を書かれたまま出力する（bash は整形し直す）。`help` の説明は1行だけ。
+  `PATH` に無いコマンドは、cmdbox が持つものなら内蔵のものを実行する（bash は 127）。
   連想配列の列挙順は挿入順（bash はハッシュ順）。
 - 一部の GNU 正規表現拡張、NUL を含む正規表現の処理などに差分がある。
   正規表現は静的リンクした musl の POSIX エンジンを使用する。

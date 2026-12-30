@@ -5,6 +5,9 @@ import os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 binary = str(Path(sys.argv[1]).resolve())
+if shutil.which('bash') and b'cmdbox' in subprocess.run(['bash', '--version'], capture_output=True).stdout:
+    print('skipped: bash is cmdbox itself, there is nothing to compare with')
+    sys.exit(0)
 if not shutil.which('bash'):
     print('bash not available: shell comparison skipped')
     sys.exit(0)

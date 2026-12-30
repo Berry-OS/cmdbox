@@ -13,9 +13,13 @@ def reference_paths():
     return [line for line in (ROOT/'packaging/busybox-paths.list').read_text().splitlines()
             if line and not line.startswith('#')]
 
+# The shells replace those of the bash and zsh packages. Everything else
+# reaches them through these paths, with merged and with separate /usr.
+SHELLS = ['/bin/bash', '/bin/sh', '/bin/zsh']
+
 def layout():
     names = set(applets())
-    return [(path, path.rsplit('/',1)[1]) for path in reference_paths()
+    return [(path, path.rsplit('/',1)[1]) for path in SHELLS + reference_paths()
             if path.rsplit('/',1)[1] in names]
 
 def report():
@@ -23,7 +27,7 @@ def report():
     unsupported=[path for path in reference_paths() if path.rsplit('/',1)[1] not in names]
     return ('# BusyBox package migration\n\n'
             'Reference: busybox-1.22.1-b2.i686.\n'
-            f'{len(layout())} legacy command paths are supplied by cmdbox; '
+            f'{len(layout()) - len(SHELLS)} legacy command paths are supplied by cmdbox; '
             f'{len(unsupported)} legacy commands are not implemented.\n\n'
             'Obsoleting BusyBox removes the following commands unless another package supplies them.\n'
             'This package does not advertise unimplemented DHCP capabilities.\n\n'

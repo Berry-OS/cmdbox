@@ -39,7 +39,7 @@
 
 Name: cmdbox
 Version: %{build_date}
-Release: b1
+Release: b2
 Summary: Small static Zig multi-call Unix utilities
 License: MPL-2.0 AND MIT
 Source0: %{name}-%{version}.tar.bz2
@@ -56,8 +56,15 @@ BuildRequires: bzip2
 BuildRequires: gzip
 Requires: filesystem
 Provides: busybox = %{version}-%{release}
-Provides: wget, curl, awk, gawk, cpio, grep, gzip, sed, which, zip, unzip, unrar
+Provides: bash, wget, curl, awk, gawk, cpio, grep, gzip, sed, which, zip, unzip, unrar
 Obsoletes: busybox < 2.0
+# /bin/bash, /bin/sh and /bin/zsh are cmdbox. The versions are those whose
+# interfaces the applets follow.
+Provides: bash = 5.2.37-%{release}
+Provides: zsh = 5.9-%{release}
+Provides: /bin/sh, /usr/bin/sh, /bin/bash, /usr/bin/bash, /bin/zsh, /usr/bin/zsh
+Obsoletes: bash < 6
+Obsoletes: zsh < 6
 # No blanket Provides for utilities whose full interfaces are not implemented.
 
 %description
@@ -68,6 +75,8 @@ installed in /bin, /sbin, /usr/bin and /usr/sbin, matching the replaced RPM.
 All applets are also available in /usr/libexec/cmdbox.
 Compatibility is tested against GNU coreutils, grep, sed, diffutils and sh.
 See COMPATIBILITY.md for implemented interfaces and remaining differences.
+This package also replaces bash and zsh: /bin/sh, /bin/bash and /bin/zsh are
+links to it, and zsh is the login shell of accounts that are created later.
 This package replaces BusyBox. BUSYBOX-MIGRATION.md lists legacy commands
 that are not yet implemented. HTTPS downloads use the system CA bundle.
 
@@ -103,6 +112,46 @@ while IFS= read -r applet; do
     ln -s ../../bin/cmdbox "%{buildroot}%{_libexecdir}/cmdbox/$applet"
 done < applets.list
 
+for file in zprofile zshrc skel/.zshrc skel/.bashrc skel/.bash_profile; do
+    install -Dpm644 packaging/etc/$file %{buildroot}%{_sysconfdir}/$file
+done
+
+# After the old bash is gone: its %%postun takes its shells out of /etc/shells.
+# In Lua, so that no shell is needed.
+%posttrans -p <lua>
+local file = io.open('/etc/shells', 'r')
+local text = '\n' .. (file and file:read('*a') or '')
+if file then file:close() end
+if text:sub(-1) ~= '\n' then text = text .. '\n' end
+local first = not text:find('\n/bin/zsh\n', 1, true)
+local add = ''
+for _, shell in ipairs({'/bin/sh', '/bin/bash', '/usr/bin/sh', '/usr/bin/bash', '/bin/zsh', '/usr/bin/zsh'}) do
+    if not text:find('\n' .. shell .. '\n', 1, true) then add = add .. shell .. '\n' end
+end
+if add ~= '' then
+    file = io.open('/etc/shells', 'w')
+    if file then
+        file:write((text .. add):sub(2))
+        file:close()
+    end
+end
+-- new accounts get zsh; a later choice of the administrator stays
+if first then
+    file = io.open('/etc/default/useradd', 'r')
+    if file then
+        text = file:read('*a')
+        file:close()
+        local new = text:gsub('SHELL=/bin/bash', 'SHELL=/bin/zsh')
+        if new ~= text then
+            file = io.open('/etc/default/useradd', 'w')
+            if file then
+                file:write(new)
+                file:close()
+            end
+        end
+    end
+end
+
 %check
 # ELF structure checks work for every target, even without target emulation.
 readelf -h rpm-out/bin/cmdbox
@@ -121,6 +170,9 @@ python3 tests/fs_compat.py rpm-out/bin/cmdbox
 python3 tests/chmod_compat.py rpm-out/bin/cmdbox
 python3 tests/color_compat.py rpm-out/bin/cmdbox
 python3 tests/temp_compat.py rpm-out/bin/cmdbox
+python3 tests/sh_compat.py rpm-out/bin/cmdbox
+python3 tests/bash_applet.py rpm-out/bin/cmdbox
+python3 tests/zsh_compat.py rpm-out/bin/cmdbox
 python3 tests/package_layout.py
 python3 tests/extended_compat.py rpm-out/bin/cmdbox
 python3 tests/compression_compat.py rpm-out/bin/cmdbox
@@ -129,15 +181,17 @@ python3 tests/wget_compat.py rpm-out/bin/cmdbox
 
 %files -f rpm-files.list
 %license LICENSE LICENSE.musl LICENSE.Zig
-%doc README.md README-ja.md assets COMPATIBILITY.md BUSYBOX-MIGRATION.md
+#%doc README.md README-ja.md assets COMPATIBILITY.md BUSYBOX-MIGRATION.md
 %{_bindir}/cmdbox
 %{_libexecdir}/cmdbox/
+%config(noreplace) %{_sysconfdir}/zprofile
+%config(noreplace) %{_sysconfdir}/zshrc
+%config(noreplace) %{_sysconfdir}/skel/.zshrc
+%config(noreplace) %{_sysconfdir}/skel/.bashrc
+%config(noreplace) %{_sysconfdir}/skel/.bash_profile
 
 
 %changelog
-* Tue Dec 08 2026 Yuichiro Nakada <berry@berry-lab.net> - 0.4.0-b1
-- Bump cmdbox version to 0.4.0.
-
 * Mon Nov 16 2026 Yuichiro Nakada <berry@berry-lab.net> - 0.3.0-b3
 - Build for the host architecture by default; ELF32 on x86_64 is killed by
   SystemCallArchitectures=native in systemd units.

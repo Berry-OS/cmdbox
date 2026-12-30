@@ -57,6 +57,14 @@ check: build
 	python3 tests/tar_compat.py zig-out/bin/cmdbox
 	python3 tests/patch_compat.py zig-out/bin/cmdbox
 	python3 tests/jq_compat.py zig-out/bin/cmdbox
+	python3 tests/sh_compat.py zig-out/bin/cmdbox
+	python3 tests/bash_compat.py zig-out/bin/cmdbox
+	python3 tests/bash_applet.py zig-out/bin/cmdbox
+	python3 tests/bash_interactive.py zig-out/bin/cmdbox
+	python3 tests/zsh_compat.py zig-out/bin/cmdbox -e
+	python3 tests/zsh_interactive.py zig-out/bin/cmdbox
+	python3 tests/jobctl_compat.py zig-out/bin/cmdbox
+	python3 tests/jobctl_compat.py zig-out/bin/cmdbox bash
 	python3 tests/ip_compat.py zig-out/bin/cmdbox
 	python3 tests/ss_compat.py zig-out/bin/cmdbox
 	python3 tests/package_layout.py

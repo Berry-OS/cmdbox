@@ -84,6 +84,17 @@ cmdbox sh -c "echo \$'\e[32mGreen\e[0m'"
 
 ANSI SGRシーケンスで通常色・256色・RGB（True Color）を出力できます。実際の色の表示は端末側の対応に依存します。`printf`からカーソル移動や画面消去のシーケンスも出力できます。
 
+### 🐚 bash: スクリプトにも対話にも使えるシェル
+
+```sh
+cmdbox bash                              # 行編集・履歴・補完・~/.bashrc
+cmdbox bash script.sh arg                # bash スクリプトの実行
+cmdbox bash -c 'echo "${BASH_VERSINFO[@]:0:2}"'
+ln -s "$(command -v cmdbox)" ~/bin/bash  # "#!/usr/bin/env bash" で始まるスクリプト用
+```
+
+`bash`アプレットは`sh`と同じエンジンに、bashの機能を加えたものです。起動ファイルとオプション、配列と`[[ ]]`、coproc、`trap … DEBUG`、プログラム可能な補完、`\u@\h:\w\$`形式のプロンプト、`history`と`!!`が使えます。動作は本物のbashと比較して確認しています。未対応の機能（制限付きシェル、viのキー操作、`bind`など）は[COMPATIBILITY.md](COMPATIBILITY.md)にあります。RPMは`/bin/bash`を置き換えません。リンクは`/usr/libexec/cmdbox/`にだけ作られます。
+
 ### 🔎 rg: ディレクトリをまとめて検索
 
 ```sh

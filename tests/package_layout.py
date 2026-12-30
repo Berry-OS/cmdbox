@@ -11,8 +11,9 @@ names=layout.applets()
 assert len(names)==len(set(names))
 selected=layout.layout()
 assert len(selected)==len({path for path,_ in selected})
-assert all(path in layout.reference_paths() and name in names for path,name in selected)
-assert set(path for path,_ in selected)=={path for path in layout.reference_paths() if path.rsplit('/',1)[1] in names}
+assert set(layout.SHELLS)<=set(path for path,_ in selected)
+assert all(path in layout.SHELLS+layout.reference_paths() and name in names for path,name in selected)
+assert set(path for path,_ in selected)=={path for path in layout.SHELLS+layout.reference_paths() if path.rsplit('/',1)[1] in names}
 
 def resolve(path,links):
     for _ in range(64):
@@ -45,4 +46,4 @@ for merged in [False,True]:
         links[actual]=target
     for path,_ in planned:
         assert resolve(path,links)=='/usr/bin/cmdbox',(path,merged,resolve(path,links))
-print(f'{len(selected)} BusyBox paths and {len(names)} private applet links verified (merged/unmerged /usr)')
+print(f'{len(selected)} public paths and {len(names)} private applet links verified (merged/unmerged /usr)')

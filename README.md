@@ -84,6 +84,17 @@ cmdbox sh -c "echo \$'\e[32mGreen\e[0m'"
 
 ANSI SGR sequences can express standard, 256-color, and true-color (RGB) text. How they appear depends on your terminal; `printf` can also output cursor movement and screen-clearing sequences.
 
+### 🐚 bash: a shell for scripts and for the terminal
+
+```sh
+cmdbox bash                              # line editing, history, completion, ~/.bashrc
+cmdbox bash script.sh arg                # run a bash script
+cmdbox bash -c 'echo "${BASH_VERSINFO[@]:0:2}"'
+ln -s "$(command -v cmdbox)" ~/bin/bash  # for scripts that start with "#!/usr/bin/env bash"
+```
+
+The `bash` applet shares its engine with `sh` and adds what bash has on top: startup files and options, arrays and `[[ ]]`, coprocesses, `trap … DEBUG`, programmable completion, prompts with `\u@\h:\w\$`, `history` and `!!`. It is compared with the real bash; [COMPATIBILITY.md](COMPATIBILITY.md) lists what is missing (restricted mode, vi keys, `bind`). The RPM does not replace `/bin/bash`: the applet is only linked in `/usr/libexec/cmdbox/`.
+
 ### 🔎 rg: search a whole directory
 
 ```sh

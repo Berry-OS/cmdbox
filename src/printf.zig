@@ -57,6 +57,9 @@ var scratch: std.mem.Allocator = u.alloc; // printf: freed when the command ends
 fn zstr(text: []const u8) [:0]u8 {
     return scratch.dupeZ(u8, text) catch @panic("oom");
 }
+
+/// bash's echo knows \u and \U too, and they may have fewer digits.
+pub var shell_escapes = false;
 const Escaped = struct { bytes: []const u8, stop: bool = false };
 pub fn escapes(a: std.mem.Allocator, text: []const u8, is_argument: bool) ?Escaped {
     return decode(a, text, is_argument, false);
@@ -92,7 +95,7 @@ fn decode(a: std.mem.Allocator, text: []const u8, is_argument: bool, is_echo: bo
                 bytes.push(byte);
             },
             'x', 'u', 'U' => {
-                if (is_echo and byte != 'x') {
+                if (is_echo and byte != 'x' and !shell_escapes) {
                     bytes.push('\\');
                     bytes.push(byte);
                     continue;
@@ -106,7 +109,7 @@ fn decode(a: std.mem.Allocator, text: []const u8, is_argument: bool, is_echo: bo
                     digits += 1;
                     value = value * 16 + digit;
                 }
-                if (digits == 0 or byte != 'x' and digits != limit) {
+                if (digits == 0 or byte != 'x' and digits != limit and !shell_escapes) {
                     if (is_echo) {
                         bytes.push('\\');
                         bytes.push(byte);
