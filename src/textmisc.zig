@@ -665,6 +665,19 @@ fn nextStop(stops: []const usize, rep: usize, col: usize) usize {
     return col + 1;
 }
 
+/// Where the run of printable ASCII (spaces included) that starts at `i` ends.
+fn plainRun(s: []const u8, start: usize) usize {
+    const V = @Vector(16, u8);
+    var i = start;
+    while (i + 16 <= s.len) : (i += 16) {
+        const v: V = s[i..][0..16].*;
+        const odd: u16 = @as(u16, @bitCast(v < @as(V, @splat(' ')))) | @as(u16, @bitCast(v >= @as(V, @splat(0x7f))));
+        if (odd != 0) return i + @ctz(odd);
+    }
+    while (i < s.len and s[i] >= ' ' and s[i] < 0x7f) i += 1;
+    return i;
+}
+
 pub fn expand(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
         .{ .name = "initial", .key = 'i' },
@@ -706,13 +719,16 @@ pub fn expand(args: []const []const u8) u8 {
         while (nextChunk(&rd)) |chunk| {
             var i: usize = 0;
             while (i < chunk.len) {
-                // printable ASCII goes through in runs
+                // printable ASCII and spaces go through in runs
                 const from = i;
-                while (i < chunk.len and chunk[i] > ' ' and chunk[i] < 0x7f) i += 1;
+                i = plainRun(chunk, i);
                 if (i > from) {
                     o.pushSlice(chunk[from..i]);
                     col += i - from;
-                    leading = false;
+                    if (leading) for (chunk[from..i]) |b| if (b != ' ') {
+                        leading = false;
+                        break;
+                    };
                     continue;
                 }
                 const ch = chunk[i];

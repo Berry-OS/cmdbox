@@ -1,0 +1,17 @@
+Usage: curl [options...] <url>
+
+ -o, --output FILE    -O, --remote-name   -J, --remote-header-name   --output-dir DIR
+     --create-dirs     --no-clobber       -C, --continue-at OFFSET   -R, --remote-time
+ -L, --location       -f, --fail          -s, --silent    -S, --show-error   -v, --verbose
+ -I, --head           -i, --include       -D, --dump-header FILE     -w, --write-out FORMAT
+ -X, --request METHOD -H, --header LINE   -A, --user-agent NAME      -e, --referer URL
+ -d, --data DATA      --data-raw  --data-binary  --data-urlencode  --json   -G, --get
+ -F, --form NAME=CONTENT   --form-string  -T, --upload-file FILE     -r, --range RANGE
+ -u, --user USER:PASSWORD  -n, --netrc    --oauth2-bearer TOKEN      -b, --cookie   -c, --cookie-jar
+ -x, --proxy URL      --noproxy LIST      -k, --insecure   --cacert FILE   --proto LIST   --tlsv1.3
+ -m, --max-time SECONDS   --connect-timeout SECONDS   --retry N   --retry-delay SECONDS   --max-filesize BYTES
+ --resolve HOST:PORT:ADDRESS   --connect-to H1:P1:H2:P2   --unix-socket PATH   --interface NAME
+ --digest  --anyauth   --limit-rate BYTES   --etag-save FILE  --etag-compare FILE   --socks5-hostname HOST:PORT
+ --request-target PATH   -p, --proxytunnel   --proxy-header LINE   -:, --next
+ -Q, --quote COMMAND   -a, --append   --ftp-create-dirs   --trace-ascii FILE
+ -K, --config FILE    -z, --time-cond TIME   -4, --ipv4   -6, --ipv6   -V, --version

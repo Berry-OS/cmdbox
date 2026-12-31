@@ -6,6 +6,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
 const Crc32 = @import("crc32.zig").Crc32;
+const Crc64 = @import("crc32.zig").Crc64;
 const g = @import("getopt.zig");
 const lz = @import("lzmacodec.zig");
 const bulk = @import("bulk.zig");
@@ -32,7 +33,7 @@ fn errText(e: anyerror) []const u8 {
 const Check = struct {
     kind: CheckKind,
     c32: Crc32 = Crc32.init(),
-    c64: std.hash.crc.Crc64Xz = std.hash.crc.Crc64Xz.init(),
+    c64: Crc64 = Crc64.init(),
     sha: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
 
     fn update(self: *Check, d: []const u8) void {
@@ -640,6 +641,15 @@ fn processFile(cfg: *const Cfg, name: []const u8) u8 {
                     .lzma => isLzmaAlone(hb[0..got]),
                     .auto => is_xz or isLzmaAlone(hb[0..got]),
                 };
+                if (!ok_fmt and cfg.force and cfg.stdout and cfg.mode == .decompress) {
+                    // -dcf: a file that is not compressed passes unchanged
+                    var buf: [65536]u8 = undefined;
+                    while (true) {
+                        const n = (u.File{ .fd = in_fd }).read(&buf);
+                        if (n == 0) return 0;
+                        u.out(buf[0..n]);
+                    }
+                }
                 if (!ok_fmt) {
                     msg(cfg, "{s}: File format not recognized", .{disp});
                     return 1;
@@ -913,6 +923,7 @@ fn runAs(args: []const []const u8, prog_name: []const u8) u8 {
         .{ .name = "memlimit", .key = 'M', .arg = .req },
         .{ .name = "no-warn", .key = 'Q' },
         .{ .name = "help", .key = 'h' },
+        .{ .name = "long-help", .key = 'H' },
         .{ .name = "version", .key = 'V' },
         .{ .key = '1' },
         .{ .key = '2' },
@@ -953,7 +964,7 @@ fn runAs(args: []const []const u8, prog_name: []const u8) u8 {
             'v' => cfg.verbose = true,
             'e' => cfg.extreme = true,
             'T', 'M', 'Q' => {},
-            'h' => {
+            'h', 'H' => {
                 u.outf("Usage: {s} [OPTION]... [FILE]...\nCompress or decompress .xz and .lzma files.\n", .{name});
                 return 0;
             },

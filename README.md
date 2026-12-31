@@ -93,7 +93,21 @@ cmdbox bash -c 'echo "${BASH_VERSINFO[@]:0:2}"'
 ln -s "$(command -v cmdbox)" ~/bin/bash  # for scripts that start with "#!/usr/bin/env bash"
 ```
 
-The `bash` applet shares its engine with `sh` and adds what bash has on top: startup files and options, arrays and `[[ ]]`, coprocesses, `trap … DEBUG`, programmable completion, prompts with `\u@\h:\w\$`, `history` and `!!`. It is compared with the real bash; [COMPATIBILITY.md](COMPATIBILITY.md) lists what is missing (restricted mode, vi keys, `bind`). The RPM does not replace `/bin/bash`: the applet is only linked in `/usr/libexec/cmdbox/`.
+The `bash` applet shares its engine with `sh` and adds what bash has on top: startup files and options, arrays and `[[ ]]`, coprocesses, `trap … DEBUG`, programmable completion, prompts with `\u@\h:\w\$`, `history` and `!!`. It is compared with the real bash; [COMPATIBILITY.md](COMPATIBILITY.md) lists what is missing (restricted mode, vi keys, `bind`). With the RPM, `/bin/bash` is cmdbox too.
+
+### 🐚 zsh: the same engine with the rules of zsh
+
+```sh
+cmdbox zsh                               # ~/.zshrc, prompts, widgets, right prompt, history
+cmdbox zsh -c 'a=(b c); echo ${(U)a[1]} **/*.zig(.om[1])'
+usermod -s /bin/zsh "$USER"              # with the RPM: make it your login shell
+```
+
+`zsh` has the expansion flags, glob qualifiers, `zstyle`, `zparseopts`, `autoload`, hooks, options and `emulate` of zsh 5.9, and is compared with it. The line editor has the Emacs and the vi keys, and completion runs the functions of zsh 5.9 (`compinit`) unchanged; they come in a package of their own, `cmdbox-zsh-functions`, which may be left out. Oh My Zsh, powerlevel10k, pure, zsh-autosuggestions and zsh-syntax-highlighting draw the same screen as with the real zsh.
+
+The RPM replaces the `bash` and `zsh` packages: `/bin/sh`, `/bin/bash` and `/bin/zsh` are cmdbox. New accounts get zsh; existing ones keep their shell until you change it.
+
+It also replaces the packages `bzip2`, `cpio`, `curl`, `findutils`, `gawk`, `grep`, `gzip`, `jq`, `netcat`, `patch`, `ripgrep`, `sed`, `tar`, `telnet`, `time`, `tree`, `unrar`, `unzip`, `which`, `xxd`, `xz`, `zip` and `zstd`. [COMPATIBILITY.md](COMPATIBILITY.md) lists the few commands and features that are lost.
 
 ### 🔎 rg: search a whole directory
 
@@ -175,7 +189,7 @@ HTTP/HTTPS downloads are implemented in Zig and advertised through `Provides: wg
 **IPv6:** `ping`, `traceroute`, `nslookup`, `telnet`, `whois`, `rdate`, `ntpd`, `ftpput`, `wget` and `curl` work over IPv4 and IPv6 (`-4` / `-6` choose one in `ping`, `traceroute`, `telnet`, `wget` and `curl`; `ping6` and `traceroute6` are applets too). Link-local addresses take a zone, as in `ping fe80::1%eth0` or `ping -I eth0 fe80::1`. `route -6` lists, adds and deletes IPv6 routes. `arping` and the DHCP applets are IPv4 only.
 HTTPS uses the system PEM CA bundle or `--ca-certificate`, without an external download command.
 
-All 68 implemented legacy command paths replace the existing commands.
+All 146 legacy command paths replace the existing commands.
 If GNU or other packages also own these paths, RPM requires explicit file replacement.
 Check the transaction with `rpm -Uvh --test --replacefiles rpmbuild/RPMS/x86_64/cmdbox-0.4.0-b1.x86_64.rpm`.
 `make rpm` builds packages without installing them.
@@ -192,10 +206,9 @@ Only implemented commands are linked. All applets are also accessible under
 `/usr/libexec/cmdbox/`, including commands that the reference BusyBox package did not own.
 The layout is checked with both separate and merged `/usr` directories. The executable is not setuid.
 
-**This is not yet a complete BusyBox replacement:** 68 of the reference package's 146 command
-paths are currently implemented; 78 are missing. Removing BusyBox removes those commands unless
-another package provides them. Review [BUSYBOX-MIGRATION.md](BUSYBOX-MIGRATION.md) before upgrading;
-the same generated report is included in the RPM. among the gaps (`vi` is now available as a minimal visual editor; see [COMPATIBILITY.md](COMPATIBILITY.md)). Options are based on standard GNU/util-linux/procps tools, not BusyBox-specific syntax.
+All 146 command paths of the reference package have an applet, but not every option of each is
+implemented (`vi` is a minimal visual editor). Review the remaining differences in
+[COMPATIBILITY.md](COMPATIBILITY.md) before upgrading. Options are based on standard GNU/util-linux/procps tools, not BusyBox-specific syntax.
 
 ## 🧪 Test behavior—not just size
 

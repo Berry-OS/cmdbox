@@ -1729,7 +1729,7 @@ fn runInner(args: []const []const u8) !u8 {
     try cli.parse(args);
     if (cli.special) |f| switch (f) {
         .help => {
-            u.out(@embedFile("rg_help.txt"));
+            u.out(u.helpText("rg"));
             return 0;
         },
         .version => {

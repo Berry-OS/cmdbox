@@ -5,6 +5,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
+const mem = @import("memops.zig");
 const outf = u.outf;
 const errf = u.errf;
 
@@ -38,21 +39,26 @@ pub fn run(args: []const []const u8) u8 {
     defer if (f1.fd != 0) f1.close();
     const f2 = compareFile(n2) orelse return 2;
     defer if (f2.fd != 0) f2.close();
-    var b1: [4096]u8 = undefined;
-    var b2: [4096]u8 = undefined;
+    if (u.statFd(f1.fd)) |s1| if (u.statFd(f2.fd)) |s2| if (s1.mode & 0o170000 == 0o100000 and s2.mode & 0o170000 == 0o100000) {
+        // one file twice, both read from its start: equal without reading
+        if (s1.dev == s2.dev and s1.ino == s2.ino and offset(f1) == 0 and offset(f2) == 0) return 0;
+    };
+    const b1 = u.alloc.alloc(u8, 65536) catch return 2;
+    const b2 = u.alloc.alloc(u8, 65536) catch return 2;
     var byte_no: u64 = 0;
     var line_no: u64 = 1;
     while (true) {
-        const size1 = compareRead(f1, &b1) orelse return 2;
-        const size2 = compareRead(f2, &b2) orelse return 2;
-        for (0..@min(size1, size2)) |k| {
-            byte_no += 1;
-            if (b1[k] != b2[k]) {
-                if (!silent) outf("{s} {s} differ: byte {d}, line {d}\n", .{ n1, n2, byte_no, line_no });
-                return 1;
-            }
-            if (b1[k] == '\n') line_no += 1;
+        const size1 = compareRead(f1, b1) orelse return 2;
+        const size2 = compareRead(f2, b2) orelse return 2;
+        const both = @min(size1, size2);
+        if (mem.firstDiff(b1[0..both], b2[0..both])) |k| {
+            byte_no += k + 1;
+            line_no += mem.count(b1[0..k], '\n');
+            if (!silent) outf("{s} {s} differ: byte {d}, line {d}\n", .{ n1, n2, byte_no, line_no });
+            return 1;
         }
+        byte_no += both;
+        line_no += mem.count(b1[0..both], '\n');
         if (size1 != size2) {
             if (!silent) errf("cmp: EOF on {s} after byte {d}, line {d}\n", .{ if (size1 < size2) n1 else n2, byte_no, line_no });
             return 1;
@@ -67,6 +73,10 @@ fn compareFile(name: []const u8) ?u.File {
         errf("cmp: {s}: {s}\n", .{ name, u.strerr(u.errno(u.open(u.zstr(name), .{ .ACCMODE = .RDONLY }, 0))) });
         return null;
     };
+}
+
+fn offset(file: u.File) u64 {
+    return u.seek(file.fd, 0, linux.SEEK.CUR) orelse 1;
 }
 
 fn compareRead(file: u.File, buffer: []u8) ?usize {

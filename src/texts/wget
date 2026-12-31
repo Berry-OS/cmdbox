@@ -1,0 +1,11 @@
+Usage: wget [OPTION]... [URL]...
+
+  -O, --output-document=FILE   -P, --directory-prefix=DIR   -c, --continue   -nc, --no-clobber
+  -q, --quiet   -v, --verbose  -nv, --no-verbose   -S, --server-response   --save-headers
+  -o, --output-file=FILE   -a, --append-output=FILE   -i, --input-file=FILE   --spider
+  -t, --tries=N   -T, --timeout=SECONDS   --connect-timeout   --read-timeout   --max-redirect=N
+  -U, --user-agent=NAME   --header=LINE   --referer=URL   --user=NAME   --password=PASSWORD
+  --method=METHOD   --post-data=TEXT   --post-file=FILE   --body-data=TEXT   --body-file=FILE
+  --content-disposition   --trust-server-names   --no-proxy   -4, -6
+  --ca-certificate=FILE   --no-check-certificate
+Not supported: recursion (-r, -m, -p), time stamps (-N), cookie files, FTP.

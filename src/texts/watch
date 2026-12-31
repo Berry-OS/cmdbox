@@ -1,0 +1,17 @@
+Usage: watch [options] command
+Run a command every two seconds and show its output on the whole screen.
+
+  -n, --interval=SECS          time between two runs
+  -d, --differences[=permanent]  highlight what changed
+  -t, --no-title               no header
+  -b, --beep                   beep if the command fails
+  -e, --errexit                stop if the command fails
+  -g, --chgexit                stop when the output changes
+  -q, --equexit=N              stop when the output stays the same N times
+  -c, --color                  keep the colors of the output
+  -C, --no-color               remove them (default)
+  -p, --precise                the time the command takes is part of the interval
+  -w, --no-wrap                cut long lines
+  -x, --exec                   run the command directly, not with sh -c
+
+Keys: q quits, the space bar runs the command at once.

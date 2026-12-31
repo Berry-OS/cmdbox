@@ -1,0 +1,457 @@
+gawk 'BEGIN { c = "sort"; print "b" |& c; print "a" |& c; close(c, "to"); while ((c |& getline x) > 0) print "got", x; print close(c) }'
+%%
+gawk 'BEGIN { c = "cat"; for (i = 0; i < 3; i++) { print i |& c; fflush(c); c |& getline; print "r" $0, NR } close(c) }'
+%%
+gawk 'BEGIN { c = "tr a-z A-Z"; printf "%s\n", "abc" |& c; close(c, "to"); c |& getline y; print y; print close(c, "from") }'
+%%
+gawk 'BEGIN { c = "exit 3"; c |& getline; print close(c) }'
+%%
+printf 'function f(x) { return x * 2 }\n' > lib.awk; gawk '@include "lib.awk"
+BEGIN { print f(4) }'
+%%
+printf 'function f(x) { return x * 2 }\n' > lib.awk; gawk '@include "lib"
+BEGIN { print f(4) }'
+%%
+mkdir d; printf 'function f(x) { return x * 3 }\n' > d/lib.awk; AWKPATH=d gawk -i lib 'BEGIN { print f(4) }'
+%%
+printf '@include "b.awk"\nfunction f(x) { return g(x) }\n' > a.awk; printf 'function g(x) { return x + 1 }\n' > b.awk; gawk -i a.awk -i b.awk 'BEGIN { print f(4) }'
+%%
+gawk '@include "nosuch"
+BEGIN { print 1 }'
+%%
+printf 'a\nb\n' > f1; printf 'c\n' > f2; gawk -i inplace '{ print toupper($0) }' f1 f2; cat f1 f2
+%%
+printf 'a\nb\n' > f1; gawk -i inplace -v inplace::suffix=.bak '{ print "x" $0 }' f1; cat f1 f1.bak
+%%
+printf 'a\nb\n' > f1; gawk -i inplace -v INPLACE_SUFFIX=.bak '{ print "x" $0 }' f1; cat f1 f1.bak
+%%
+printf 'a\nb\n' > f1; chmod 640 f1; gawk -i inplace 'FNR == 1 { next } { print } END { print "end" }' f1; cat f1; stat -c %a f1
+%%
+printf 'a,"b,c",d\n"x ""q""",,z\n' | gawk --csv '{ print NF; for (i = 1; i <= NF; i++) print "[" $i "]" }'
+%%
+printf '"multi\nline",2\n' | gawk -k '{ print NF, $1, $2 }'
+%%
+gawk 'BEGIN { print namespace::x "" ; ns::v = 3; print ns::v }'
+%%
+gawk '@namespace "foo"
+function bar(a) { return a + 1 }
+BEGIN { x = bar(3); print x, foo::x; print length("abc"), awk::NR }
+@namespace "awk"
+BEGIN { print foo::x, foo::bar(1) }'
+%%
+gawk 'function f(a) { return a * 2 } BEGIN { g = "f"; print @g(21) }'
+%%
+gawk 'BEGIN { g = "length"; print @g("abcd"); h = "toupper"; print @h("x") }'
+%%
+gawk 'function cmp(i1, v1, i2, v2) { return v2 - v1 } BEGIN { a[1] = 5; a[2] = 9; a[3] = 1; n = asort(a, b, "cmp"); for (i = 1; i <= n; i++) print b[i] }'
+%%
+gawk 'BEGIN { a["x"] = 5; a["y"] = 9; a["z"] = 1; PROCINFO["sorted_in"] = "@val_num_asc"; for (i in a) print i, a[i]; PROCINFO["sorted_in"] = "@ind_str_desc"; for (i in a) print i }'
+%%
+gawk 'function c(i1, v1, i2, v2) { return v1 - v2 } BEGIN { a["x"] = 5; a["y"] = 9; a["z"] = 1; PROCINFO["sorted_in"] = "c"; for (i in a) print i, a[i] }'
+%%
+gawk 'BEGIN { a[10]; a[9]; a[1]; PROCINFO["sorted_in"] = "@ind_num_asc"; for (i in a) printf "%s ", i; PROCINFO["sorted_in"] = "@ind_str_asc"; for (i in a) printf "%s ", i; print "" }'
+%%
+gawk 'BEGIN { a[1][2] = 3; a[1][5] = 4; a["x"]["y"]["z"] = 7; print a[1][2] + a[1][5], a["x"]["y"]["z"]; print isarray(a[1]), isarray(a[1][2]), length(a[1]); if (2 in a[1]) print "in"; delete a[1][2]; print length(a[1]); for (i in a[1]) print i }'
+%%
+gawk 'function walk(x, d,   i) { for (i in x) if (isarray(x[i])) walk(x[i], d i "."); else print d i "=" x[i] } BEGIN { PROCINFO["sorted_in"] = "@ind_str_asc"; t["a"]["b"] = 1; t["a"]["c"]["d"] = 2; t["e"] = 3; walk(t, "") }'
+%%
+gawk 'BEGIN { n = split("a b c", q[1]); print n, q[1][3] }'
+%%
+gawk 'BEGIN { print typeof(x), typeof(1), typeof("a"), typeof(/a/), typeof(@/a/); r = @/b+/; print typeof(r), ("abbb" ~ r); a[1]; print typeof(a), typeof(a[1]) }'
+%%
+echo 12 | gawk '{ print typeof($1), typeof($2) }'
+%%
+gawk 'BEGIN { switch ("abc") { case /^x/: print 1; break; case "abc": print 2; case 3: print 3; break; default: print 4 } }'
+%%
+gawk 'BEGIN { switch (3) { case 1: print 1; default: print "d"; case 2: print 2 } }'
+%%
+gawk 'BEGIN { print strtonum("0x1F"), strtonum("017"), strtonum("12abc"), 0x10, 011 }'
+%%
+gawk -n 'BEGIN { print "0x1F" + 0 } ' ; echo 0x1F 010 | gawk --non-decimal-data '{ print $1 + 1, $2 + 1 }'
+%%
+gawk 'BEGIN { print gensub(/(a+)(b*)/, "<\\2\\1>", "g", "aabxab"); print gensub(/a/, "z", 2, "aaa"); $0 = "q a"; print gensub(/a/, "b", 1) }'
+%%
+gawk 'BEGIN { print mktime("2020 01 02 03 04 05"), strftime("%Y-%m-%d %H:%M:%S", 0), strftime("%F", 86400, 1), mktime("2020 01 02 03 04 05", 1) }'
+%%
+gawk 'BEGIN { print and(12, 10), or(12, 10), xor(12, 10), lshift(1, 4), rshift(16, 2), compl(0), and(7, 6, 5) }'
+%%
+gawk 'BEGIN { print patsplit("a1b22c", p, /[0-9]+/, s), p[1], p[2], s[0], s[1], s[2] }'
+%%
+echo 'a,"b,c",d' | gawk 'BEGIN { FPAT = "([^,]*)|(\"[^\"]+\")" } { print NF, $2 }'
+%%
+echo 'aabbccc' | gawk 'BEGIN { FIELDWIDTHS = "2 2 3" } { print $1 "-" $2 "-" $3, NF }'
+%%
+echo 'aabbcccdd' | gawk 'BEGIN { FIELDWIDTHS = "2 1:2 *" } { print $1 "-" $2 "-" $3, NF }'
+%%
+gawk -v 'FIELDWIDTHS=1 1' 'BEGIN { print PROCINFO["FS"] } { print $2 }' <<< abc
+%%
+gawk 'BEGIN { print length(PROCINFO["version"]) > 0, PROCINFO["FS"]; print PROCINFO["platform"], PROCINFO["strftime"] }'; rm -f 0
+%%
+gawk 'BEGIN { print index("foobar", "bar"), substr("hello", 0, 3), substr("hello", -1), substr("hello", 2, 100) "|" }'
+%%
+gawk 'BEGIN { printf "%5.2f|%-5d|%05d|%+d|%x|%o|%e|%G|%c|%c|%%|%i\n", 3.14159, 42, 42, 5, 255, 8, 12345.678, 0.00001, 65, "hello", 7.9 }'
+%%
+gawk "BEGIN { printf \"%'d %'.2f\n\", 1234567, 1234.5 }"
+%%
+gawk 'BEGIN { printf "%2$s %1$s\n", "a", "b"; printf "%*d|%-*d|\n", 5, 42, 5, 42 }'
+%%
+gawk 'BEGIN { print 1e6, 1e16, 100000000000000000000, 0.1 + 0.2, 1 / 3, -0, 2 ** 10, 2 ^ 0.5 }'
+%%
+gawk 'BEGIN { print log(-1) }' 2> /dev/null
+%%
+gawk -M 'BEGIN { print 2 ^ 100; print 100000000000000000000 + 1; print 7 * 10 ^ 30 % 13 }'
+%%
+gawk -M 'BEGIN { f = 1; for (i = 1; i <= 30; i++) f *= i; print f; print f / 3; print -f % 7; printf "%d\n", f }'
+%%
+gawk -M 'BEGIN { print 1 / 3, 2 ^ 200 - 1 == 2 ^ 200, 10 ^ 20 > 10 ^ 19, int(10 ^ 25 / 7) }'
+%%
+gawk --bignum 'BEGIN { x = "123456789012345678901234567890"; print x + 0, x * 2, length(x + 0) }'
+%%
+gawk -M -v PREC=200 'BEGIN { printf "%.40f\n", 1 / 3; printf "%.30g\n", sqrt(2) }'
+%%
+gawk 'BEGIN { getline line < "nosuch"; print (getline line < "nosuch"), ERRNO }'
+%%
+printf 'a\nb\n' > f; gawk 'BEGINFILE { if (ERRNO) { print "skip " FILENAME; nextfile } print "begin", FILENAME } ENDFILE { print "end", FNR }' f missing f
+%%
+printf '1\n2\n3\n' | gawk 'NR == 2 { print "RT=" (RT == "\n") } END { print NR }'
+%%
+printf 'a1b22c' | gawk 'BEGIN { RS = "[0-9]+" } { print $0, RT }'
+%%
+printf 'x\n\n\ny\nz\n' | gawk 'BEGIN { RS = "" } { print NR ": " $1 "," $2 }'
+%%
+gawk 'BEGIN { IGNORECASE = 1; print ("ABC" ~ /abc/), ("abc" == "ABC"), toupper(substr("x", 1)), index("ABC", "b") }'
+%%
+gawk 'BEGIN { print "to stderr" > "/dev/stderr"; print "x" > "/dev/stdout"; print "y" > "/dev/fd/1" }'
+%%
+gawk 'BEGIN { "date +%Y" | getline y; print (y > 2000); print system("exit 3"), system("kill -9 $$") }'
+%%
+gawk 'BEGIN { print "z\na" | "sort"; close("sort"); print "after" }'
+%%
+gawk 'BEGIN { print substr("日本語テキスト", 2, 3), length("日本語"), index("日本語", "語"), toupper("é"), match("日本語x", /x/), RSTART }'
+%%
+gawk -b 'BEGIN { print length("日本語") }'
+%%
+gawk 'BEGIN { if (match("foo123bar", /([a-z]+)([0-9]+)/, m)) print m[0], m[1], m[2], m[1, "start"], m[2, "length"], RSTART, RLENGTH }'
+%%
+gawk 'BEGIN { print (length(SYMTAB) > 5 ? "many" : "few"); x = 4; print SYMTAB["x"]; SYMTAB["x"] = 9; print x; print ("NR" in SYMTAB) }'
+%%
+gawk 'function foo() {} BEGIN { print ("foo" in FUNCTAB), ("nofoo" in FUNCTAB) }'
+%%
+gawk -v 'a=x\ty' -v b=5 'BEGIN { print a, b + 1 }'
+%%
+gawk -F: -v OFS=- '{ $1 = $1; print }' <<< a:b:c
+%%
+gawk -Ft '{ print $2 }' <<< 'a	b'; gawk -F '\t' '{ print $2 }' <<< 'a	b'; gawk -F '|' '{ print $2 }' <<< 'a|b'
+%%
+gawk 'BEGIN { exit 3 } END { print "end" }'
+%%
+gawk 'BEGIN { exit } END { print "end" }'; echo $?
+%%
+gawk 'BEGIN { printf "a" "b" > "o"; close("o"); while ((getline l < "o") > 0) print l }'
+%%
+gawk 'BEGIN { a = "10"; b = 9; print (a < b), ("10" < 9), (10 < 9), ("abc" < 1) }'
+%%
+gawk -f /dev/stdin <<< 'BEGIN { print "from stdin" }'
+%%
+printf 'BEGIN { print ARGV[1], ARGC }\n' > p.awk; gawk -f p.awk x y
+%%
+printf '#!/usr/bin/gawk -f\nBEGIN { print ARGV[1] }\n' > p.awk; gawk -E p.awk -x
+%%
+gawk -e 'BEGIN { print 1 }' -e 'BEGIN { print 2 }'
+%%
+gawk 'BEGIN { print 1; print substr("x") }'
+%%
+gawk 'BEGIN { x = ; }'
+%%
+gawk 'BEGIN { print nofunc(1) }'
+%%
+gawk 'BEGIN { print 1/0 }'
+%%
+gawk --lint=fatal 'BEGIN { print 1 }'
+%%
+gawk --lint-old 'BEGIN { print 1 }'
+%%
+gawk -t 'BEGIN { print 1 }'
+%%
+gawk -c 'BEGIN { print length("abc") }'
+%%
+gawk -P 'BEGIN { print 2 ^ 3 }'
+%%
+gawk -r 'BEGIN { print match("aaa", /a{2}/), RLENGTH }'
+%%
+gawk -S 'BEGIN { system("echo hi") }'
+%%
+gawk -S 'BEGIN { print "x" > "f" }'
+%%
+gawk -d- 'BEGIN { x = 1; s = "a\"b" }' | grep -E '^(x|s|NR|FS):'
+%%
+gawk -o- 'function f(a,b) { return a+b } BEGIN { if (x) print 1; else { y = 2; print y } } /re/ { print $1, $2 > "f" }' < /dev/null
+%%
+gawk 'BEGIN { print length() ; $0 = "abc"; print length }'
+%%
+gawk 'BEGIN { $5 = "e"; print; print NF; NF = 2; print; $0 = "a b c"; $2 = ""; print; print NF }'
+%%
+gawk 'BEGIN { OFS = "-"; $0 = "a b c"; $1 = $1; print; print $NF, $(NF - 1) }'
+%%
+gawk 'BEGIN { print substr("hello", 2, 3) > "/dev/stdout" } ' | cat
+%%
+gawk 'BEGIN { print srand(5), srand(); x = rand(); print (x >= 0 && x < 1) }'
+%%
+gawk 'BEGIN { print (systime() > 1700000000) }'
+%%
+gawk 'BEGIN { while (("echo a; echo b" | getline z) > 0) n++; print n, z }'
+%%
+gawk 'BEGIN { print toupper("abc") tolower("DEF"); print sprintf("%c", 256), sprintf("%c", "") "|" }'
+%%
+gawk 'BEGIN { a["x"]; delete a; print length(a); a[1]; delete a[1]; print length(a) }'
+%%
+gawk 'BEGIN { printf("%s %s\n", "a", "b"); print("x", "y"); print("x")("y") }'
+%%
+gawk 'BEGIN { for (;;) { if (++i > 3) break; if (i == 2) continue; print i }; do { i-- } while (i > 0); print i }'
+%%
+gawk 'BEGIN { print dcgettext("hi", "d", "LC_MESSAGES"), dcngettext("a", "b", 2), bindtextdomain("/tmp"), _"text" }'
+%%
+gawk 'BEGIN { print mkbool(1), typeof(mkbool(0)) }'
+%%
+gawk -l intdiv 'BEGIN { print intdiv(17, 5, r), r["quotient"], r["remainder"] }'
+%%
+gawk '@load "ordchr"
+BEGIN { print ord("A"), chr(66) }'
+%%
+gawk -l time 'BEGIN { print (gettimeofday() > 1700000000) }'
+%%
+gawk '@load "filefuncs"
+BEGIN { print chdir("/"); "pwd" | getline p; print p; print stat("/etc/passwd", s), s["type"], s["name"] }'
+%%
+gawk '@load "readfile"
+BEGIN { printf "x\ny\n" > "f"; close("f"); print length(readfile("f")) }'
+%%
+printf 'a b\n' | gawk '{ print $1; getline; print "eof" $0 }'
+%%
+printf 'a\nb\nc\n' | gawk '{ getline x; print $0, x, NR }'
+%%
+printf 'a b c\n' | gawk '{ $2 = ""; print; print NF }'
+%%
+printf 'l1\nl2\nl3\nl4\n' | gawk '/l2/, /l3/'
+%%
+gawk 'BEGIN { print substr("x", 1.5), int(-3.7), int("3abc"), -"3x" }'
+%%
+gawk 'BEGIN { regex = "^[[:alpha:]]+$"; print ("abc" ~ regex), ("ab1" ~ regex), "a.b" ~ /a\.b/, "a+b" ~ "a\\+b" }'
+%%
+gawk 'BEGIN { print "ab\yc" ~ /\yab/, "foo bar" ~ /\<bar\>/, "foobar" ~ /\Bbar/, gensub(/\s+/, "_", "g", "a  b\tc") }'
+%%
+gawk 'BEGIN { print "\x41\101\u3042" }'
+%%
+gawk 'BEGIN { PROCINFO["sh -c \"sleep 5\"", "READ_TIMEOUT"] = 100; r = ("sh -c \"sleep 5\"" | getline x); print r, (ERRNO != "") }'
+%%
+gawk --version | head -1 | grep -c '^GNU Awk 5'
+%%
+gawk 'BEGIN { nextfile }'
+%%
+gawk 'function f() { return } BEGIN { x = f(); print x == 0, x == "" }'
+%%
+gawk 'function f(a) { a[1] = 2 } BEGIN { f(z); print z[1] }'
+%%
+cat > p.awk <<'EOF'
+BEGIN { FS=":"; OFS = "\t" ; x["a",1]=2; for (i in x) { print i } ; for(;;) break; for (i=0;i<3;i++) if (i%2) continue; else print i
+ while (n < 3) n++; do { n-- } while (n>0); delete x; delete y[1]; a = b ? c : d; s = "q\"\n\\\t\001é"; print a b (c d), -1, !x1, a^b^c, (a+b)*c, $NF, $(NF-1), $i++
+ switch (n) { case 1: print 1; break; case /x/: default: print "d" } printf("%s\n", a) | "cat"; "date" | getline q; getline < "f"; getline; "x" |& getline z; print "x" |& "sort"; a += 1; a ^= 2; if (a ~ /b/ && b !~ "c" || c in x) exit 1; if (("a","b") in x) return1 = 3; x[1][2]=3; print length, length(), substr("a",1) > "/dev/stderr"; print a, b >> "f"; printf "%d", 1e3; print 0x1F, 1.50, -x, - -x, !(a==b), a=b; y = @f(1); getline line; next1; if (x) ; ; }
+/a/,/b/ { next }
+/x/ {}
+$1 == "a" && NR > 1
+END { if (a) { b } else if (c) { d } else e }
+function ff(a,b,   c) { return }
+function g() { return a+1 }
+BEGINFILE { nextfile }
+EOF
+gawk -o- -f p.awk
+%%
+gawk -M 'BEGIN { print -7 % 3, 7 % -3, 2 ^ -1, 1e30, 1e30 + 1, 5 / 2, 10 ^ 30 / 10, and(2 ^ 70, 2 ^ 70 + 1), lshift(1, 100), -3 ^ 3, 1e3, 0x1ffffffffffffffffffffff, 1.5 * 2 ^ 80, 2 ^ 0.5, sqrt(2 ^ 200), exp(1), compl(5) }'
+%%
+gawk -M 'BEGIN { print (3 ^ 50 > 3 ^ 49.9), (2 ^ 64 == 2 ^ 64 + 1), (2 ^ 64 < 2 ^ 64 + 1); x = 2 ^ 64; x++; print x; x += 5; print x--, x; a[x] = 1; for (i in a) print i; printf "%x %o %30d|%-30d|%+d|%\047d\n", x, x, x, x, x, x }'
+%%
+gawk -M -v PREC=300 'BEGIN { printf "%.60f\n%.60f\n%.60f\n%.60f\n", exp(1), log(2), sin(1), atan2(1, 1) * 4; printf "%.50g %.30e\n", 2 ^ 0.5, 1 / 7 }'
+%%
+gawk -M -v PREC=113 -v ROUNDMODE=Z 'BEGIN { printf "%.40f\n", 2 / 3; ROUNDMODE = "U"; printf "%.40f\n", 2 / 3 }'
+%%
+printf '99999999999999999999999 1\n99999999999999999999998 2\n' | gawk -M '{ s += $1 } $1 == 99999999999999999999998 { print "hit", NR } END { print s }'
+%%
+gawk 'BEGIN { "echo a;echo b" | getline; print NR, FNR; c = "cat"; print "q" |& c; c |& getline; print NR }'
+%%
+printf 'a\nb\n' > f; gawk 'BEGINFILE { print "B"; nextfile } ENDFILE { print "E" } { print }' f f
+%%
+gawk 'BEGIN { print 1 }' > /dev/full
+%%
+printf 'a\n' > f; gawk '1' f /tmp f 2> err; echo $?; grep -c 'is a directory: skipped' err
+%%
+gawk 'BEGIN { print 1 } END { print FNR }' nofile
+%%
+gawk 'function f(a) { return a + 1 } BEGIN { for (i = 0; i < 3; i++) f(i); if (i == 9) print "no" } END { x = f(1) }' < /dev/null; printf 'a\n' | gawk -p- 'function f(a) { return a + 1 } BEGIN { for (i = 0; i < 3; i++) f(i); if (i == 9) print "no" } /a/,/b/ { print } $1 == "a" && NR { x++ } /q/ { y } END { x = f(1) }' | grep -v created
+%%
+gawk -g 'BEGIN { print _"hello"; print dcngettext("a", "b", 2) }'
+%%
+gawk 'BEGIN { a["x"] = 3; a["y"] = 1; a["z"] = "q"; n = asorti(a, b); for (i = 1; i <= n; i++) print b[i]; n = asort(a, b, "@val_num_desc"); for (i = 1; i <= n; i++) print b[i]; n = asort(a); for (i = 1; i <= n; i++) print a[i] }'
+%%
+gawk 'function f(x) { x["k"] = 5 } BEGIN { f(a); print a["k"]; f(b[1]); print b[1]["k"]; c[1][1] = 2; f(c[1]); print length(c[1]) }'
+%%
+gawk 'function f(x,  l, i) { for (i = 0; i < 3; i++) l[i] = x; return length(l) } BEGIN { for (j = 0; j < 1000; j++) s += f(j); print s }'
+%%
+gawk 'BEGIN { $0 = "a b"; print ($5 == 0), ($5 == ""), length($5); if (!$7) print "no" }'
+%%
+gawk 'BEGIN { x["a"] = 1; print x["a"]["b"] }'
+%%
+gawk 'BEGIN { x[1][1] = 1; print x[1] }'
+%%
+gawk 'BEGIN { x = 1; x[1] = 2 }'
+%%
+gawk 'BEGIN { getline l < "/"; print ERRNO }'
+%%
+gawk 'BEGIN { PROCINFO["NONFATAL"]; print "x" > "/nodir/f"; print "still", ERRNO }'
+%%
+gawk 'BEGIN { print "x" > "/nodir/f"; print "still" }'
+%%
+printf 'a b\n' | gawk 'function g(n) { $n = "Z"; return $0 } { print g(1) }'
+%%
+gawk -v 'FS=\\|' '{ print $2 }' <<< 'a|b'
+%%
+gawk 'BEGIN { while (i < 3) { i++; if (i == 2) continue; switch (i) { case 1: continue; case 3: print "three"; break }; print "after", i } }'
+%%
+gawk 'BEGIN { break }'
+%%
+gawk 'BEGIN { return }'
+%%
+gawk 'function f(a, a) { } BEGIN { }'
+%%
+gawk 'function f(a) { } function f(b) { } BEGIN { }'
+%%
+gawk 'BEGIN { print length(PROCINFO["argv"]), PROCINFO["argv"][1] == "BEGIN" }' x y
+%%
+gawk 'BEGIN { print toupper(substr("abc", 2)) ; print substr("hello", 2)  > "/dev/null"; close("/dev/null"); print close("nothing") }'
+%%
+printf 'one two\nthree four\n' | gawk '{ $3 = $1; print NF, $0; $2 = ""; print }' OFS=,
+%%
+printf 'a b\n' | gawk '{ print x, $1 }' x=5 - x=6
+%%
+gawk 'BEGIN { printf "%s %d %5.1f %c\n", "a", "0x1A", "3.14159", 66 }'
+%%
+gawk 'BEGIN { print substr("abc", 0), substr("abc", 2, -1) "|", substr("abc", 1.5, 1), index("", "a"), length() }'
+%%
+gawk 'BEGIN { print 1==1.0, "1"==1, "a"<"b", 2<10, "2"<"10", 1 " " 2, 1+1 "x", -1 " " -1 }'
+%%
+gawk 'BEGIN { print length("a\0b"), "a\0b" }'
+%%
+gawk 'BEGIN { s = "aaa"; print gsub(/x*/, "-", s), s; t = "hello"; gsub(/l/, "[&]", t); print t; gsub(/l/, "\\&", t); print t }'
+%%
+gawk 'BEGIN { print substr("x", 2) == "", !x, !"a", !0, !"0", - -3, 2^3^2, -2^2, 1 - 1 - 1, 7 % 4 }'
+%%
+echo 'x y' | gawk '{ $0 = toupper($0); print $2; NF = 1; print; $4 = "q"; print NF; print }'
+%%
+gawk --posix 'BEGIN { gensub = 3; print gensub }'
+%%
+gawk 'BEGIN { ARGV[1] = ""; ARGV[2] = "f" } { print FILENAME, $0 }' nofile x < /dev/null 2>&1 | wc -l
+%%
+gawk '@include "join"
+BEGIN { split("a b c", x); print join(x, 1, 3, "-") }'
+%%
+gawk '@include "getopt"
+BEGIN { while ((c = getopt(ARGC, ARGV, "ab:c")) != -1) print c, Optarg; print Optind }' -- -a -bfoo -b bar -c x
+%%
+gawk '@include "quicksort"
+function lt(a, b) { return a < b } BEGIN { n = split("3 1 2", x); quicksort(x, 1, n, "lt"); print x[1], x[2], x[3] }'
+%%
+gawk '@include "walkarray"
+BEGIN { a[1] = 2; a[3][4] = 5; PROCINFO["sorted_in"] = "@ind_str_asc"; walk_array(a, "a") }'
+%%
+gawk '@include "shellquote"
+@include "round"
+@include "ord"
+@include "readfile"
+@include "bits2str"
+BEGIN { print shell_quote("a\47b c"), round(2.5), round(-1.2), ord("A"), chr(97), bits2str(11); printf "q\nr\n" > "z"; close("z"); printf "%s", readfile("z") }'
+%%
+gawk '@include "isnumeric"
+@include "tocsv"
+BEGIN { print isnumeric("12"), isnumeric("a"), isnumeric(3); $0 = "a b,c d\"e"; print tocsv_rec() }'
+%%
+gawk 'BEGIN { s = "/inet/tcp/0/127.0.0.1/1"; print (s |& getline), (ERRNO != "") }'
+%%
+gawk 'BEGIN { print "echo hi" | "sh"; close("sh"); "echo $PPID" | getline p; print (p > 0) }'
+%%
+gawk 'BEGIN { OFS = ","; $0 = "a b c"; NF = NF; print; $1 = $1; print }'
+%%
+gawk 'BEGIN { print substr("hello world", index("hello world", " ") + 1); print length(sprintf("%1000s", "x")) }'
+%%
+gawk 'BEGIN { a = "x"; a = a a; a = a a; print a; b["k"] = "y"; b["k"] = b["k"] b["k"]; print b["k"] }'
+%%
+gawk "BEGIN { print length(\"it's\"); printf \"%s\\n\", 'x' }"
+%%
+gawk 'BEGIN{for(i=1;i<=3;i++)print i;print"x"}END{print NR}' /dev/null
+%%
+gawk '{ sum[$1] += $2 } END { for (k in sum) print k, sum[k] | "sort" }' <<< $'a 1\nb 2\na 3'
+%%
+gawk '!seen[$0]++' <<< $'a\nb\na'
+%%
+gawk 'NR==FNR { a[$1] = $2; next } $1 in a { print $0, a[$1] }' <(echo 'k v') <(echo 'k w')
+%%
+gawk --zzz 'BEGIN { }'
+%%
+gawk -f
+%%
+gawk -W posix 'BEGIN { print 1 }'
+%%
+gawk -W version | head -1 | grep -c 'GNU Awk 5'
+%%
+gawk -f nofile
+%%
+printf 'BEGIN { print "a" }\n' > a; printf 'BEGIN { print "b" }\n' > b.awk; gawk -f a -f b; gawk -f a -f b.awk -e 'BEGIN { print "c" }'
+%%
+printf 'BEGIN { print FNR; exit }\n' > a; printf 'x\n' | gawk -f a -
+%%
+printf 'x\n' > f1; gawk -i inplace '{ print; exit 3 }' f1; echo $?; cat f1; printf 'x\ny\n' > f1; gawk -i inplace '{ print "k"; print 1 / (NR - 1) }' f1; echo $?; cat f1; ls
+%%
+printf 'x\n' > f1; gawk -i inplace '{ print "to err" > "/dev/stderr"; system("echo sys") }' f1; cat f1
+%%
+printf 'x\n' > f1; printf 'y\n' > f2; gawk -i inplace '{ print $0 1 }' f1 inplace::enable=0 f2; cat f1 f2
+%%
+printf 'a:b c\n' | gawk 'BEGIN { FPAT = "[a-z]+" } { print NF; FS = ":" } END { $0 = "p:q r"; print NF, $2 }'
+%%
+printf 'a\n' | gawk '{ print ARGIND, FILENAME; while ((getline l) > 0) print l } END { print ARGIND }' - x=1
+%%
+gawk 'BEGIN { x = "A"; printf x "\n"; printf("%s\n", x) > "/dev/stdout"; printf("%s %s\n",
+ "a",
+ "b") }'
+%%
+gawk 'BEGIN { if (!("a" in x)) print "no"; if (("a", "b") in x == 0) print "none"; x["a", "b"]; for (k in x) { split(k, p, SUBSEP); print p[1], p[2] } }'
+%%
+gawk 'function r(n) { return n <= 1 ? 1 : n * r(n - 1) } BEGIN { print r(10), r(20) }'
+%%
+gawk 'function depth(n) { return n == 0 ? 0 : 1 + depth(n - 1) } BEGIN { print depth(20000) }'
+%%
+gawk 'BEGIN { a["b"]["c"] = 1; delete a["b"]; print length(a); a["b"] = 2; print a["b"] }'
+%%
+gawk 'BEGIN { a[1] = 1; b[1][1] = 2; for (i in b) for (j in b[i]) print i, j, b[i][j]; print (1 in b[1]), (2 in b[1]) }'
+%%
+LC_ALL=en_US.UTF-8 gawk "BEGIN { printf \"%'d|%'12.2f|%-'12d|\\n\", 1234567, -1234567.891, 9999 }" | tr -d ' ' | grep -c 9999
+%%
+gawk 'BEGIN { printf "%s\n" }'
+%%
+gawk 'BEGIN { getline; print "got " $0; getline; print "end " $0 }' <<< 'one'
+%%
+gawk 'BEGIN { RS = "\n\n+"; } { print NR ":" $0 "|" length(RT) }' <<< $'a\nb\n\n\nc'
+%%
+gawk 'BEGIN { RS = "x" } { print } END { print NR }' <<< 'axbxc'
+%%
+gawk -v RS='\0' '{ print NR, $0 }' < <(printf 'a\0b\0')
+%%
+gawk '/a/ && !/b/ { n++ } END { print n + 0 }' <<< $'a\nab\nca'
+%%
+gawk '{ $2 = ""; $0 = $0; print NF }' <<< 'a b c'
+%%
+gawk 'BEGIN { a = 1; { a = 2; print a }; ; print a
+}
+;
+END { }' < /dev/null
+%%
+gawk 'BEGIN { print -3 % 2, 2 ** 3 ** 0, 1e3 == 1000, 011, "011" + 0, 1 / 4 }'
+%%
+gawk 'BEGIN { "pwd" | getline d; close("pwd"); print (d != ""); print | "cat"; print "x" | "cat 1>&2" }' 2>&1

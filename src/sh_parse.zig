@@ -82,7 +82,7 @@ fn isFuncName(w: []const u8) bool {
 /// raw[at] is the "(" of a command or process substitution, or the "{" of ${...} (`dq`: inside
 /// double quotes); returns the index after the bracket that closes it.
 pub fn closing(a: std.mem.Allocator, raw: []const u8, at: usize, dq: bool) ?usize {
-    var arena = std.heap.ArenaAllocator.init(a); // for the commands, which nobody needs
+    var arena = u.Arena.init(a); // for the commands, which nobody needs
     defer arena.deinit();
     const outer = A;
     A = arena.allocator();
@@ -306,7 +306,7 @@ pub const Parser = struct {
                     depth -= 1;
                     if (depth == 0) return i + 1;
                 },
-                '\'' => if (!literal) {
+                '\'' => if (!literal and !(zsh and dq)) {
                     i += 1;
                     while (i < self.src.len and self.src[i] != '\'') i += 1;
                 },
@@ -555,7 +555,7 @@ pub const Parser = struct {
             for (w.text) |ch| if (ch < '0' or ch > '9') {
                 all = false;
             };
-            if (!all and w.text.len > 2 and w.text[0] == '{' and w.text[w.text.len - 1] == '}' and validName(w.text[1 .. w.text.len - 1])) all = true;
+            if (!all and w.text.len > 2 and w.text[0] == '{' and w.text[w.text.len - 1] == '}' and (validName(w.text[1 .. w.text.len - 1]) or zsh and allDigits(w.text[1 .. w.text.len - 1]))) all = true;
             if (all) return .{ .kind = .io_number, .text = w.text, .line = w.line };
         }
         return w;
@@ -592,7 +592,7 @@ pub const Parser = struct {
     }
 
     fn isWordEq(t: Tok, w: []const u8) bool {
-        return t.kind == .word and std.mem.eql(u8, t.text, w);
+        return t.kind == .word and std.mem.eql(u8, t.text, w) and !wordOff(w);
     }
 
     fn isReserved(t: Tok) bool {
@@ -1779,3 +1779,10 @@ pub const Parser = struct {
         return n;
     }
 };
+
+/// Reserved words that `disable -r` of zsh has made ordinary ones.
+pub var words_off = u.Vec([]const u8).init(u.alloc);
+pub fn wordOff(w: []const u8) bool {
+    for (words_off.items) |x| if (std.mem.eql(u8, x, w)) return true;
+    return false;
+}

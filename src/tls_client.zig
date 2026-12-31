@@ -10,6 +10,18 @@ const mem = std.mem;
 const crypto = std.crypto;
 const assert = std.debug.assert;
 const Certificate = std.crypto.Certificate;
+
+// Those of std.crypto.tls without AEGIS, which is a draft that servers do not offer.
+const HandshakeCipher = union(enum) {
+    AES_128_GCM_SHA256: tls.HandshakeCipherT(crypto.aead.aes_gcm.Aes128Gcm, crypto.hash.sha2.Sha256, 8),
+    AES_256_GCM_SHA384: tls.HandshakeCipherT(crypto.aead.aes_gcm.Aes256Gcm, crypto.hash.sha2.Sha384, 8),
+    CHACHA20_POLY1305_SHA256: tls.HandshakeCipherT(crypto.aead.chacha_poly.ChaCha20Poly1305, crypto.hash.sha2.Sha256, 0),
+};
+const ApplicationCipher = union(enum) {
+    AES_128_GCM_SHA256: tls.ApplicationCipherT(crypto.aead.aes_gcm.Aes128Gcm, crypto.hash.sha2.Sha256, 8),
+    AES_256_GCM_SHA384: tls.ApplicationCipherT(crypto.aead.aes_gcm.Aes256Gcm, crypto.hash.sha2.Sha384, 8),
+    CHACHA20_POLY1305_SHA256: tls.ApplicationCipherT(crypto.aead.chacha_poly.ChaCha20Poly1305, crypto.hash.sha2.Sha256, 0),
+};
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 
@@ -45,7 +57,7 @@ write_seq: u64,
 /// may be data in the input buffer.
 received_close_notify: bool,
 allow_truncation_attacks: bool,
-application_cipher: tls.ApplicationCipher,
+application_cipher: ApplicationCipher,
 
 /// If non-null, ssl secrets are logged to a stream. Creating such a log file
 /// allows other programs with access to that file to decrypt all traffic over
@@ -333,7 +345,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         finished,
     };
     var handshake_state: HandshakeState = .hello;
-    var handshake_cipher: tls.HandshakeCipher = undefined;
+    var handshake_cipher: HandshakeCipher = undefined;
     var main_cert_pub_key: CertificatePublicKey = undefined;
     var tls12_negotiated_group: ?tls.NamedGroup = null;
     const now_sec = options.realtime_now.toSeconds();
@@ -509,8 +521,6 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             inline .AES_128_GCM_SHA256,
                             .AES_256_GCM_SHA384,
                             .CHACHA20_POLY1305_SHA256,
-                            .AEGIS_256_SHA512,
-                            .AEGIS_128L_SHA256,
 
                             .ECDHE_RSA_WITH_AES_128_GCM_SHA256,
                             .ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
@@ -519,7 +529,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             .ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
                             .ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
                             => |tag| {
-                                handshake_cipher = @unionInit(tls.HandshakeCipher, @tagName(tag.with()), .{
+                                handshake_cipher = @unionInit(HandshakeCipher, @tagName(tag.with()), .{
                                     .transcript_hash = .init(.{}),
                                     .version = undefined,
                                 });
@@ -537,8 +547,6 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                     inline .AES_128_GCM_SHA256,
                                     .AES_256_GCM_SHA384,
                                     .CHACHA20_POLY1305_SHA256,
-                                    .AEGIS_256_SHA512,
-                                    .AEGIS_128L_SHA256,
                                     => |tag| {
                                         const sk = key_share.getSharedSecret() orelse return error.TlsIllegalParameter;
                                         const p = &@field(handshake_cipher, @tagName(tag.with()));
@@ -909,7 +917,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                         .CLIENT_TRAFFIC_SECRET = &client_secret,
                                     });
                                     key_seq += 1;
-                                    break :app_cipher @unionInit(tls.ApplicationCipher, @tagName(tag), .{ .tls_1_3 = .{
+                                    break :app_cipher @unionInit(ApplicationCipher, @tagName(tag), .{ .tls_1_3 = .{
                                         .client_secret = client_secret,
                                         .server_secret = server_secret,
                                         .client_key = hkdfExpandLabel(P.Hkdf, client_secret, "key", "", P.AEAD.key_length),
@@ -923,7 +931,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                     const P = @TypeOf(p.*).A;
                                     try hsd.ensure(P.verify_data_length);
                                     if (!std.crypto.timing_safe.eql([P.verify_data_length]u8, pv.expected_server_verify_data, hsd.array(P.verify_data_length).*)) return error.TlsDecryptError;
-                                    break :app_cipher @unionInit(tls.ApplicationCipher, @tagName(tag), .{ .tls_1_2 = pv.app_cipher });
+                                    break :app_cipher @unionInit(ApplicationCipher, @tagName(tag), .{ .tls_1_2 = pv.app_cipher });
                                 },
                                 else => unreachable,
                             },
@@ -1650,8 +1658,6 @@ fn tryDownloadRootCert(chain: *Certificate.Chain, options: *const Options) !void
 /// Measurement taken with 0.11.0-dev.810+c2f5848fe
 /// on x86_64-linux Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz:
 /// zig run .lib/std/crypto/benchmark.zig -OReleaseFast
-///       aegis-128l:      15382 MiB/s
-///        aegis-256:       9553 MiB/s
 ///       aes128-gcm:       3721 MiB/s
 ///       aes256-gcm:       3010 MiB/s
 /// chacha20Poly1305:        597 MiB/s
@@ -1659,15 +1665,11 @@ fn tryDownloadRootCert(chain: *Certificate.Chain, options: *const Options) !void
 /// Measurement taken with 0.11.0-dev.810+c2f5848fe
 /// on x86_64-linux Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz:
 /// zig run .lib/std/crypto/benchmark.zig -OReleaseFast -mcpu=baseline
-///       aegis-128l:        629 MiB/s
 /// chacha20Poly1305:        529 MiB/s
-///        aegis-256:        461 MiB/s
 ///       aes128-gcm:        138 MiB/s
 ///       aes256-gcm:        120 MiB/s
 const cipher_suites = if (crypto.core.aes.has_hardware_support)
     array(u16, tls.CipherSuite, .{
-        .AEGIS_128L_SHA256,
-        .AEGIS_256_SHA512,
         .AES_128_GCM_SHA256,
         .ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         .ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
@@ -1683,8 +1685,6 @@ else
         .CHACHA20_POLY1305_SHA256,
         .ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
         .ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-        .AEGIS_128L_SHA256,
-        .AEGIS_256_SHA512,
         .AES_128_GCM_SHA256,
         .ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         .ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,

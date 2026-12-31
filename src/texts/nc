@@ -1,0 +1,19 @@
+Usage: nc [options] host port
+       nc -l [options] [address] port
+       nc -U [-l] [options] path
+Copy standard input to a connection and what arrives to standard output.
+
+  -4, -6     IPv4 or IPv6 only
+  -l         wait for a connection
+  -k         with -l: wait for the next one afterwards
+  -p port    source port (with -l: port to listen on)
+  -s addr    source address
+  -u         UDP
+  -U         unix socket
+  -z         only see whether ports are open (port or first-last)
+  -w secs    give up after so many seconds without a connection or data
+  -q secs    stop so many seconds after the end of the input
+  -N         tell the other side when the input ends
+  -d         do not read standard input
+  -n         no name lookup
+  -v         say what happens

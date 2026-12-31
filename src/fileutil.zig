@@ -4,6 +4,7 @@
 // stat, du, dd, split, install - GNU coreutils semantics
 const std = @import("std");
 const linux = std.os.linux;
+const own = @import("ownership.zig");
 const u = @import("util.zig");
 const bulk = @import("bulk.zig");
 const rmops = @import("rmops.zig");
@@ -21,12 +22,10 @@ const common = g.common;
 const hv = g.help_version;
 
 fn userName(uid: u32) []const u8 {
-    if (c.getpwuid(uid)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
-    return "UNKNOWN";
+    return own.userName(uid) orelse "UNKNOWN";
 }
 fn groupName(gid: u32) []const u8 {
-    if (c.getgrgid(gid)) |p| return std.mem.sliceTo(p.*.gr_name, 0);
-    return "UNKNOWN";
+    return own.groupName(gid) orelse "UNKNOWN";
 }
 
 pub fn baseName(p: []const u8) []const u8 {

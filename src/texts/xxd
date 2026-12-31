@@ -1,0 +1,19 @@
+Usage: xxd [options] [infile [outfile]]
+       xxd -r [-s offset] [-c cols] [-p] [infile [outfile]]
+Make a hex dump, or turn one back into bytes.
+
+  -a           a "*" for rows of zeros
+  -b           bits
+  -C           upper case names with -i
+  -c cols      bytes in a row (16; -i 12, -p 30, -b 6)
+  -d           offsets in decimal
+  -e           little endian groups
+  -g bytes     bytes in a group (2; -e 4, -b 1)
+  -i           output as a C array
+  -l len       stop after len bytes
+  -n name      name of the array
+  -o off       add off to the printed offset
+  -p           plain hex digits
+  -r           from hex to bytes
+  -s [+][-]n   start at n (from the end with -)
+  -u           upper case hex digits

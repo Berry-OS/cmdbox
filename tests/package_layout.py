@@ -12,8 +12,16 @@ assert len(names)==len(set(names))
 selected=layout.layout()
 assert len(selected)==len({path for path,_ in selected})
 assert set(layout.SHELLS)<=set(path for path,_ in selected)
-assert all(path in layout.SHELLS+layout.reference_paths() and name in names for path,name in selected)
-assert set(path for path,_ in selected)=={path for path in layout.SHELLS+layout.reference_paths() if path.rsplit('/',1)[1] in names}
+known=layout.SHELLS+layout.reference_paths()+layout.replaced_paths()
+assert all(path in known and name in names for path,name in selected)
+assert set(path for path,_ in selected)=={path for path in known if path.rsplit('/',1)[1] in names}
+# every command of the packages the RPM obsoletes is there, and the spec says so
+public={name for _,name in selected}
+for package,(_,_,commands) in layout.REPLACED.items():
+    assert set(commands.split())<=public,(package,set(commands.split())-public)
+spec_text=(root/'cmdbox.spec').read_text().splitlines()
+for line in layout.spec_lines():
+    assert line in spec_text,('cmdbox.spec lacks',line,'see packaging/layout.py --spec')
 
 def resolve(path,links):
     for _ in range(64):

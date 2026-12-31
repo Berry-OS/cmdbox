@@ -49,6 +49,16 @@ pub const applets = [_]Applet{
     a("gzip", @import("gzip.zig").gzip),
     a("gunzip", @import("gzip.zig").gunzip),
     a("zcat", @import("gzip.zig").zcat),
+    a("zgrep", @import("zscripts.zig").named("zgrep")),
+    a("zegrep", @import("zscripts.zig").named("zegrep")),
+    a("zfgrep", @import("zscripts.zig").named("zfgrep")),
+    a("zcmp", @import("zscripts.zig").named("zcmp")),
+    a("zdiff", @import("zscripts.zig").named("zdiff")),
+    a("zless", @import("zscripts.zig").named("zless")),
+    a("zmore", @import("zscripts.zig").named("zmore")),
+    a("zforce", @import("zscripts.zig").named("zforce")),
+    a("znew", @import("zscripts.zig").named("znew")),
+    a("gzexe", @import("zscripts.zig").named("gzexe")),
     a("ls", @import("ls.zig").run),
     a("cp", @import("cpmv.zig").cp),
     a("mv", @import("cpmv.zig").mv),
@@ -76,9 +86,12 @@ pub const applets = [_]Applet{
     a("head", @import("headtail.zig").head),
     a("tail", @import("headtail.zig").tail),
     a("grep", @import("grep.zig").run),
+    a("egrep", @import("grep.zig").egrep),
+    a("fgrep", @import("grep.zig").fgrep),
     a("rg", @import("rg.zig").run),
     a("sed", @import("sed.zig").run),
     a("awk", @import("awk.zig").run),
+    a("gawk", @import("awk.zig").run),
     a("tr", @import("tr.zig").run),
     a("sort", @import("sort.zig").run),
     a("uniq", @import("uniq.zig").run),
@@ -185,17 +198,49 @@ pub const applets = [_]Applet{
     a("lzma", @import("xz.zig").lzma),
     a("unlzma", @import("xz.zig").unlzma),
     a("lzcat", @import("xz.zig").lzcat),
+    a("xzdec", @import("xz.zig").xzcat),
+    a("lzmadec", @import("xz.zig").lzcat),
+    a("xzgrep", @import("zscripts.zig").named("xzgrep")),
+    a("xzegrep", @import("zscripts.zig").named("xzegrep")),
+    a("xzfgrep", @import("zscripts.zig").named("xzfgrep")),
+    a("xzcmp", @import("zscripts.zig").named("xzcmp")),
+    a("xzdiff", @import("zscripts.zig").named("xzdiff")),
+    a("xzless", @import("zscripts.zig").named("xzless")),
+    a("xzmore", @import("zscripts.zig").named("xzmore")),
+    a("lzgrep", @import("zscripts.zig").named("lzgrep")),
+    a("lzegrep", @import("zscripts.zig").named("lzegrep")),
+    a("lzfgrep", @import("zscripts.zig").named("lzfgrep")),
+    a("lzcmp", @import("zscripts.zig").named("lzcmp")),
+    a("lzdiff", @import("zscripts.zig").named("lzdiff")),
+    a("lzless", @import("zscripts.zig").named("lzless")),
+    a("lzmore", @import("zscripts.zig").named("lzmore")),
     a("patch", @import("patch.zig").run),
     a("tar", @import("tar.zig").run),
+    a("gtar", @import("tar.zig").run),
     a("jq", @import("jq.zig").run),
     a("zstd", @import("zstd.zig").zstd),
     a("unzstd", @import("zstd.zig").unzstd),
     a("zstdcat", @import("zstd.zig").zstdcat),
+    a("zstdmt", @import("zstd.zig").zstd),
+    a("pzstd", @import("zstd.zig").zstd),
+    a("zstdgrep", @import("zscripts.zig").named("zstdgrep")),
+    a("zstdless", @import("zscripts.zig").named("zstdless")),
     a("bzip2", @import("bzip2.zig").bzip2),
     a("bunzip2", @import("bzip2.zig").bunzip2),
     a("bzcat", @import("bzip2.zig").bzcat),
+    a("bzip2recover", @import("bzip2.zig").recover),
+    a("bzgrep", @import("zscripts.zig").named("bzgrep")),
+    a("bzegrep", @import("zscripts.zig").named("bzegrep")),
+    a("bzfgrep", @import("zscripts.zig").named("bzfgrep")),
+    a("bzcmp", @import("zscripts.zig").named("bzcmp")),
+    a("bzdiff", @import("zscripts.zig").named("bzdiff")),
+    a("bzless", @import("zscripts.zig").named("bzless")),
+    a("bzmore", @import("zscripts.zig").named("bzmore")),
     a("cpio", @import("cpio.zig").run),
     a("unzip", @import("zip.zig").unzip),
+    a("zipinfo", @import("zip.zig").zipinfo),
+    a("funzip", @import("zip.zig").funzip),
+    a("zipgrep", @import("zscripts.zig").named("zipgrep")),
     a("zip", @import("zip.zig").zip),
     a("unrar", @import("unrar.zig").run),
     a("rpm2cpio", @import("rpm2cpio.zig").run),
@@ -251,6 +296,7 @@ pub const applets = [_]Applet{
     a("wget", @import("wget.zig").run),
     a("curl", @import("curl.zig").run),
     a("nc", @import("nc.zig").run),
+    a("netcat", @import("nc.zig").run),
     a("nslookup", @import("nettools2.zig").nslookup),
     a("ip", @import("ip.zig").run),
     a("ss", @import("ss.zig").run),
@@ -266,9 +312,31 @@ pub const applets = [_]Applet{
     a("help", help),
 };
 
+/// The applets by name, for a binary search: the shell looks one up for every command.
+const by_name = sorted: {
+    @setEvalBranchQuota(100_000);
+    var order: [applets.len]u16 = undefined;
+    for (&order, 0..) |*o, i| o.* = i;
+    for (1..order.len) |i| { // insertion sort at compile time
+        const x = order[i];
+        var j = i;
+        while (j > 0 and std.mem.order(u8, applets[x].name, applets[order[j - 1]].name) == .lt) : (j -= 1) order[j] = order[j - 1];
+        order[j] = x;
+    }
+    break :sorted order;
+};
+
 pub fn findApplet(name: []const u8) ?*const fn (args: []const []const u8) u8 {
-    for (&applets) |*ap| {
-        if (ap.name.len == name.len and std.mem.eql(u8, ap.name, name)) return ap.run;
+    var lo: usize = 0;
+    var hi: usize = by_name.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        const ap = &applets[by_name[mid]];
+        switch (std.mem.order(u8, ap.name, name)) {
+            .eq => return ap.run,
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+        }
     }
     return null;
 }
@@ -331,7 +399,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 }
 
 // simple filter applets: no fork/exec/exit, no direct fd 1 access, not interactive
-const buffered_applets = [_][]const u8{ "cut", "grep", "rg", "wc", "tac", "rev", "nl", "fold", "paste", "comm", "expand", "unexpand", "sort", "head", "base64", "md5sum", "sha256sum", "sha224sum", "sha384sum", "sha512sum", "b2sum" };
+const buffered_applets = [_][]const u8{ "cut", "grep", "egrep", "fgrep", "rg", "wc", "tac", "rev", "nl", "fold", "paste", "comm", "expand", "unexpand", "sort", "head", "base64", "md5sum", "sha1sum", "cksum", "sha256sum", "sha224sum", "sha384sum", "sha512sum", "b2sum" };
 
 fn runApplet(name: []const u8, run: *const fn (args: []const []const u8) u8, args: []const []const u8) u8 {
     for (buffered_applets) |n| if (std.mem.eql(u8, n, name)) {

@@ -34,10 +34,12 @@ build:
 check: build
 	$(ZIG) test src/memops.zig
 	$(ZIG) test src/crc32.zig
+	$(ZIG) test src/shani.zig
 	$(ZIG) test src/inflate.zig
 	$(ZIG) test src/deflate.zig
 	$(ZIG) test src/x87.zig
 	$(ZIG) test src/fmt.zig
+	$(ZIG) test src/awkbig.zig -lc -target native-native-musl
 	python3 tests/compat.py zig-out/bin/cmdbox
 	python3 tests/uniq_cut_compat.py zig-out/bin/cmdbox
 	python3 tests/gnu_compat.py zig-out/bin/cmdbox
@@ -63,6 +65,9 @@ check: build
 	python3 tests/bash_interactive.py zig-out/bin/cmdbox
 	python3 tests/zsh_compat.py zig-out/bin/cmdbox -e
 	python3 tests/zsh_interactive.py zig-out/bin/cmdbox
+	python3 tests/gawk_compat.py zig-out/bin/cmdbox
+	python3 tests/replace_compat.py zig-out/bin/cmdbox
+	python3 tests/curl_options.py zig-out/bin/cmdbox
 	python3 tests/jobctl_compat.py zig-out/bin/cmdbox
 	python3 tests/jobctl_compat.py zig-out/bin/cmdbox bash
 	python3 tests/ip_compat.py zig-out/bin/cmdbox

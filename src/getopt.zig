@@ -288,6 +288,10 @@ pub const help_version = [_]Opt{
     .{ .name = "version", .key = VERSION },
 };
 /// Handles that pair: the exit status, or null for any other key.
+/// The same with the text of src/texts/PROG.
+pub fn commonText(prog: []const u8, key: u8) ?u8 {
+    return common(prog, key, if (key == HELP) u.helpText(prog) else "");
+}
 pub fn common(prog: []const u8, key: u8, usage: []const u8) ?u8 {
     if (key == HELP) u.out(usage) else if (key == VERSION) u.outf("{s} (cmdbox)\n", .{prog}) else return null;
     return 0;

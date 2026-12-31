@@ -1,0 +1,9 @@
+Usage: unrar <x|e|l|lb|v|t|p> [-o+|-o-] [-y] [-ep] [-inul] [-O CHARSET] ARCHIVE.rar [FILE...] [DEST/]
+  x  extract with full paths       e  extract without paths
+  l  list   lb  bare list   v  verbose list   t  test   p  print file to stdout
+  -o+ overwrite  -o- never overwrite  -y assume yes  -ep exclude paths  -inul quiet
+  -O CHARSET / --charset=CHARSET   encoding of OEM file names in RAR 2.x-4.x archives:
+       auto (default), utf-8, cp932/sjis, euc-jp, cp437, latin1
+  -p<password> / -hp<password>  decrypt (asked on the terminal when omitted)
+  Supports RAR 5/7 and RAR 2.9-4.x archives (LZ, PPMd, filters), AES encryption and multi-volume sets
+  (NAME.part1.rar ... or NAME.rar NAME.r00 ...; all volumes must be present).

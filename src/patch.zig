@@ -11,36 +11,6 @@ const datetime = @import("datetime.zig");
 const linux = std.os.linux;
 const S = linux.S;
 
-const usage =
-    \\Usage: patch [OPTION]... [ORIGFILE [PATCHFILE]]
-    \\Apply a unified, context, normal or git diff, or an ed script, to files.
-    \\
-    \\  -p, --strip=NUM         strip NUM leading components from file names
-    \\  -i, --input=PATCHFILE   read the patch from PATCHFILE
-    \\  -d, --directory=DIR     change to DIR first
-    \\  -R, --reverse           undo a patch
-    \\  -N, --forward           skip patches that are already applied
-    \\  -F, --fuzz=LINES        context lines that may differ (2)
-    \\  -l, --ignore-whitespace
-    \\  -f, --force             ask nothing; assume patches are not reversed
-    \\  -t, --batch             ask nothing; assume that they are
-    \\  -c, -e, -n, -u          the kind of diff (normally recognized)
-    \\      --merge[=merge|diff3]   put conflicts into the file, between <<<<<<<, ======= and >>>>>>>
-    \\  -D, --ifdef=NAME        keep both versions, between #ifdef NAME, #else and #endif
-    \\  -o, --output=FILE       write the result to FILE
-    \\  -r, --reject-file=FILE  write rejects to FILE ("-": discard)
-    \\      --reject-format=FORMAT   context or unified
-    \\  -E, --remove-empty-files
-    \\  -T, --set-time  -Z, --set-utc   times from the patch
-    \\  -b, --backup            keep the original (.orig)
-    \\      --[no-]backup-if-mismatch
-    \\  -V, --version-control=METHOD   simple, numbered, existing
-    \\  -B, --prefix=PRE  -Y, --basename-prefix=PRE  -z, --suffix=SUFFIX
-    \\      --dry-run           change nothing
-    \\      --follow-symlinks  --binary  --posix
-    \\  -s, --quiet  --verbose
-    \\
-;
 const Kind = enum { none, unified, context, normal, git, ed };
 const Line = struct { tag: u8, text: []const u8 }; // ' ' '-' '+'
 const Hunk = struct { old: usize, new: usize, lines: []Line, func: []const u8 = "", n_old: usize = 0, n_new: usize = 0 };
@@ -1539,7 +1509,7 @@ pub fn run(args: []const []const u8) u8 {
     var from: ?[]const u8 = null;
     var dir: ?[]const u8 = null;
     while (p.next() catch return 2) |it| {
-        if (g.common("patch", it.key, usage)) |rc| return rc;
+        if (g.commonText("patch", it.key)) |rc| return rc;
         const v = it.val orelse "";
         switch (it.key) {
             'p' => o.strip = std.fmt.parseInt(usize, v, 10) catch die("strip count {s} is not a number", .{v}),

@@ -4,6 +4,7 @@
 // arping (iputils), rdate, whois, telnet, traceroute, ftpput
 const std = @import("std");
 const linux = std.os.linux;
+const datetime = @import("datetime.zig");
 const u = @import("util.zig");
 const g = @import("getopt.zig");
 const n2 = @import("nettools2.zig");
@@ -83,7 +84,6 @@ pub fn arping(args: []const []const u8) u8 {
         .{ .name = "", .key = 'I', .arg = .req }, .{ .name = "", .key = 's', .arg = .req },
         .{ .name = "", .key = 'a' },
     };
-    const usage = "\nUsage:\n  arping [options] <destination>\n\nOptions:\n  -f            quit on first reply\n  -q            be quiet\n  -b            keep on broadcasting, do not unicast\n  -D            duplicate address detection mode\n  -U            unsolicited ARP mode, update your neighbours\n  -A            ARP answer mode, update your neighbours\n  -V            print version and exit\n  -c <count>    how many packets to send\n  -w <timeout>  how long to wait for a reply\n  -i <interval> set interval between packets (default: 1 second)\n  -I <device>   which ethernet device to use\n  -s <source>   source IP address\n  <destination> DNS name or IP address\n\nFor more details see arping(8).\n";
     var p = g.Parser.init("arping", args, &opts);
     p.no_hint = true;
     var quit_first = false;
@@ -98,7 +98,7 @@ pub fn arping(args: []const []const u8) u8 {
     var dev: ?[]const u8 = null;
     var src_arg: ?[]const u8 = null;
     while (p.next() catch {
-        u.err(usage);
+        u.err(u.helpText("arping"));
         return 2;
     }) |it| {
         switch (it.key) {
@@ -113,7 +113,7 @@ pub fn arping(args: []const []const u8) u8 {
                 return 0;
             },
             'h' => {
-                u.out(usage);
+                u.out(u.helpText("arping"));
                 return 2;
             },
             'c' => count = std.fmt.parseInt(i64, it.val.?, 10) catch {
@@ -137,7 +137,7 @@ pub fn arping(args: []const []const u8) u8 {
         }
     }
     if (p.operands.items.len != 1) {
-        u.err(usage);
+        u.err(u.helpText("arping"));
         return 2;
     }
     const target = p.operands.items[0];
@@ -435,15 +435,6 @@ fn writeAllFd(fd: i32, data: []const u8) bool {
 // ===================== rdate =====================
 const TIME_OFFSET: i64 = 2208988800;
 
-fn ctimeLine(secs: i64) []const u8 {
-    var t: ct.time_t = @intCast(secs);
-    var tmv: ct.struct_tm = undefined;
-    _ = ct.localtime_r(&t, &tmv);
-    var buf: [64]u8 = undefined;
-    const n = ct.strftime(&buf, buf.len, "%a %b %e %H:%M:%S %Y", &tmv);
-    return u.alloc.dupe(u8, buf[0..n]) catch "";
-}
-
 pub fn rdate(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
         .{ .name = "set", .key = 's' },
@@ -532,7 +523,7 @@ pub fn rdate(args: []const []const u8) u8 {
             return 1;
         }
     }
-    if (print) u.outf("{s}\n", .{ctimeLine(t)});
+    if (print) u.outf("{s}\n", .{datetime.ctime(t)});
     return 0;
 }
 

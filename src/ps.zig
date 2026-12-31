@@ -4,6 +4,9 @@
 // ps - procps compatible: UNIX (-e -A -a -x -f -F -l -j -o -p -C -u -U --sort ...) and BSD (aux, ax, ...) syntax
 const std = @import("std");
 const linux = std.os.linux;
+const own = @import("ownership.zig");
+pub const userName = own.nameOfUser;
+pub const groupName = own.nameOfGroup;
 const u = @import("util.zig");
 const dt = @import("datetime.zig");
 const c = @cImport({
@@ -156,15 +159,6 @@ fn loadProc(pid: i64) ?Proc {
         p.cmdline = o.items;
     }
     return p;
-}
-
-pub fn userName(uid: u32) []const u8 {
-    if (c.getpwuid(uid)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
-    return u.allocPrint(u.alloc, "{d}", .{uid}) catch "?";
-}
-pub fn groupName(gid: u32) []const u8 {
-    if (c.getgrgid(gid)) |p| return std.mem.sliceTo(p.*.gr_name, 0);
-    return u.allocPrint(u.alloc, "{d}", .{gid}) catch "?";
 }
 
 fn ttyName(nr: u64) []const u8 {

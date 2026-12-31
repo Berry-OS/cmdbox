@@ -711,6 +711,16 @@ fn defaultPad(ch: u8) u8 {
     };
 }
 
+/// Local time like ctime(3), without the newline.
+pub fn ctime(t: i64) []const u8 {
+    const tt: c.time_t = @intCast(t);
+    var tm: c.struct_tm = undefined;
+    _ = c.localtime_r(&tt, &tm);
+    var buf: [64]u8 = undefined;
+    const n = c.strftime(&buf, buf.len, "%a %b %e %H:%M:%S %Y", &tm);
+    return u.alloc.dupe(u8, buf[0..n]) catch "";
+}
+
 /// GNU date's strftime: flags `- _ 0 ^ #`, width, `%N`, `%s`, `%:z`, `%::z`.
 pub fn format(fmt: []const u8, ts: Ts, tm_in: *const c.struct_tm, out: *u.Vec(u8)) void {
     var tm = tm_in.*;

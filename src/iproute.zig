@@ -23,40 +23,6 @@ const metrics = [_]struct { []const u8, u16 }{
 };
 const prefs = [_][]const u8{ "medium", "high", "?", "low" };
 
-const route_usage =
-    \\Usage: ip route { list | flush } SELECTOR
-    \\       ip route get [ to ] ADDRESS [ from ADDRESS iif STRING ]
-    \\                            [ oif STRING ] [ tos TOS ] [ mark NUMBER ]
-    \\                            [ vrf NAME ] [ uid NUMBER ] [ ipproto PROTOCOL ]
-    \\                            [ sport NUMBER ] [ dport NUMBER ] [ fibmatch ]
-    \\       ip route { add | del | change | append | replace } ROUTE
-    \\SELECTOR := [ root PREFIX ] [ match PREFIX ] [ exact PREFIX ]
-    \\            [ table TABLE_ID ] [ vrf NAME ] [ proto RTPROTO ]
-    \\            [ type TYPE ] [ scope SCOPE ] [ dev STRING ] [ via ADDRESS ]
-    \\            [ src ADDRESS ] [ metric METRIC ]
-    \\ROUTE := [ TYPE ] PREFIX [ tos TOS ]
-    \\             [ table TABLE_ID ] [ proto RTPROTO ]
-    \\             [ scope SCOPE ] [ metric METRIC ]
-    \\             NH OPTIONS [ nexthop NH ]...
-    \\NH := [ via [ FAMILY ] ADDRESS ] [ dev STRING ] [ weight NUMBER ] NHFLAGS
-    \\FAMILY := [ inet | inet6 ]
-    \\OPTIONS := [ mtu NUMBER ] [ advmss NUMBER ] [ rtt TIME ] [ rttvar TIME ]
-    \\           [ reordering NUMBER ] [ window NUMBER ] [ cwnd NUMBER ]
-    \\           [ initcwnd NUMBER ] [ ssthresh NUMBER ] [ realms REALM ]
-    \\           [ src ADDRESS ] [ rto_min TIME ] [ hoplimit NUMBER ]
-    \\           [ initrwnd NUMBER ] [ quickack BOOL ] [ congctl NAME ]
-    \\           [ pref PREF ] [ expires TIME ]
-    \\TYPE := { unicast | local | broadcast | multicast | throw |
-    \\          unreachable | prohibit | blackhole }
-    \\TABLE_ID := [ local | main | default | all | NUMBER ]
-    \\SCOPE := [ host | link | global | NUMBER ]
-    \\NHFLAGS := [ onlink | pervasive ]
-    \\RTPROTO := [ kernel | boot | static | NUMBER ]
-    \\PREF := [ low | medium | high ]
-    \\TIME := NUMBER[s|ms]
-    \\
-;
-
 const Match = struct { prefix: k.Prefix, how: enum { exact, root, match } };
 const Filter = struct {
     table: ?u32 = 254, // null: all
@@ -106,7 +72,7 @@ pub fn route(a: *Args) Fail!void {
             return list(a, true);
         },
         .get => return get(a),
-        .help => return ip.usage(route_usage),
+        .help => return ip.usage(u.helpText("ip-route")),
     }
 }
 
@@ -154,7 +120,7 @@ fn list(a: *Args, flush: bool) Fail!void {
         } else {
             var s = w;
             if (same(s, "to")) s = try a.need();
-            if (same(s, "help")) return ip.usage(route_usage);
+            if (same(s, "help")) return ip.usage(u.helpText("ip-route"));
             const how: ?@FieldType(Match, "how") = if (same(s, "root")) .root else if (same(s, "match")) .match else if (same(s, "exact")) .exact else null;
             if (how != null) s = try a.need();
             const p = try k.needPrefix(s, f.fam);
@@ -447,7 +413,7 @@ fn get(a: *Args) Fail!void {
             more.push(.{ .kind = 27, .value = protocolNumber(s) orelse return k.wrong(s, "Invalid \"ipproto\" value") });
         } else if (same(w, "sport")) more.push(.{ .kind = 28, .value = try a.number(u16, "sport") }) else if (same(w, "dport")) more.push(.{ .kind = 29, .value = try a.number(u16, "dport") }) else {
             const s = if (same(w, "to")) try a.need() else w;
-            if (same(s, "help")) return ip.usage(route_usage);
+            if (same(s, "help")) return ip.usage(u.helpText("ip-route"));
             if (to != null) return k.garbage("to", s);
             to = k.parsePrefix(s, h.family) orelse return k.fail(1, "Error: {s} prefix is expected rather than \"{s}\".", .{ k.familyWord(h.family, "any valid"), s });
             if (h.family == 0) h.family = to.?.fam;
@@ -553,7 +519,7 @@ fn edit(a: *Args, kind: u16, flags: u16) Fail!void {
     var values: [18]?u32 = @splat(null);
     var locks: u32 = 0;
     var congestion: ?[]const u8 = null;
-    if (a.peek() == null) return ip.usage(route_usage);
+    if (a.peek() == null) return ip.usage(u.helpText("ip-route"));
     outer: while (a.next()) |w| {
         if (same(w, "src")) {
             const p = try k.needAddr(try a.need(), h.family);
@@ -613,7 +579,7 @@ fn edit(a: *Args, kind: u16, flags: u16) Fail!void {
                 h.type = t;
                 s = try a.need();
             };
-            if (same(s, "help")) return ip.usage(route_usage);
+            if (same(s, "help")) return ip.usage(u.helpText("ip-route"));
             if (to != null) return k.garbage("to", s);
             to = try k.needPrefix(s, h.family);
             if (h.family == 0) h.family = to.?.fam;
@@ -883,28 +849,6 @@ fn editNeighbour(a: *Args, kind: u16, flags: u16) Fail!void {
 
 // ---------------------------------------------------------------- rules
 const RuleInfo = extern struct { family: u8, dst: u8, src: u8, tos: u8, table: u8, res1: u8, res2: u8, action: u8, flags: u32 };
-const rule_usage =
-    \\Usage: ip rule { add | del } SELECTOR ACTION
-    \\       ip rule flush [ SELECTOR ]
-    \\       ip rule [ list [ SELECTOR ]]
-    \\SELECTOR := [ not ] [ from PREFIX ] [ to PREFIX ] [ tos TOS ]
-    \\            [ fwmark FWMARK[/MASK] ]
-    \\            [ iif STRING ] [ oif STRING ] [ pref NUMBER ] [ l3mdev ]
-    \\            [ uidrange NUMBER-NUMBER ]
-    \\            [ ipproto PROTOCOL ]
-    \\            [ sport [ NUMBER | NUMBER-NUMBER ]
-    \\            [ dport [ NUMBER | NUMBER-NUMBER ] ]
-    \\ACTION := [ table TABLE_ID ]
-    \\          [ protocol PROTO ]
-    \\          [ realms [SRCREALM/]DSTREALM ]
-    \\          [ goto NUMBER ]
-    \\          [ blackhole | unreachable | prohibit ]
-    \\          SUPPRESSOR
-    \\SUPPRESSOR := [ suppress_prefixlength NUMBER ]
-    \\              [ suppress_ifgroup DEVGROUP ]
-    \\TABLE_ID := [ local | main | default | NUMBER ]
-    \\
-;
 pub fn rule(a: *Args) Fail!void {
     const Do = enum { list, add, delete, flush, help };
     const w = a.next() orelse return rules(a, false);
@@ -914,7 +858,7 @@ pub fn rule(a: *Args) Fail!void {
         .flush => return rules(a, true),
         .add => return editRule(a, 32, nl.F.create | nl.F.excl),
         .delete => return editRule(a, 33, 0),
-        .help => return ip.usage(rule_usage),
+        .help => return ip.usage(u.helpText("ip-rule")),
     }
 }
 const Range = extern struct { from: u16, to: u16 };
@@ -928,7 +872,7 @@ fn rules(a: *Args, flush: bool) Fail!void {
     var mark: ?u32 = null;
     var proto: ?u32 = null;
     while (a.next()) |w| {
-        if (same(w, "from")) from = try k.needPrefix(try a.need(), k.family) else if (same(w, "to")) to = try k.needPrefix(try a.need(), k.family) else if (same(w, "table") or same(w, "lookup")) table = try tableOf(a) else if (same(w, "pref") or same(w, "priority") or same(w, "preference") or same(w, "order") or same(w, "prio")) pref = try a.number(u32, "preference") else if (same(w, "iif") or same(w, "dev")) iif = try a.need() else if (same(w, "oif")) oif = try a.need() else if (same(w, "fwmark")) mark = try a.number(u32, "fwmark") else if (std.mem.startsWith(u8, "protocol", w) and w.len >= 5) proto = try protoOf(a) else if (same(w, "help")) return ip.usage(rule_usage) else {
+        if (same(w, "from")) from = try k.needPrefix(try a.need(), k.family) else if (same(w, "to")) to = try k.needPrefix(try a.need(), k.family) else if (same(w, "table") or same(w, "lookup")) table = try tableOf(a) else if (same(w, "pref") or same(w, "priority") or same(w, "preference") or same(w, "order") or same(w, "prio")) pref = try a.number(u32, "preference") else if (same(w, "iif") or same(w, "dev")) iif = try a.need() else if (same(w, "oif")) oif = try a.need() else if (same(w, "fwmark")) mark = try a.number(u32, "fwmark") else if (std.mem.startsWith(u8, "protocol", w) and w.len >= 5) proto = try protoOf(a) else if (same(w, "help")) return ip.usage(u.helpText("ip-rule")) else {
             const s = w;
             from = try k.needPrefix(s, k.family);
         }
@@ -1086,7 +1030,7 @@ fn editRule(a: *Args, kind: u16, flags: u16) Fail!void {
         } else if (same(w, "sport")) r.int([2]u16, 23, try rangeOf(a, u16, "port range")) else if (same(w, "dport")) r.int([2]u16, 24, try rangeOf(a, u16, "port range")) else {
             var s = w;
             if (same(s, "type")) s = try a.need();
-            if (same(s, "help")) return ip.usage(rule_usage);
+            if (same(s, "help")) return ip.usage(u.helpText("ip-rule"));
             if (same(s, "goto")) {
                 r.int(u32, 4, try a.number(u32, "target"));
                 h.action = 2;

@@ -414,15 +414,7 @@ const Opts = struct {
 };
 
 fn usage() u8 {
-    u.err("Usage: unrar <x|e|l|lb|v|t|p> [-o+|-o-] [-y] [-ep] [-inul] [-O CHARSET] ARCHIVE.rar [FILE...] [DEST/]\n" ++
-        "  x  extract with full paths       e  extract without paths\n" ++
-        "  l  list   lb  bare list   v  verbose list   t  test   p  print file to stdout\n" ++
-        "  -o+ overwrite  -o- never overwrite  -y assume yes  -ep exclude paths  -inul quiet\n" ++
-        "  -O CHARSET / --charset=CHARSET   encoding of OEM file names in RAR 2.x-4.x archives:\n" ++
-        "       auto (default), utf-8, cp932/sjis, euc-jp, cp437, latin1\n" ++
-        "  -p<password> / -hp<password>  decrypt (asked on the terminal when omitted)\n" ++
-        "  Supports RAR 5/7 and RAR 2.9-4.x archives (LZ, PPMd, filters), AES encryption and multi-volume sets\n" ++
-        "  (NAME.part1.rar ... or NAME.rar NAME.r00 ...; all volumes must be present).\n");
+    u.err(u.helpText("unrar"));
     return 7;
 }
 

@@ -113,6 +113,43 @@ pub fn count(data: []const u8, byte: u8) usize {
     return total;
 }
 
+/// Where two texts of the same length first differ, null if nowhere.
+pub fn firstDiff(a: []const u8, b: []const u8) ?usize {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    if (have_simd) while (i + W <= n) : (i += W) {
+        const same: u16 = @bitCast(@as(V, a[i..][0..W].*) == @as(V, b[i..][0..W].*));
+        if (same != 0xffff) return i + @ctz(~same);
+    };
+    while (i < n) : (i += 1) if (a[i] != b[i]) return i;
+    return null;
+}
+
+/// Characters in UTF-8 text: the bytes that do not continue one (10xxxxxx).
+pub fn utf8Chars(data: []const u8) usize {
+    var total: usize = 0;
+    var i: usize = 0;
+    if (have_simd) while (i + W <= data.len) : (i += W) {
+        const cont: u16 = @bitCast((@as(V, data[i..][0..W].*) & @as(V, @splat(0xc0))) == @as(V, @splat(0x80)));
+        total += W - @popCount(cont);
+    };
+    for (data[i..]) |b| total += @intFromBool(b & 0xc0 != 0x80);
+    return total;
+}
+
+/// Byte-wise order of two texts (std.mem.order), a machine word at a time.
+pub fn order(a: []const u8, b: []const u8) std.math.Order {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i + @sizeOf(usize) <= n) : (i += @sizeOf(usize)) {
+        const x = std.mem.readInt(usize, a[i..][0..@sizeOf(usize)], .big);
+        const y = std.mem.readInt(usize, b[i..][0..@sizeOf(usize)], .big);
+        if (x != y) return std.math.order(x, y);
+    }
+    while (i < n) : (i += 1) if (a[i] != b[i]) return std.math.order(a[i], b[i]);
+    return std.math.order(a.len, b.len);
+}
+
 /// First occurrence of `needle` at or after `start`: candidates must match its first and last byte.
 pub fn find(hay: []const u8, start: usize, needle: []const u8) ?usize {
     return findImpl(false, hay, start, needle);
@@ -253,6 +290,22 @@ test "find and count agree with a naive scan" {
         var c: usize = 0;
         for (h) |b| c += @intFromBool(b == 'b');
         try std.testing.expectEqual(c, count(h, 'b'));
+    }
+}
+
+test "order agrees with std" {
+    var rng = std.Random.DefaultPrng.init(3);
+    const r = rng.random();
+    var x: [40]u8 = undefined;
+    var y: [40]u8 = undefined;
+    for (0..20000) |_| {
+        for (&x, &y) |*p, *q| {
+            p.* = r.uintLessThan(u8, 3);
+            q.* = if (r.uintLessThan(u8, 8) == 0) r.uintLessThan(u8, 3) else p.*;
+        }
+        const a = x[0..r.uintLessThan(usize, 41)];
+        const b = y[0..r.uintLessThan(usize, 41)];
+        try std.testing.expectEqual(std.mem.order(u8, a, b), order(a, b));
     }
 }
 

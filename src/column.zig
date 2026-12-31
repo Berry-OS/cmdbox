@@ -31,30 +31,6 @@ const opts = [_]g.Opt{
     .{ .name = "help", .key = 'h' },
     .{ .name = "version", .key = 'V' },
 };
-const usage =
-    \\Usage: column [options] [<file>...]
-    \\Arrange lines in columns, or make a table of them.
-    \\
-    \\  -t, --table                    make a table
-    \\  -N, --table-columns=NAMES      names of the columns
-    \\  -n, --table-name=NAME          name of the table in JSON
-    \\  -d, --table-noheadings         do not print the names
-    \\  -O, --table-order=COLUMNS      order of the columns
-    \\  -H, --table-hide=COLUMNS       leave out columns
-    \\  -R, --table-right=COLUMNS      align to the right
-    \\  -E, --table-noextreme=COLUMNS  long text does not widen the column
-    \\  -T, --table-truncate=COLUMNS   may be cut to fit the width
-    \\  -l, --table-columns-limit=N    the last column takes the rest of the line
-    \\  -L, --keep-empty-lines         keep empty lines
-    \\  -J, --json                     JSON output
-    \\  -s, --separator=CHARS          input delimiters
-    \\  -o, --output-separator=TEXT    between the columns (two spaces)
-    \\  -c, --output-width=WIDTH       width of the output
-    \\  -x, --fillrows                 fill rows before columns
-    \\  -S, --use-spaces=N             at least N spaces between columns, no tabs
-    \\
-;
-
 const Col = struct { name: []const u8 = "", width: usize = 0, min: usize = 0, right: bool = false, widest: usize = 0, hidden: bool = false, loose: bool = false, cut: bool = false };
 var cols: u.Vec(Col) = undefined;
 
@@ -124,7 +100,7 @@ pub fn run(args: []const []const u8) u8 {
         'x' => rows_first = true,
         'S' => spaces = std.fmt.parseInt(usize, it.val.?, 10) catch return bad("invalid spaces argument", it.val.?),
         'h' => {
-            u.out(usage);
+            u.out(u.helpText("column"));
             return 0;
         },
         else => {

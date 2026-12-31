@@ -20,7 +20,7 @@ Bash 5.3.9 の sh モード。バージョンによって終了コード等が�
 | head / tail | 行・バイト、正負・`+N`、サイズ接尾辞、`-q -v -z`。tail の基本的な `-f` |
 | grep | BRE/ERE/F、複数パターン・パターンファイル、単語・全行、前後行、再帰、最大件数、`-o -l -L -c -n -b -q -z`、`-P`（独自の Perl 互換エンジン）、カラー |
 | sed | GNU sed 4.9 と照合（`tests/sed_compat.py`）。ストリーム処理（`yes \| sed 3q` が終了）、アドレス `N` `$` `/re/IM` `\%re%` `first~step` `addr,+N` `addr,~N` `0,/re/`、全コマンド `{ } = a b c d D e F g G h H i l n N p P q Q r R s t T v w W x y z : #`、s フラグ `g p N i I m M e w`、`\U \L \u \l \E`・`\n \t \xHH \oNNN \dNNN \cX`、`\w \s \b \< \>`、`-n -e -f -E -r -i[SUF] -s -z -u -l --posix --sandbox --expression= --file=` と長いオプションの省略形。`--debug` の整形出力と UTF-8 ロケール固有の挙動は未対応 |
-| awk | gawk 5.3 と照合（`tests/awk_compat.py`）。POSIX awk 全体と、`gensub gsub sub match(配列) split(seps) asort asorti strftime systime mktime strtonum and or xor lshift rshift compl typeof isarray`、`BEGINFILE/ENDFILE`、`RT`、正規表現 RS、`IGNORECASE`、`printf` 全書式、`getline` 各形式、パイプ・ファイルへのリダイレクト、`-F -v -f -e --source --assign --field-separator`。`-b`/UTF-8 ロケールでは文字単位。`FPAT`・`patsplit`・`PROCINFO`（version/pid/uid 等の基本項目）に対応。`@include`・`-M`（多倍長）・`--profile` は未対応 |
+| awk / gawk | gawk 5.3 と照合（`tests/awk_compat.py`・`tests/gawk_compat.py`）。POSIX awk 全体と gawk の拡張: `gensub patsplit asort strtonum typeof` などの関数、`switch`、`@include`・`@load`（主な拡張は内蔵）・名前空間、間接呼び出し、`FPAT`・`FIELDWIDTHS`・`BEGINFILE/ENDFILE`・`RT`、`-M`（多倍長の整数と実数）、`-i inplace`、コプロセス `\|&` と `/inet`、`PROCINFO` による列挙順、`--profile`。`--lint` は受け付けるだけで警告を出さない。デバッガ（`-D`）は無い |
 | sort | 数値・一般数値、キー・区切り、逆順・安定・一意・検査、大小文字・空白、出力ファイル、NUL 区切り |
 | uniq | 件数・重複のみ・一意のみ・大小文字無視、フィールド・文字スキップ、比較幅、出力ファイル、NUL 区切り。入力は逐次処理し最大行長に比例するメモリを使用 |
 | cut | バイト・文字・フィールドの範囲、区切り、補集合、出力区切り、NUL レコード |
@@ -95,7 +95,7 @@ ifconfig、netstat、route、usleep、help を実装している。
   `pushd / popd / dirs`、`type -t/-a/-p/-P`、`builtin`、`wait -n`、`trap … RETURN`・`trap -p SIG`、`FUNCNAME`、`PIPESTATUS`、`BASH_REMATCH`、
   `UID EUID BASHPID SECONDS EPOCHSECONDS OSTYPE`
 - **`bash` アプレット**: `sh` と同じエンジンに、bash の起動方法・変数・メッセージ・対話機能を加えたもの。`tests/bash_applet.py` が
-  `tests/bash_cases.txt` の 278 本を実物の `bash` と比較し（標準出力・終了コード。中から呼ぶ `bash` も cmdbox のもの）、
+  `tests/bash_cases.txt` の 279 本を実物の `bash` と比較し（標準出力・終了コード。中から呼ぶ `bash` も cmdbox のもの）、
   `tests/bash_interactive.py` が pty 経由で対話操作 81 項目を確認する（`--real` を付けると同じ期待値を実物の bash で確かめられる）。
   - 起動: `-c -i -l -s -o -O -n -x -e …`、`--login --norc --noprofile --rcfile --posix --noediting --version --help`、
     `/etc/profile`・`~/.bash_profile`・`~/.bash_login`・`~/.profile`・`~/.bashrc`・`BASH_ENV`、`-bash` での起動（ログインシェル）
@@ -103,6 +103,18 @@ ifconfig、netstat、route、usleep、help を実装している。
     補完（ファイル・コマンド・変数・`complete` / `compgen` / `compopt`）、`PS0`〜`PS4` の `\u \h \w \$ …`、`PROMPT_COMMAND`
   - 言語: `coproc`、`declare -f`・`export -f`、`trap … DEBUG / ERR / RETURN`、`${x@A}` などの `@` 変換、`${ 命令; }`、`globstar`・`failglob`・
     `nocaseglob`・`GLOBIGNORE`、`TIMEFORMAT`、`caller` / `help` / `enable`、`command_not_found_handle`、`exec -a`、`BASH_SOURCE`・`BASH_LINENO`・`BASH_COMMAND`
+- **`zsh` アプレット**: 同じエンジンに zsh 5.9 の規則を加えたもの。`tests/zsh_compat.py` が `tests/zsh_cases.txt` の結果を、本物の zsh で記録した
+  `tests/zsh_expected.json` と比較し（標準出力・終了コード・メッセージ。記録は `tests/zsh_reference.py`）、`tests/zsh_interactive.py` が pty 経由で対話操作 87 項目を確認する（`--real` で本物にも同じ期待値を当てられる）。
+  zsh 5.9 付属の関数・Oh My Zsh など 2187 ファイルの構文検査（`-n`）が本物と一致（本物の `-n` が展開まで実行して失敗する 8 個を除く）。
+  - 行編集（zle）は Emacs と vi の両方のキー割り当て、テキストオブジェクト、ビジュアルモード、`region_highlight`・`POSTDISPLAY`・`PREDISPLAY`、
+    `zle -F` / `-I` / `-M` / `-U`、取り消し、貼り付け（bracketed paste）、`KEYMAP` などの変数を持つ。
+  - 補完は zsh 5.9 付属の関数（`compinit`・`_arguments`・`_describe` など）を**変更せずに**動かす。必要な組み込み（`compadd`・`compstate`・`comparguments`・
+    `compdescribe`・`computil`・`complist` のメニュー選択・`matcher-list`・`bashcompinit`）を実装した。関数は別パッケージ `cmdbox-zsh-functions` が `/usr/share/zsh/5.9/functions` に置く
+    （GPL の 4 個 `_darcs`・`_osc`・`_qdbus`・`_zypper` は含めない。ライセンスは `packaging/zsh/LICENCE`）。
+  - 端末画面を本物と比べて一致したもの: `git`・`ssh`・`kubectl`・`gh`・`systemctl` など 40 件の補完、zsh-autosuggestions・zsh-syntax-highlighting・
+    fast-syntax-highlighting・history-substring-search・Oh My Zsh・pure・powerlevel10k（計 12 件の操作）。
+  - モジュール: `zsh/zpty`・`zselect`・`net/tcp`・`net/socket`・`system`・`pcre`・`stat`・`datetime`・`mathfunc`・`parameter`・`zutil` など。
+  - `chsh` 等でログインシェルにできる。`/etc/zprofile` が無ければ `/etc/profile` を読む。
 - **ジョブ制御**（対話時・端末あり。`tests/jobctl_compat.py` が pty 経由で確認）: `&`（`[1] pid` 表示）、`jobs`（`-l -p -r -s`、bash と同じ桁・`+`/`-` 印）、`fg` / `bg`、`%n %% %+ %- %str %?str`、Ctrl-Z で停止（パイプライン全体）、Ctrl-C、`kill %n`（プロセスグループへ送信）、`wait %n`、`disown`、終了ジョブの通知（`Done` / `Exit N` / `Terminated`）、端末属性の復元 終わったジョブは次のプロンプトの直前にだけ報告して一覧から外すので、同じ行の `cmd & kill %1; wait %1` は負荷が高くても終了状態を返す（bash は報告が先になると `no such job` になる）。報告後も `wait PID` は直近 64 個の終了状態を返す。
 - **対話**: PS1/PS2、複数行入力、Ctrl-C（130）、構文エラーからの復帰、Ctrl-D
 - PATH に無いアプレット名はこのバイナリ自身で実行する（`cmdbox sh -c 'ls'` でも動く）
@@ -110,6 +122,9 @@ ifconfig、netstat、route、usleep、help を実装している。
 ## 残る差分・未検証部分
 
 - **全アプレットの全オプションは未実装。** help/version の出力や診断文言も GNU と異なる。
+- `zsh` に無いもの: `zsh/curses`・`zsh/zftp`・`zsh/attr`・`zsh/cap`・`zsh/clone` モジュールと、`.so` のモジュールを外から読むこと、`zcompile`（中身のない目印の `.zwc` を書くだけで、読み込みには使わない）。
+  `typeset -p` での `-Z`・`-L`・基数付きの変数、`setopt` の一覧の一部、`set -x` の細部、関数定義の前の DEBUG トラップ、貼り付けをやり直した後のカーソル位置、
+  複雑な `matcher-list`（`l:…||…=*` の組み合わせ）で補う文字列は、本物と異なることがある。
 - `sh` は対話時の行編集・履歴を持たない（`bash` にはある）。
 - `bash` は制限付きシェル（`-r`）・`set -o vi` のキー操作・`bind` によるキー変更・`extdebug`・スクリプト内の `set -m`・メール確認・
   メッセージの翻訳を実装していない（`bind` は受け付けて何もしない）。`bash --version` と `BASH_VERSION` は `5.2.37(1)-cmdbox` と名乗る。
@@ -125,7 +140,7 @@ ifconfig、netstat、route、usleep、help を実装している。
   `-v --stop-on-nonmatch` は常に止まる、最左の一致を取りこぼす不具合は再現しない、`-U -o` は空の一致の行を出す場合がある。
 - jq: メモリの解放は入力値ごと（1つの値の処理中は解放しない）。`--stream` は値全体を読んでから流す。
   構文エラーの文言は本家より短い場合がある。
-- tar: `--listed-incremental` 等の増分バックアップ、マルチボリューム、テープ操作は無い。xattr・ACL・SELinux の指定は受け付けるだけ。
+- tar: `--listed-incremental` / `-g` / `-G` の増分バックアップ、マルチボリューム（`-M`）、テープ操作・リモート（`--rsh-command`）、`--exclude-vcs-ignores`、`--owner-map` / `--group-map` は無く、指定するとエラーで止まる。lzip・lzop は外部コマンドで読み書きする（`.Z` は展開のみ内蔵）。xattr・ACL・SELinux の指定は受け付けるだけ。
 - patch: git のバイナリ差分は無い（その旨を表示して終了する）。ed 形式は `diff -e` が出す命令（a c d i と `s/.//`）だけを内蔵で処理し、外部の ed は呼ばない。`--merge` は、当てる場所が複数考えられる曖昧な入力では、競合の置き場所や表示する行番号が GNU patch と違うことがある。
 - zstd: 辞書は使えるが（`-D`・`--patch-from`）、作れない（`--train` は無い）。`-T`・`--adapt` は受け付けるだけ。圧縮率は本家とほぼ同じ（ソースコード 15 MB で、レベル 13 は約 8 % 小さく、19 は約 1 % 大きい）。圧縮の速度は本家の 1/2〜1/4、展開はほぼ同じ。
 - ip: `link addr route rule neigh netns tuntap monitor` のみ（`tunnel xfrm mptcp macsec token …` は無い）。
@@ -149,16 +164,30 @@ ifconfig、netstat、route、usleep、help を実装している。
 - wget は HTTP/HTTPS、TLS 1.2/1.3、CA/ホスト名/IP SAN/用途/CA制約検証、redirect、chunked、Range再開、認証、HTTPプロキシとHTTPS CONNECT、POST、主要GNUオプションに対応する。
   FTP、再帰取得、cookie jar、HSTS、クライアント証明書、完全なGNU wgetオプションは未実装。
 - curl はHTTP/HTTPS/FTP（パッシブ）/file://に対応し、GET/HEAD/POST/PUT/任意メソッド、-L、-f/--fail-with-body、-o/-O、-d/--data-urlencode/--json、-F multipart、-H/-A/-e/-u、cookie jar(-b/-c)、--compressed(gzip/deflate)、-C 再開、-z、-R、進捗表示、HTTPプロキシ/CONNECT、-k/--cacert、-m/--connect-timeout、-w、--retry に対応する。
-  HTTP/2（フラグは受理するがHTTP/1.1で通信）、クライアント証明書、SOCKS/HTTPSプロキシ、SFTP/SCP等の他プロトコルは未実装。
+  HTTP/2（フラグは受理するがHTTP/1.1で通信）、クライアント証明書（`--cert`）、HTTPSプロキシ、NTLM/Negotiate、`--variable`、並列（`-Z`）の同時接続、SFTP/SCP/SMTP等の他プロトコルは未実装。SOCKS4/5・Digest・Unixソケット・`--resolve`・`--limit-rate`・`--next` には対応（`tests/curl_options.py`）。
   nameConstraints/policyConstraints等の未対応証明書制約は拒否する。失効確認（CRL/OCSP）は未対応。
   CA証明書はシステムのPEM bundle、`SSL_CERT_FILE`または`--ca-certificate`で指定する。
 - mount の fstab/`-a` 等は未実装。特権操作の実機検証は未実施。
 - vi は最小実装（移動・編集・検索・`:`コマンドの一部、busybox vi 風）を提供する。
   visualモード・正規表現検索・マーク・レジスタ複数・`:g`等は未実装。
-- cpio、passwd、su、udhcpc 等は未実装。awk の `for (k in a)` の列挙順は挿入順で gawk とは異なる。旧パッケージから失われるパスは BUSYBOX-MIGRATION.md を参照。
+- awk の `for (k in a)` の列挙順は `PROCINFO["sorted_in"]` を指定しない限り gawk とは異なる。旧パッケージから失われるパスは BUSYBOX-MIGRATION.md を参照。
 - 一部の従来アプレットは未対応オプションを無視する。全コマンドが厳密に拒否する段階には未到達。
 - musl の allocator で小さい確保をまとめるが、短命アプレット向けに解放を省略する箇所がある。
   シェルの長時間連続実行に対するメモリ上限は未保証。
+
+## 置き換えるパッケージ
+
+RPM は次のパッケージのコマンドを `/usr/bin` に置き、元のパッケージを `Obsoletes` で外す（一覧は `packaging/layout.py` の `REPLACED`、spec の該当行は `packaging/layout.py --spec` が出力する）。
+
+bash・zsh・bzip2・cpio・curl・findutils・gawk・grep・gzip・jq・netcat・patch・ripgrep・sed・tar・telnet・time・tree・unrar・unzip・which・xxd・xz・zip・zstd
+
+`zgrep`・`zdiff`・`zless`・`xzgrep`・`bzmore`・`zipgrep` なども含む。Fedora 44 の実物で記録した結果と `tests/replace_compat.py` で照合する。
+
+- **無くなるコマンド:** `gawkbug`・`unzipsfx`・`zipcloak`・`zipnote`・`zipsplit`。
+- **無くなる付属物:** `libjq.so`、gawk の `/usr/share/awk` と拡張ライブラリ、各コマンドの man ページと `/etc/profile.d` の設定（`grep`・`which` の別名）。
+- **機能の差:** 上の「残る差分」を参照。特に tar の増分バックアップ、curl のクライアント証明書、gawk のデバッガ、zstd の辞書作成（`--train`）は無い。必要なら元のパッケージを残す。
+- **対象外:** coreutils・util-linux・procps-ng・iproute・diffutils・less・binutils などは、cmdbox に無いコマンドが多いため置き換えない。wget1/wget2 も、再帰取得などが無いため外さない。
+- **ライブラリ:** libcurl・xz-libs・bzip2-libs・libzstd は別パッケージなので影響しない。
 
 ## カラー・エスケープの検証
 
@@ -175,13 +204,13 @@ ls/grep/diff の ANSI SGR、配色指定、reset、無色出力、PTY の自動�
 
 `packaging/busybox-paths.list`に旧RPMの146コマンドパスを固定して収録する。
 `packaging/layout.py`が実装済みアプレットとの共通部分だけを標準パスに配置し、
-未実装一覧を`BUSYBOX-MIGRATION.md`へ出力する。現状は67パス対応、79コマンドが未実装。
-対応済み67パスを標準配置して既存コマンドを置き換える。
+未実装一覧を`BUSYBOX-MIGRATION.md`へ出力する。146パスすべてに対応するアプレットがある（全オプションの実装を意味しない）。
+これらを標準配置して既存コマンドを置き換える。
 GNU等も同じパスを所有する場合、RPM更新には`--replacefiles`が必要となる。
 全アプレットはprivateリンクでも公開し、`/bin/busybox <command>`のdispatchにも対応する。
 
 gzip圧縮のビット列はGNU gzipと同一とは限らないが、GNU版との相互展開を検証する。
-`--list`・`--rsyncable`・旧compress形式等は未対応。一部の入力処理はメモリ内で行う。
+旧compress形式（`.Z`）とpack形式は展開できる。
 追加ユーティリティの診断文言・help/version等もGNU全仕様を網羅していない。
 
 `tests/wget_compat.py` は外部通信なしでHTTP/HTTPSと不正証明書の拒否を検証する。
@@ -262,12 +291,12 @@ Each is compared with the installed original by the script named; without the or
 | Command | Status |
 |---------|--------|
 | jq | jq.zig + jqlang.zig + jqvalue.zig: the language of jq 1.8.1 (paths and updates, `reduce foreach label limit`, destructuring with `?//`, functions with closures, modules, `getpath … ltrimstr splits ascii @format strings`, regular expressions, dates, `$__loc__`, `input`, `limit`) and the options `-n -r -j -a -s -c -C -M -S -e -f -L --tab --indent --unbuffered --stream --stream-errors --seq --arg --argjson --slurpfile --rawfile --args --jsonargs --raw-output0`. `tests/jq_compat.py`: 1,023 recorded answers plus random programs |
-| tar | tar.zig: `-c -x -t -r -u -d -A --delete`; ustar, GNU, pax (read and write), sparse files, long names, links, devices; gzip, bzip2, xz, lzma and zstd built in; `-C -T -X --exclude --strip-components --transform -p --numeric-owner --owner --group --mode --mtime --sort -O -k -W -v --totals` … `tests/tar_compat.py` |
+| tar | tar.zig: `-c -x -t -r -u -d -A --delete`; ustar, GNU, pax (read and write), sparse files, long names, links, devices; gzip, bzip2, xz, lzma and zstd built in; `-C -T -X --exclude --strip-components --transform -p --numeric-owner --owner --group --mode --mtime --sort -O -k -W -v --totals -V --test-label -K --backup --suffix --to-command` … `tests/tar_compat.py` |
 | patch | patch.zig: unified, context, normal and git diffs, fuzz, offsets, `-R -N -p -F -l -f -t -E -o -r -b -V -z -B -Y -T -Z --dry-run --posix`, rename/copy/mode of git, rejects, `--merge[=diff3]`, `--ifdef`, ed scripts; messages of GNU patch 2.8. `tests/patch_compat.py` |
 | zstd / unzstd / zstdcat | zstd.zig + zstdcodec.zig: own encoder (levels 1-19, `--fast`, `--long`, checksum, dictionaries with `-D` and `--patch-from`) and decoder (windows up to 2 GiB with `--long=31`, skippable and concatenated frames), `-d -t -l -c -o -f -k -r --rm -q -v`; checked in both directions with zstd 1.5.7. `tests/zstd_compat.py` |
 | ip | ip.zig + iplink.zig + iproute.zig + ipnetns.zig: `link addr route rule neigh netns tuntap monitor` with `-4 -6 -s -d -j -p -br -o -c -t -ts -n -N -a -b -force`; same text and JSON as iproute2 6.17. `tests/ip_compat.py` runs in network namespaces of its own |
 | ss | ss.zig: `-a -l -n -r -o -e -m -p -T -i -s -t -u -w -x -0 -d -S -M -4 -6 -f -A -K -H -Q -O -N -F --tos --cgroup --inet-sockopt`, `state`/`exclude` and filter expressions; same columns as iproute2 6.17 for every terminal width. `tests/ss_compat.py` |
-| tree | tree.zig: `-a -d -l -f -L -P -I --prune --filelimit -p -u -g -s -h -D -F -Q -t -v -U -r --sort --dirsfirst -i -C -J -o`. `tests/tools_compat.py`, also for the following |
+| tree | tree.zig: `-X -c -x --du --inodes --device --timefmt --gitignore --gitfile --filesfirst --metafirst --matchdirs -a -d -l -f -L -P -I --prune --filelimit -p -u -g -s -h -D -F -Q -t -v -U -r --sort --dirsfirst -i -C -J -o`. `tests/tools_compat.py`, also for the following |
 | watch | watch.zig: `-n -d[=permanent] -t -b -e -g -q -c -p -w -x`, colours, resizing |
 | column | column.zig: util-linux: fill mode, `-t` tables with `-N -H -R -O -T -E -l -d -s -o -L`, `-J` |
 | shuf | shuf.zig: `-e -i -n -o -r -z --random-source` (same order as GNU for the same source) |

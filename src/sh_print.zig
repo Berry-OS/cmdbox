@@ -11,7 +11,7 @@ const Node = P.Node;
 /// A word as bash prints it: array(...) without extra blanks, $'...' as '...'.
 fn putWord(o: *u.Vec(u8), w: []const u8) void {
     if (w.len > 1 and w[0] == '(' and w[w.len - 1] == ')') {
-        var arena = std.heap.ArenaAllocator.init(u.alloc);
+        var arena = u.Arena.init(u.alloc);
         defer arena.deinit();
         o.push('(');
         for (S.splitArrayWords(arena.allocator(), w[1 .. w.len - 1]), 0..) |x, i| {
@@ -28,7 +28,7 @@ fn putWord(o: *u.Vec(u8), w: []const u8) void {
             if (i + 1 < w.len and w[i] == '(' and P.Parser.validName(std.mem.trimEnd(u8, w[0 .. i - 1], "+"))) return putWord(o, w[i..]);
         },
         '$' => if (i + 1 < w.len and w[i + 1] == '\'') {
-            var arena = std.heap.ArenaAllocator.init(u.alloc);
+            var arena = u.Arena.init(u.alloc);
             defer arena.deinit();
             var j = i + 2;
             while (j < w.len and w[j] != '\'') j += if (w[j] == '\\') 2 else 1;

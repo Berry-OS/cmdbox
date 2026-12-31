@@ -1010,8 +1010,6 @@ fn showTree(ctx: *TreeCtx) void {
     }
 }
 
-const LSPCI_USAGE = "Usage: lspci [<switches>]\n\nBasic display modes:\n-mm\t\tProduce machine-readable output (single -m for an obsolete format)\n-t\t\tShow bus tree\n\nDisplay options:\n-v\t\tBe verbose (-vv or -vvv for higher verbosity)\n-k\t\tShow kernel drivers handling each device\n-x\t\tShow hex-dump of the standard part of the config space\n-xxx\t\tShow hex-dump of the whole config space (dangerous; root only)\n-xxxx\t\tShow hex-dump of the 4096-byte extended config space (root only)\n-b\t\tBus-centric view (addresses and IRQ's as seen by the bus)\n-D\t\tAlways show domain numbers\n-P\t\tDisplay bridge path in addition to bus and device number\n-PP\t\tDisplay bus path in addition to bus and device number\n\nResolving of device IDs to names:\n-n\t\tShow numeric IDs\n-nn\t\tShow both textual and numeric IDs (names & numbers)\n-q\t\tQuery the PCI ID database for unknown IDs via DNS\n-qq\t\tAs above, but re-query locally cached entries\n-Q\t\tQuery the PCI ID database for all IDs via DNS\n\nSelection of devices:\n-s [[[[<domain>]:]<bus>]:][<slot>][.[<func>]]\tShow only devices in selected slots\n-d [<vendor>]:[<device>][:<class>]\t\tShow only devices with specified IDs\n\nOther options:\n-i <file>\tUse specified ID database instead of /usr/share/hwdata/pci.ids\n-p <file>\tLook up kernel modules in a given file instead of default modules.pcimap\n-M\t\tEnable `bus mapping' mode (dangerous; root only)\n\nPCI access options:\n-A <method>\tUse the specified PCI access method (see `-A help' for a list)\n-O <par>=<val>\tSet PCI access parameter (see `-O help' for a list)\n-G\t\tEnable PCI access debugging\n-H <mode>\tUse direct hardware access (<mode> = 1 or 2)\n-F <file>\tRead PCI configuration dump from a given file\n";
-
 pub fn lspci(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
         .{ .name = "", .key = 'n' },
@@ -1040,7 +1038,7 @@ pub fn lspci(args: []const []const u8) u8 {
         if (std.mem.eql(u8, x, "--")) break;
         if (std.mem.startsWith(u8, x, "--")) {
             u.err("lspci: invalid option -- '-'\n");
-            u.err(LSPCI_USAGE);
+            u.err(u.helpText("lspci"));
             return 1;
         }
     }
@@ -1051,7 +1049,7 @@ pub fn lspci(args: []const []const u8) u8 {
     var idsel = u.Vec(Sel).init(u.alloc);
     var idfile: ?[]const u8 = null;
     while (p.next() catch {
-        u.err(LSPCI_USAGE);
+        u.err(u.helpText("lspci"));
         return 1;
     }) |it| {
         switch (it.key) {
@@ -1083,7 +1081,7 @@ pub fn lspci(args: []const []const u8) u8 {
     for (devs) |d| if (d.domain != 0) {
         any_dom = true;
     };
-    var arena = std.heap.ArenaAllocator.init(u.alloc);
+    var arena = u.Arena.init(u.alloc);
     defer arena.deinit();
     const a = arena.allocator();
     if (cfg.tree) {
@@ -1293,7 +1291,7 @@ pub fn lsusb(args: []const []const u8) u8 {
             else => {},
         }
     }
-    var arena = std.heap.ArenaAllocator.init(u.alloc);
+    var arena = u.Arena.init(u.alloc);
     defer arena.deinit();
     const a = arena.allocator();
     const cands = [_][]const u8{ "/usr/share/hwdata/usb.ids", "/usr/share/usb.ids", "/var/lib/usbutils/usb.ids", "/usr/share/misc/usb.ids" };

@@ -1,0 +1,16 @@
+Usage: flock [options] FILE|DIRECTORY COMMAND [ARGUMENT...]
+       flock [options] FILE|DIRECTORY -c COMMAND
+       flock [options] FD
+Hold a file lock while a command runs.
+
+  -s, --shared                  get a shared lock
+  -x, --exclusive               get an exclusive lock (default)
+  -u, --unlock                  remove a lock
+  -n, --nonblock                fail rather than wait
+  -w, --timeout=SECS            wait for a limited time
+  -E, --conflict-exit-code=N    exit code after a conflict or timeout (1)
+  -o, --close                   the command does not inherit the lock
+  -c, --command=COMMAND         run a string with the shell
+  -F, --no-fork                 run the command in this process
+      --fcntl                   use fcntl(F_OFD_SETLK)
+      --verbose                 say what happens

@@ -17,51 +17,10 @@ const cfn = @cImport({
     @cInclude("fnmatch.h");
 });
 
-const usage =
-    \\Usage: tar [OPTION...] [FILE]...
-    \\  tar -cf archive.tar foo bar  # create archive.tar from foo and bar
-    \\  tar -tvf archive.tar         # list
-    \\  tar -xf archive.tar          # extract; the compression is recognized
-    \\
-    \\Operation:
-    \\  -c, --create  -t, --list  -x, --extract, --get  -r, --append
-    \\  -u, --update  -d, --diff, --compare  -A, --concatenate  --delete
-    \\Archive:
-    \\  -f, --file=ARCHIVE         "-" is standard input or output
-    \\  -z, --gzip  -j, --bzip2  -J, --xz  --lzma  --zstd
-    \\  -a, --auto-compress        choose the compression by the name
-    \\  -I, --use-compress-program=PROG
-    \\  -b, --blocking-factor=N    N x 512 bytes per record (20)
-    \\  -H, --format=FORMAT        gnu (default), pax (posix), ustar, v7
-    \\  -i, --ignore-zeros         go on after blocks of zeros
-    \\Files:
-    \\  -C, --directory=DIR        change to DIR
-    \\  -T, --files-from=FILE      names from FILE; --null: separated by NUL
-    \\      --exclude=PATTERN  -X, --exclude-from=FILE  --exclude-vcs
-    \\      --exclude-caches  --anchored  --wildcards (members to extract)
-    \\      --strip-components=N   without the first N parts of the names
-    \\      --transform=EXPR, --xform=EXPR   change names by a sed s/// command
-    \\  -h, --dereference  --hard-dereference  --no-recursion
-    \\      --one-file-system  --sort=name|none|inode  -P, --absolute-names
-    \\  -S, --sparse               store holes of files as holes
-    \\Attributes:
-    \\      --owner=NAME[:UID]  --group=NAME[:GID]  --mode=CHANGES
-    \\      --mtime=DATE-OR-FILE  --clamp-mtime  -N, --newer=DATE-OR-FILE
-    \\  -p, --preserve-permissions  --no-same-permissions
-    \\      --same-owner  -o, --no-same-owner  --numeric-owner  -m, --touch
-    \\Extraction:
-    \\  -O, --to-stdout  -k, --keep-old-files  --skip-old-files
-    \\      --keep-newer-files  --overwrite  -U, --unlink-first
-    \\      --keep-directory-symlink  --one-top-level[=DIR]
-    \\Other:
-    \\  -v, --verbose  --totals  --remove-files  --full-time  --utc
-    \\      --index-file=FILE  -W, --verify (no effect)  -w, --interactive
-    \\      --ignore-failed-read
-    \\
-;
-const Mode = enum { none, create, list, extract, append, update, diff, concat, delete };
+const cpmv = @import("cpmv.zig");
+const Mode = enum { none, create, list, extract, append, update, diff, concat, delete, test_label };
 const Format = enum { gnu, pax, ustar, v7 };
-const Exclude = struct { pat: []const u8, anchored: bool = false, wild: bool = true, slash: bool = true };
+const Exclude = struct { pat: []const u8, anchored: bool = false, wild: bool = true, slash: bool = true, icase: bool = false };
 const Name = struct { text: []const u8, dir: usize, found: bool = false, glob: bool = false };
 const Transform = struct { re: regex.Regex, with: []const u8, all: bool, nth: usize, names: bool = true, symlinks: bool = true, hardlinks: bool = true };
 
@@ -82,7 +41,7 @@ const Options = struct {
     sort: enum { none, name, inode } = .none,
     absolute: bool = false,
     sparse: bool = false,
-    caches: bool = false,
+    pax_delete: u.Vec([]const u8) = u.Vec([]const u8).init(u.alloc),
     uid: ?u32 = null,
     gid: ?u32 = null,
     uname: ?[]const u8 = null,
@@ -103,6 +62,11 @@ const Options = struct {
     top_auto: bool = false,
     verbose: usize = 0,
     totals: bool = false,
+    block_numbers: bool = false,
+    label: ?[]const u8 = null,
+    command: ?[]const u8 = null, // --to-command
+    backup: ?@TypeOf(@as(cpmv.Ctx, undefined).backup) = null,
+    suffix: []const u8 = "~",
     remove: bool = false,
     full_time: bool = false,
     ask: bool = false,
@@ -193,13 +157,16 @@ fn quoted(name: []const u8) []const u8 {
 fn byName(name: []const u8) ?[]const u8 {
     const table = [_]struct { []const u8, []const u8 }{
         .{ ".gz", "gzip" },   .{ ".tgz", "gzip" }, .{ ".taz", "gzip" }, .{ ".bz2", "bzip2" }, .{ ".tbz", "bzip2" }, .{ ".tbz2", "bzip2" }, .{ ".tz2", "bzip2" }, .{ ".xz", "xz" }, .{ ".txz", "xz" },
-        .{ ".lzma", "lzma" }, .{ ".tlz", "lzma" }, .{ ".zst", "zstd" }, .{ ".tzst", "zstd" },
+        .{ ".lzma", "lzma" }, .{ ".tlz", "lzma" }, .{ ".zst", "zstd" }, .{ ".tzst", "zstd" }, .{ ".Z", "compress" }, .{ ".taZ", "compress" }, .{ ".lz", "lzip" }, .{ ".lzo", "lzop" },
     };
     for (table) |t| if (std.mem.endsWith(u8, name, t[0])) return t[1];
     return null;
 }
 fn byMagic(d: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, d, "\x1f\x8b")) return "gzip";
+    if (std.mem.startsWith(u8, d, "\x1f\x9d")) return "compress";
+    if (std.mem.startsWith(u8, d, "LZIP")) return "lzip";
+    if (std.mem.startsWith(u8, d, "\x89LZO")) return "lzop";
     if (std.mem.startsWith(u8, d, "BZh")) return "bzip2";
     if (std.mem.startsWith(u8, d, "\xfd7zXZ\x00")) return "xz";
     if (std.mem.startsWith(u8, d, "\x28\xb5\x2f\xfd")) return "zstd";
@@ -226,6 +193,7 @@ fn filter(program: []const u8, decompress: bool, in: i32, out: i32, close: i32) 
     const own = for ([_][]const u8{ "gzip", "bzip2", "xz", "lzma", "zstd" }) |n| {
         if (u.same(program, n)) break true;
     } else false;
+    if (decompress and u.same(program, "compress")) std.process.exit(proc.execSelf(&.{ "gzip", "-dc" }));
     if (own) {
         if (u.same(program, "lzma")) {
             args.items[0] = "xz";
@@ -285,12 +253,12 @@ const Reader = struct {
             r.can_seek = false;
         } else if (r.peek(6).len > 0) {
             if (byMagic(r.peek(6))) |p| if (!(r.peek(512).len == 512 and goodSum(r.peek(512)[0..512])))
-                fatal("Archive is compressed. Use {s} option", .{if (u.same(p, "gzip")) "-z" else if (u.same(p, "bzip2")) "-j" else if (u.same(p, "xz")) "-J" else if (u.same(p, "zstd")) "--zstd" else "--lzma"});
+                fatal("Archive is compressed. Use {s} option", .{if (u.same(p, "gzip")) "-z" else if (u.same(p, "bzip2")) "-j" else if (u.same(p, "xz")) "-J" else if (u.same(p, "zstd")) "--zstd" else if (u.same(p, "compress")) "-Z" else if (u.same(p, "lzip")) "--lzip" else if (u.same(p, "lzop")) "--lzop" else "--lzma"});
         }
         return r;
     }
     fn byName2(p: []const u8) bool {
-        for ([_][]const u8{ "gzip", "bzip2", "xz", "lzma", "zstd" }) |n| if (u.same(p, n)) return true;
+        for ([_][]const u8{ "gzip", "bzip2", "xz", "lzma", "zstd", "compress", "lzip", "lzop" }) |n| if (u.same(p, n)) return true;
         return false;
     }
     fn peek(self: *Reader, n: usize) []const u8 {
@@ -658,9 +626,11 @@ fn records(d: []const u8, into: *std.StringHashMap([]const u8), map: *u.Vec(Hole
 }
 
 // ---------------------------------------------------------------- choosing members
+const FNM_CASEFOLD = 0x10; // a GNU extension, also in musl
 fn fnmatch(e: Exclude, name: []const u8) bool {
     var flags: c_int = cfn.FNM_LEADING_DIR;
     if (!e.slash) flags |= cfn.FNM_PATHNAME;
+    if (e.icase) flags |= FNM_CASEFOLD;
     const p = if (e.wild) u.zstr(e.pat) else literal: {
         var t = u.Vec(u8).init(u.alloc);
         for (e.pat) |ch| {
@@ -705,6 +675,7 @@ fn older(t: datetime.Ts, than: datetime.Ts) bool {
     return t.sec < than.sec or t.sec == than.sec and t.nsec < than.nsec;
 }
 fn select(e: *const Entry) bool {
+    if (o.label) |l| if (e.start == 0 and !(e.kind == 'V' and u.matchPat(l, e.name))) fatal("{s} not labeled to match '{s}'", .{ if (e.kind == 'V') "Volume" else "Archive", l });
     if (names.items.len > 0 and wanted(e.name) == null) return false;
     if (o.newer) |n| if (!e.isDir() and older(e.mtime, n)) return false;
     return !excluded(e.name);
@@ -906,8 +877,13 @@ fn show(e: *const Entry, name: []const u8) void {
     say(line.items);
 }
 fn list(r: *Reader) void {
-    while (next(r)) |e| {
+    const was = u.beginBuffer(); // one write(2) per name otherwise
+    defer u.endBuffer(was);
+    while (true) {
+        const at = r.offset;
+        const e = next(r) orelse break;
         if (select(&e)) {
+            if (o.block_numbers) u.outf("block {d}: ", .{at / 512});
             const name = if (o.show_transformed) strip(transform(e.name, .name)) orelse if (e.isDir()) "/" else "" else e.name;
             if (name.len > 0) show(&e, name);
         }
@@ -979,6 +955,21 @@ fn room(path: []const u8, e: *const Entry) bool {
         .overwrite => if (st.mode & S.IFMT == S.IFREG and e.isFile()) return true,
         else => {},
     }
+    if (o.backup) |how| if (st.mode & S.IFMT != S.IFDIR) {
+        const to = cpmv.backupOf(path, how, o.suffix) orelse return false;
+        const rn = linux.rename(u.zstr(path), u.zstr(to));
+        if (!u.ok(rn)) {
+            fail("{s}: Cannot rename to {s}: {s}", .{ quoted(path), quoted(to), u.strerr(u.errno(rn)) });
+            return false;
+        }
+        if (o.verbose > 0) {
+            const curly = u.utf8Locale();
+            const left = if (curly) "‘" else "'";
+            const right = if (curly) "’" else "'";
+            for ([_][]const u8{ "Renaming ", left, quoted(path), right, " to ", left, quoted(to), right, "\n" }) |x| say(x);
+        }
+        return true;
+    };
     const rc = if (st.mode & S.IFMT == S.IFDIR) linux.rmdir(u.zstr(path)) else linux.unlink(u.zstr(path));
     if (!u.ok(rc)) {
         cannot(path, if (st.mode & S.IFMT == S.IFDIR) "open" else "unlink", if (st.mode & S.IFMT == S.IFDIR) .EXIST else u.errno(rc));
@@ -1070,6 +1061,10 @@ fn extract(r: *Reader) void {
 }
 fn one(r: *Reader, e: *const Entry, path: []const u8) void {
     const z = u.zstr(path);
+    if (o.command) |cmd| {
+        if (e.isFile()) toCommand(r, e, cmd, path) else r.skip(e.padded());
+        return;
+    }
     if (o.stdout) {
         if (e.isFile() or e.kind == '1' and e.stored > 0) {
             u.flush();
@@ -1181,6 +1176,42 @@ fn one(r: *Reader, e: *const Entry, path: []const u8) void {
             attributes(path, e, false);
         },
     }
+}
+/// --to-command: a shell command with the file as its input, and what is known of it in the environment.
+fn toCommand(r: *Reader, e: *const Entry, cmd: []const u8, path: []const u8) void {
+    const m = linux.memfd_create("tar", linux.MFD.CLOEXEC);
+    if (!u.ok(m)) fatal("Cannot make a temporary file", .{});
+    const fd: i32 = @intCast(m);
+    defer _ = linux.close(fd);
+    copyOut(r, e, fd, path, false);
+    _ = u.seek(fd, 0, linux.SEEK.SET);
+    u.flush();
+    const pid = linux.fork();
+    if (!u.ok(pid)) fatal("Cannot fork: {s}", .{u.strerr(u.errno(pid))});
+    if (pid == 0) {
+        _ = linux.dup2(fd, 0);
+        const f = u.allocPrint;
+        const a = u.alloc;
+        const env = [_][]const u8{
+            f(a, "TAR_FILENAME={s}", .{path}) catch "",
+            f(a, "TAR_REALNAME={s}", .{e.name}) catch "",
+            "TAR_FILETYPE=f",
+            f(a, "TAR_MODE=0{o}", .{e.mode}) catch "",
+            f(a, "TAR_SIZE={d}", .{e.size}) catch "",
+            f(a, "TAR_UID={d}", .{e.uid}) catch "",
+            f(a, "TAR_GID={d}", .{e.gid}) catch "",
+            f(a, "TAR_UNAME={s}", .{e.uname}) catch "",
+            f(a, "TAR_GNAME={s}", .{e.gname}) catch "",
+            f(a, "TAR_MTIME={d}", .{e.mtime.sec}) catch "",
+            f(a, "TAR_ARCHIVE={s}", .{o.file.?}) catch "",
+            f(a, "TAR_BLOCKING_FACTOR={d}", .{o.block}) catch "",
+            "TAR_VERSION=1.35",
+        };
+        _ = linux.execve("/bin/sh", u.argvp(&.{ "/bin/sh", "-c", u.zstr(cmd) }), u.envp(&env));
+        linux.exit_group(127);
+    }
+    const rc = proc.wait(pid);
+    if (rc != 0) fail("{d}: Child returned status {d}", .{ pid, rc });
 }
 fn finish() void {
     for (placeholders.items) |*p| {
@@ -1428,6 +1459,7 @@ const Writer = struct {
         self.pad();
     }
     fn record(out: *u.Vec(u8), k: []const u8, v: []const u8) void {
+        for (o.pax_delete.items) |x| if (cfn.fnmatch(u.zstr(x), u.zstr(k), 0) == 0) return;
         const len = k.len + v.len + 3;
         var digits: usize = 1;
         while (std.fmt.count("{d}", .{len + digits}) > digits) digits += 1;
@@ -1620,21 +1652,21 @@ fn add(w: *Writer, path: []const u8, top: bool, dev: u64) void {
     switch (kind) {
         S.IFDIR => {
             e.kind = '5';
+            if (tagged(path)) |x| if (x.how == .all) {
+                if (o.verbose > 0) warn("{s}: contains a {s}{s}; directory not dumped", .{ quoted(full), if (x.cache) "cache directory tag " else "", x.name });
+                return;
+            };
             const known = o.mode == .update and existing.contains(std.mem.trimEnd(u8, e.name, "/"));
             if (o.verbose > 0 and !known) show(&e, full);
             if (!known and !w.header(&e, st, &.{}) or !o.recurse) return;
             if (o.one_fs and !top and st.dev != dev) return;
-            if (o.caches) {
-                const tag = u.File.open(u.joinPath(path, "CACHEDIR.TAG"), .{ .ACCMODE = .RDONLY }, 0);
-                if (tag) |f| {
-                    defer f.close();
-                    var b: [43]u8 = undefined;
-                    if (f.read(&b) == 43 and u.same(&b, "Signature: 8a477f597d28d172789f06886806bc55")) {
-                        warn("{s}: contains a cache directory tag CACHEDIR.TAG; contents not dumped", .{quoted(full)});
-                        add(w, u.joinPath(path, "CACHEDIR.TAG"), false, dev);
-                        return;
-                    }
-                }
+            if (tagged(path)) |x| {
+                const what = if (x.cache) "cache directory tag " else "";
+                if (x.how == .contents) {
+                    if (o.verbose > 0) warn("{s}: contains a {s}{s}; contents not dumped", .{ quoted(full), what, x.name });
+                    add(w, u.joinPath(path, x.name), false, dev);
+                } else if (o.verbose > 0) warn("{s}: contains a {s}{s}; contents not dumped", .{ quoted(full), what, x.name });
+                return;
             }
             var ents = u.Vec(u.DirEnt).init(u.alloc);
             defer u.freeDir(&ents);
@@ -1769,6 +1801,11 @@ fn create() void {
         _ = linux.close(fds[0]);
         if (fd != 1) _ = linux.close(fd);
         w.fd = fds[1];
+    }
+    if (o.label) |l| {
+        const e = Entry{ .kind = 'V', .name = l, .mtime = .{ .sec = u.nowSecs() } };
+        if (o.verbose > 0) show(&e, l);
+        _ = w.header(&e, null, &.{});
     }
     addAll(&w);
     w.finish();
@@ -1965,7 +2002,43 @@ const K = enum(u8) {
     no_overwrite_dir,
     no_auto,
     newer_mtime,
+    icase,
+    no_icase,
+    backups,
+    caches_all,
+    caches_under,
+    tag,
+    tag_all,
+    tag_under,
+    add_file,
+    pax_option,
+    quoting,
+    test_label,
+    lzip,
+    lzop,
+    backup,
+    suffix,
+    command,
+    defaults,
+    usage_,
 };
+const Tag = struct { name: []const u8, how: enum { contents, all, under }, cache: bool = false };
+var tags = u.Vec(Tag).init(u.alloc);
+/// Does the directory hold a file that keeps it, or what is in it, out of the archive?
+fn tagged(path: []const u8) ?Tag {
+    for (tags.items) |x| {
+        const marker = u.joinPath(path, x.name);
+        if (!x.cache) {
+            if (u.stat(marker, true) != null) return x;
+            continue;
+        }
+        const f = u.File.open(marker, .{ .ACCMODE = .RDONLY }, 0) orelse continue;
+        defer f.close();
+        var b: [43]u8 = undefined;
+        if (f.read(&b) == 43 and u.same(&b, "Signature: 8a477f597d28d172789f06886806bc55")) return x;
+    }
+    return null;
+}
 pub fn run(args_in: []const []const u8) u8 {
     // "tar czf x.tgz dir": the letters are options, their values follow in order
     var args = u.Vec([]const u8).init(u.alloc);
@@ -1987,6 +2060,47 @@ pub fn run(args_in: []const []const u8) u8 {
         }
     }.f;
     const opts = [_]g.Opt{
+        .{ .name = "ignore-case", .key = k(.icase) },
+        .{ .name = "no-ignore-case", .key = k(.no_icase) },
+        .{ .name = "exclude-backups", .key = k(.backups) },
+        .{ .name = "exclude-caches-all", .key = k(.caches_all) },
+        .{ .name = "exclude-caches-under", .key = k(.caches_under) },
+        .{ .name = "exclude-tag", .key = k(.tag), .arg = .req },
+        .{ .name = "exclude-tag-all", .key = k(.tag_all), .arg = .req },
+        .{ .name = "exclude-tag-under", .key = k(.tag_under), .arg = .req },
+        .{ .name = "add-file", .key = k(.add_file), .arg = .req },
+        .{ .name = "pax-option", .key = k(.pax_option), .arg = .req },
+        .{ .name = "quoting-style", .key = k(.quoting), .arg = .req },
+        .{ .name = "restrict", .key = k(.nothing) },
+        .{ .name = "verbatim-files-from", .key = k(.nothing) },
+        .{ .name = "no-verbatim-files-from", .key = k(.nothing) },
+        .{ .name = "unquote", .key = k(.nothing) },
+        .{ .name = "no-unquote", .key = k(.nothing) },
+        .{ .name = "check-links", .key = k(.nothing) },
+        .{ .name = "block-number", .key = k(.nothing) },
+        .{ .name = "show-omitted-dirs", .key = k(.nothing) },
+        .{ .name = "ignore-command-error", .key = k(.nothing) },
+        .{ .name = "no-ignore-command-error", .key = k(.nothing) },
+        .{ .name = "xattrs-include", .key = k(.nothing_arg), .arg = .req },
+        .{ .name = "xattrs-exclude", .key = k(.nothing_arg), .arg = .req },
+        .{ .name = "hole-detection", .key = k(.nothing_arg), .arg = .req },
+        .{ .name = "sparse-version", .key = k(.nothing_arg), .arg = .req },
+        .{ .name = "checkpoint-action", .key = k(.nothing_arg), .arg = .req },
+        .{ .name = "no-quote-chars", .key = k(.nothing_arg), .arg = .req },
+        .{ .key = 'l' },
+        .{ .key = 'R' },
+        .{ .name = "label", .key = 'V', .arg = .req },
+        .{ .name = "test-label", .key = k(.test_label) },
+        .{ .name = "compress", .key = 'Z' },
+        .{ .name = "uncompress", .key = 'Z' },
+        .{ .name = "lzip", .key = k(.lzip) },
+        .{ .name = "lzop", .key = k(.lzop) },
+        .{ .name = "starting-file", .key = 'K', .arg = .req },
+        .{ .name = "backup", .key = k(.backup), .arg = .opt },
+        .{ .name = "suffix", .key = k(.suffix), .arg = .req },
+        .{ .name = "to-command", .key = k(.command), .arg = .req },
+        .{ .name = "show-defaults", .key = k(.defaults) },
+        .{ .name = "usage", .key = k(.usage_) },
         .{ .name = "create", .key = 'c' },
         .{ .name = "list", .key = 't' },
         .{ .name = "extract", .key = 'x' },
@@ -2111,7 +2225,7 @@ pub fn run(args_in: []const []const u8) u8 {
         for (p.operands.items[done..]) |n| names.push(.{ .text = n, .dir = dirs.items.len, .glob = o.wild });
         done = p.operands.items.len;
         const it = item orelse break;
-        if (g.common("tar", it.key, usage)) |rc| return rc;
+        if (g.commonText("tar", it.key)) |rc| return rc;
         const v = it.val orelse "";
         switch (it.key) {
             'c' => if (!setMode(.create)) return 2,
@@ -2124,6 +2238,9 @@ pub fn run(args_in: []const []const u8) u8 {
             'f' => o.file = v,
             'z' => o.program = "gzip",
             'j' => o.program = "bzip2",
+            'Z' => o.program = "compress",
+            'V' => o.label = v,
+            'K' => names.push(.{ .text = v, .dir = dirs.items.len }),
             'J' => o.program = "xz",
             'a' => o.auto = true,
             'I' => o.program = v,
@@ -2180,11 +2297,32 @@ pub fn run(args_in: []const []const u8) u8 {
             'U' => o.old = .first,
             'v' => o.verbose += 1,
             'w' => o.ask = true,
-            'W', 'B', 's', 'n' => {},
+            'R' => o.block_numbers = true,
+            'W', 'B', 's', 'n', 'l' => {},
             else => switch (@as(K, @enumFromInt(it.key))) {
                 .delete => if (!setMode(.delete)) return 2,
                 .lzma => o.program = "lzma",
                 .zstd => o.program = "zstd",
+                .lzip => o.program = "lzip",
+                .lzop => o.program = "lzop",
+                .test_label => if (!setMode(.test_label)) return 2,
+                .command => o.command = v,
+                .suffix => {
+                    o.suffix = v;
+                    if (o.backup == null) o.backup = .existing;
+                },
+                .backup => {
+                    const how = if (v.len > 0) v else u.getEnv("VERSION_CONTROL") orelse "existing";
+                    o.backup = if (u.same(how, "none") or u.same(how, "off")) null else if (u.same(how, "t") or u.same(how, "numbered")) .numbered else if (u.same(how, "simple") or u.same(how, "never")) .simple else if (u.same(how, "nil") or u.same(how, "existing")) .existing else return hint("invalid argument '{s}' for 'backup type'", .{how});
+                },
+                .defaults => {
+                    u.out("--format=gnu -f- -b20 --quoting-style=escape --rmt-command=/usr/sbin/rmt --rsh-command=/usr/bin/ssh\n");
+                    return 0;
+                },
+                .usage_ => {
+                    u.out(u.helpText("tar"));
+                    return 0;
+                },
                 .null_ => nuls = true,
                 .exclude => {
                     var e = template;
@@ -2192,7 +2330,21 @@ pub fn run(args_in: []const []const u8) u8 {
                     excludes.push(e);
                 },
                 .vcs => for ([_][]const u8{ "CVS", ".cvsignore", "RCS", "SCCS", ".git", ".gitignore", ".gitmodules", ".gitattributes", ".svn", ".arch-ids", "{arch}", "=RELEASE-ID", "=meta-update", "=update", ".bzr", ".bzrignore", ".bzrtags", ".hg", ".hgignore", ".hgtags", "_darcs" }) |n| excludes.push(.{ .pat = n, .wild = false }),
-                .caches => o.caches = true,
+                .caches => tags.push(.{ .name = "CACHEDIR.TAG", .how = .contents, .cache = true }),
+                .caches_all => tags.push(.{ .name = "CACHEDIR.TAG", .how = .all, .cache = true }),
+                .caches_under => tags.push(.{ .name = "CACHEDIR.TAG", .how = .under, .cache = true }),
+                .tag => tags.push(.{ .name = v, .how = .contents }),
+                .tag_all => tags.push(.{ .name = v, .how = .all }),
+                .tag_under => tags.push(.{ .name = v, .how = .under }),
+                .backups => for ([_][]const u8{ ".#*", "*~", "#*#" }) |n| excludes.push(.{ .pat = n }),
+                .icase => template.icase = true,
+                .no_icase => template.icase = false,
+                .add_file => names.push(.{ .text = v, .dir = dirs.items.len, .glob = o.wild }),
+                .pax_option => {
+                    var it2 = std.mem.splitScalar(u8, v, ',');
+                    while (it2.next()) |x| if (std.mem.startsWith(u8, x, "delete=")) o.pax_delete.push(x[7..]) else if (!u.same(x, "exthdr.name=%d/PaxHeaders/%f")) return hint("--pax-option: '{s}' is not supported", .{x});
+                },
+                .quoting => if (!u.same(v, "escape")) return hint("--quoting-style: '{s}' is not supported", .{v}),
                 .anchored => template.anchored = true,
                 .no_anchored => template.anchored = false,
                 .wildcards => {
@@ -2270,9 +2422,19 @@ pub fn run(args_in: []const []const u8) u8 {
         .append, .update, .concat, .delete => change(),
         else => {
             var r = Reader.open(o.file.?);
-            if (o.mode != .list) {
+            if (o.mode != .list and o.mode != .test_label) {
                 cd(&at, dirs.items.len);
                 if (o.top) |t| parents(u.allocPrint(u.alloc, "{s}/", .{t}) catch return 2);
+            }
+            if (o.mode == .test_label) {
+                const e = next(&r);
+                const l: ?[]const u8 = if (e) |x| (if (x.kind == 'V') x.name else null) else null;
+                if (names.items.len == 0) {
+                    if (l) |t| u.outf("{s}\n", .{t});
+                    return status;
+                }
+                for (names.items) |n| if (l != null and (u.same(n.text, l.?) or n.glob and u.matchPat(n.text, l.?))) return 0;
+                return 1;
             }
             if (o.null_names and names.items.len == 0) {} else if (o.mode == .list) list(&r) else if (o.mode == .diff) compare(&r) else extract(&r);
             r.close();

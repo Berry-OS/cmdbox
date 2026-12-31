@@ -2739,69 +2739,6 @@ var output: Out = .{};
 fn deliver(_: *const Cb, it: Item) E!void {
     return output.print(it.v);
 }
-const usage_text =
-    \\jq - commandline JSON processor [version 1.8.1 compatible (cmdbox)]
-    \\
-    \\Usage:       jq [options] <jq filter> [file...]
-    \\       jq [options] --args <jq filter> [strings...]
-    \\       jq [options] --jsonargs <jq filter> [JSON_TEXTS...]
-    \\
-    \\jq is a tool for processing JSON inputs, applying the given filter to
-    \\its JSON text inputs and producing the filter's results as JSON on
-    \\standard output.
-    \\
-    \\The simplest filter is ., which copies jq's input to its output
-    \\unmodified except for formatting.
-    \\
-    \\Example:
-    \\
-    \\       $ echo '{"foo": 0}' | jq .
-    \\       {
-    \\         "foo": 0
-    \\       }
-    \\
-    \\Command options:
-    \\  -n, --null-input          use `null` as the single input value;
-    \\  -R, --raw-input           read each line as string instead of JSON;
-    \\  -s, --slurp               read all inputs into an array and use it as
-    \\                            the single input value;
-    \\  -c, --compact-output      compact instead of pretty-printed output;
-    \\  -r, --raw-output          output strings without escapes and quotes;
-    \\      --raw-output0         implies -r and output NUL after each output;
-    \\  -j, --join-output         implies -r and output without newline after
-    \\                            each output;
-    \\  -a, --ascii-output        output strings by only ASCII characters
-    \\                            using escape sequences;
-    \\  -S, --sort-keys           sort keys of each object on output;
-    \\  -C, --color-output        colorize JSON output;
-    \\  -M, --monochrome-output   disable colored output;
-    \\      --tab                 use tabs for indentation;
-    \\      --indent n            use n spaces for indentation (max 7 spaces);
-    \\      --unbuffered          flush output stream after each output;
-    \\      --stream              parse the input value in streaming fashion;
-    \\      --stream-errors       implies --stream and report parse error as
-    \\                            an array;
-    \\      --seq                 parse input/output as application/json-seq;
-    \\  -f, --from-file           load the filter from a file;
-    \\  -L, --library-path dir    search modules from the directory;
-    \\      --arg name value      set $name to the string value;
-    \\      --argjson name value  set $name to the JSON value;
-    \\      --slurpfile name file set $name to an array of JSON values read
-    \\                            from the file;
-    \\      --rawfile name file   set $name to string contents of file;
-    \\      --args                consume remaining arguments as positional
-    \\                            string values;
-    \\      --jsonargs            consume remaining arguments as positional
-    \\                            JSON values;
-    \\  -e, --exit-status         set exit status code based on the output;
-    \\  -V, --version             show the version;
-    \\  -h, --help                show the help;
-    \\  --                        terminates argument processing;
-    \\
-    \\Named arguments are also available as $ARGS.named[], while
-    \\positional arguments are available as $ARGS.positional[].
-    \\
-;
 fn bad(comptime fmt: []const u8, args: anytype) u8 {
     u.errf("jq: " ++ fmt ++ "\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.org\n", args);
     return 2;
@@ -2908,7 +2845,7 @@ pub fn run(args: []const []const u8) u8 {
                     break;
                 },
                 'h' => {
-                    u.out(usage_text);
+                    u.out(u.helpText("jq"));
                     return 0;
                 },
                 'V' => {
@@ -2979,7 +2916,7 @@ pub fn run(args: []const []const u8) u8 {
                 } });
             }
         } else if (same(o, "args")) rest = .strings else if (same(o, "jsonargs")) rest = .json else if (same(o, "help")) {
-            u.out(usage_text);
+            u.out(u.helpText("jq"));
             return 0;
         } else if (same(o, "version")) {
             u.out("jq-1.8.1\n");
@@ -2993,7 +2930,8 @@ pub fn run(args: []const []const u8) u8 {
     input.parser.seq = output.seq;
     if (program == null) {
         if (from_file or u.isTty(0) and u.isTty(1)) {
-            u.err(usage_text[0 .. std.mem.indexOf(u8, usage_text, "Command options").? - 1]);
+            const usage = u.helpText("jq");
+            u.err(usage[0 .. (std.mem.indexOf(u8, usage, "Command options") orelse 1) - 1]);
             return 2;
         }
         program = ".";

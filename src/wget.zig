@@ -367,7 +367,25 @@ pub fn run(args: []const []const u8) u8 {
             options = false;
             continue;
         }
+        if (options and (same(arg, "--version") or same(arg, "-V"))) {
+            u.out("GNU Wget 1.25.0 compatible (cmdbox)\n");
+            return 0;
+        }
+        if (options and (same(arg, "--help") or same(arg, "-h"))) {
+            u.out(u.helpText("wget"));
+            return 0;
+        }
         if (options and std.mem.startsWith(u8, arg, "--")) {
+            // no effect: there is no cache of names, no HSTS, no cookie jar, no .wgetrc, no recursion
+            if (for ([_][]const u8{ "--show-progress", "--no-dns-cache", "--no-hsts", "--no-config", "--no-cookies", "--no-netrc", "--no-iri", "--no-directories", "--no-host-directories", "--no-parent", "--auth-no-challenge", "--retry-connrefused", "--retry-on-host-error", "--no-http-keep-alive", "--no-passive-ftp", "--no-glob", "--random-wait", "--no-if-modified-since" }) |x| {
+                if (same(arg, x)) break true;
+            } else for ([_][]const u8{ "--progress=", "--waitretry=", "--wait=", "--dns-timeout=", "--prefer-family=", "--secure-protocol=", "--compression=none", "--hsts-file=" }) |x| {
+                if (std.mem.startsWith(u8, arg, x)) break true;
+            } else false) continue;
+            if (same(arg, "--no-cache")) {
+                headers_list.push("Cache-Control: no-cache");
+                continue;
+            }
             if (same(arg, "--quiet")) {
                 opts.quiet = true;
                 continue;
@@ -469,7 +487,7 @@ pub fn run(args: []const []const u8) u8 {
                 'n' => {
                     if (k + 1 == arg.len) return bad(arg);
                     k += 1;
-                    if (arg[k] == 'v') opts.verbose = false else if (arg[k] == 'c') opts.no_clobber = true else return bad(arg);
+                    if (arg[k] == 'v') opts.verbose = false else if (arg[k] == 'c') opts.no_clobber = true else if (arg[k] == 'd' or arg[k] == 'H' or arg[k] == 'p') {} else return bad(arg);
                 },
                 'O', 'P', 'U', 'T', 't', 'o', 'a', 'i' => |flag| {
                     const value = if (k + 1 < arg.len) arg[k + 1 ..] else blk: {

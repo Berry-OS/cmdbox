@@ -16,7 +16,7 @@ def run(program, script, links, prefix='', extra={}):
     try:
         env = {'PATH': f'{links}:/usr/bin:/usr/sbin', 'HOME': d, 'LC_ALL': 'C.UTF-8', 'TERM': 'xterm', **extra}
         try:
-            r = subprocess.run(['zsh', '-f', '-c', prefix + script], executable=program, capture_output=True,
+            r = subprocess.run(['zsh', '-f', '-c', prefix + script], executable=program, capture_output=True, start_new_session=True,
                                timeout=15, input=b'l1\nl2\n', cwd=d, env=env)
         except subprocess.TimeoutExpired:
             return ['TIMEOUT', None, '']

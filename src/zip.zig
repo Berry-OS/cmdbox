@@ -459,9 +459,15 @@ const UOpts = struct {
     quiet: u8 = 0,
     overwrite: bool = false,
     never: bool = false,
+    update: bool = false,
+    freshen: bool = false,
     junk: bool = false,
     no_times: bool = false,
     names_only: bool = false,
+    text: u8 = 0, // -a: line ends of text files, -aa: of all files
+    lower: u8 = 0,
+    comment: bool = false,
+    with_names: bool = false,
     dir: []const u8 = "",
     charset: cs.Charset = .auto,
 };
@@ -478,7 +484,40 @@ fn memEmit(s: MemSink, data: []const u8) bool {
     return true;
 }
 
-fn selected(name: []const u8, inc: []const []const u8, exc: []const []const u8) bool {
+fn lowered(list: []const []const u8) []const []const u8 {
+    var out = u.Vec([]const u8).init(u.alloc);
+    for (list) |x| out.push(std.ascii.allocLowerString(u.alloc, x) catch x);
+    return out.items;
+}
+/// Unpack into a file; with -a as text of this system.
+fn unpackTo(z: *Zip, e: *Entry, o: *const UOpts, fd: i32) Fail {
+    if (o.text == 0 or o.text == 1 and e.int_attr & 1 == 0) return inflateEntry(z, e, FdSink{ .fd = fd }, fdEmit);
+    const m = linux.memfd_create("unzip", 0);
+    if (!u.ok(m)) return .write;
+    const whole = u.File{ .fd = @intCast(m) };
+    defer whole.close();
+    const f = inflateEntry(z, e, FdSink{ .fd = whole.fd }, fdEmit);
+    if (f != .ok) return f;
+    _ = u.seek(whole.fd, 0, std.posix.SEEK.SET);
+    const t = converted(whole, false) orelse return .write;
+    defer t.close();
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = t.read(&buf);
+        if (n == 0) return .ok;
+        if (!(u.File{ .fd = fd }).write(buf[0..n])) return .write;
+    }
+}
+var any_case = false; // unzip -C
+fn selected(name_in: []const u8, inc_in: []const []const u8, exc_in: []const []const u8) bool {
+    var name = name_in;
+    var inc = inc_in;
+    var exc = exc_in;
+    if (any_case) {
+        name = std.ascii.allocLowerString(u.alloc, name) catch return false;
+        inc = lowered(inc);
+        exc = lowered(exc);
+    }
     var ok = inc.len == 0;
     for (inc) |p| if (std.mem.eql(u8, p, name) or u.matchPat(p, name)) {
         ok = true;
@@ -517,7 +556,168 @@ fn unzipUsage() u8 {
     return 10;
 }
 
+const version_text = "UnZip 6.00 compatible (cmdbox unzip): Zip64, split archives, ZipCrypto and AES, methods store, deflate, bzip2, LZMA and zstd\n";
+
+/// zipinfo: one line for each entry, in the short (-s), medium (-m) or long (-l) form of Info-ZIP.
+pub fn zipinfo(args: []const []const u8) u8 {
+    var form: u8 = 's';
+    var head: ?bool = null;
+    var tail: ?bool = null;
+    var decimal = false;
+    var comment = false;
+    var in_exc = false;
+    var file: ?[]const u8 = null;
+    var inc = u.Vec([]const u8).init(u.alloc);
+    var exc = u.Vec([]const u8).init(u.alloc);
+    for (args) |a| {
+        if (a.len > 1 and a[0] == '-') {
+            for (a[1..]) |ch| switch (ch) {
+                '1', '2', 's', 'm', 'l' => form = ch,
+                'v' => form = 'l',
+                'h' => head = true,
+                't' => tail = true,
+                'T' => decimal = true,
+                'z' => comment = true,
+                'x' => in_exc = true,
+                'C', 'M', 'q', 'U' => {},
+                else => {
+                    u.err("Usage: zipinfo [-12smlvhtTz] FILE[.zip] [PATTERN...] [-x PATTERN...]\n");
+                    return 10;
+                },
+            };
+        } else if (file == null) file = a else if (in_exc) exc.push(a) else inc.push(a);
+    }
+    const name = file orelse {
+        u.err("Usage: zipinfo [-12smlvhtTz] FILE[.zip] [PATTERN...] [-x PATTERN...]\n");
+        return 10;
+    };
+    const path = if (u.stat(name, true) != null) name else u.allocPrint(u.alloc, "{s}.zip", .{name}) catch return 4;
+    const z = openZip(path, (UOpts{}).charset) catch {
+        u.errf("zipinfo:  cannot find or open {s}, {s}.zip.\n", .{ name, name });
+        return 9;
+    };
+    // the head and the tail alone if they are asked for, no head and tail around chosen entries
+    const only = (head != null or tail != null) and form == 's';
+    const frame = inc.items.len == 0 and !only and form != '1' and form != '2';
+    if (head orelse frame) u.outf("Archive:  {s}\nZip file size: {d} bytes, number of entries: {d}\n", .{ path, z.size, z.entries.items.len });
+    if (comment and z.comment.len > 0) u.outf("{s}\n", .{z.comment});
+    var n: usize = 0;
+    var plain: u64 = 0;
+    var stored: u64 = 0;
+    for (z.entries.items) |*e| {
+        if (!selected(e.name, inc.items, exc.items)) continue;
+        n += 1;
+        plain += e.usize;
+        stored += e.csize;
+        if (only) continue;
+        if (form == '1' or form == '2') {
+            u.outf("{s}\n", .{e.name});
+            continue;
+        }
+        var perm = "?---------".*;
+        const mode = e.unixMode();
+        if (mode != 0) {
+            perm[0] = switch (mode & linux.S.IFMT) {
+                linux.S.IFDIR => 'd',
+                linux.S.IFLNK => 'l',
+                linux.S.IFREG => '-',
+                else => '?',
+            };
+            for (perm[1..], 0..) |*ch, i| if (mode >> @intCast(8 - i) & 1 != 0) {
+                ch.* = "rwx"[i % 3];
+            };
+        } else {
+            perm = "-rw----   ".*;
+            if (e.is_dir) perm[0] = 'd';
+            if (e.ext_attr & 1 != 0) perm[2] = '-';
+            if (e.ext_attr & 0x20 != 0) perm[4] = 'a';
+        }
+        const os = switch (e.made_by >> 8) {
+            0 => "fat",
+            3 => "unx",
+            10 => "ntf",
+            19 => "osx",
+            else => "???",
+        };
+        const text: u8 = if (e.int_attr & 1 != 0) 't' else 'b';
+        const more: u8 = if (e.flags & 8 != 0) (if (e.extra.len > 0) 'X' else 'l') else if (e.extra.len > 0) 'x' else '-';
+        var method: [4]u8 = switch (e.method) {
+            0 => "stor".*,
+            8 => "defN".*,
+            9 => "d64N".*,
+            12 => "bzp2".*,
+            14 => "lzma".*,
+            else => "u000".*,
+        };
+        if (e.method == 8) method[3] = "NXFS"[e.flags >> 1 & 3];
+        if (method[0] == 'u') _ = u.bufPrint(method[1..], "{d:0>3}", .{@min(e.method, 999)}) catch {};
+        u.outf("{s}  {d}.{d} {s} {d:>8} {c}{c}", .{ perm, (e.made_by & 0xff) / 10, (e.made_by & 0xff) % 10, os, e.usize, if (e.flags & 1 != 0) std.ascii.toUpper(text) else text, more });
+        const saved: f64 = if (e.usize == 0) 0 else 100 - @as(f64, @floatFromInt(e.csize)) * 100 / @as(f64, @floatFromInt(e.usize));
+        if (form == 'm') u.outf(" {d:>2.0}%", .{saved});
+        if (form == 'l') u.outf(" {d:>8}", .{e.csize});
+        const y = 1980 + (e.dos_date >> 9);
+        const mon: usize = @min(@max(e.dos_date >> 5 & 15, 1), 12);
+        const day = e.dos_date & 31;
+        const t = .{ e.dos_time >> 11, e.dos_time >> 5 & 63, (e.dos_time & 31) * 2 };
+        if (decimal) u.outf(" {s} {d}{d:0>2}{d:0>2}.{d:0>2}{d:0>2}{d:0>2} {s}\n", .{ method, y, mon, day } ++ t ++ .{e.name}) else u.outf(" {s} {d:0>2}-{s}-{d:0>2} {d:0>2}:{d:0>2} {s}\n", .{ method, y % 100, "JanFebMarAprMayJunJulAugSepOctNovDec"[(mon - 1) * 3 ..][0..3], day, t[0], t[1], e.name });
+    }
+    if (n == 0 and inc.items.len > 0) {
+        u.errf("caution: filename not matched:  {s}\n", .{inc.items[0]});
+        return 11;
+    }
+    if (tail orelse frame) {
+        const saved: f64 = if (plain == 0) 0 else 100 - @as(f64, @floatFromInt(stored)) * 100 / @as(f64, @floatFromInt(plain));
+        u.outf("{d} file{s}, {d} bytes uncompressed, {d} bytes compressed:  {d:.1}%\n", .{ n, if (n == 1) "" else "s", plain, stored, saved });
+    }
+    return 0;
+}
+
+/// funzip: the first entry of an archive, or a gzip file, to the standard output.
+pub fn funzip(args: []const []const u8) u8 {
+    var path: ?[]const u8 = null;
+    for (args) |a| if (a.len > 1 and a[0] == '-') {
+        password = a[1..];
+        password_given = true;
+    } else {
+        path = a;
+    };
+    var fd: i32 = 0;
+    if (path) |p| fd = (u.File.open(p, .{ .ACCMODE = .RDONLY }, 0) orelse {
+        u.errf("funzip error: cannot open input file {s}\n", .{p});
+        return 2;
+    }).fd;
+    // openZip needs a file it can seek in
+    const m = linux.memfd_create("funzip", 0);
+    if (!u.ok(m)) return 4;
+    const copy = u.File{ .fd = @intCast(m) };
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = (u.File{ .fd = fd }).read(&buf);
+        if (n == 0) break;
+        if (!copy.write(buf[0..n])) return 4;
+    }
+    const name = u.allocPrint(u.alloc, "/proc/self/fd/{d}", .{copy.fd}) catch return 4;
+    var magic: [2]u8 = undefined;
+    if (au.preadAll(copy.fd, &magic, 0) and magic[0] == 0x1f and magic[1] == 0x8b) return @import("gzip.zig").gzip(&.{ "-dcf", name });
+    const z = openZip(name, (UOpts{}).charset) catch {
+        u.err("funzip error: input not a zip or gzip file\n");
+        return 3;
+    };
+    if (z.entries.items.len == 0) return 3;
+    const f = inflateEntry(&z, &z.entries.items[0], FdSink{ .fd = 1 }, fdEmit);
+    if (f != .ok) {
+        u.errf("funzip error: {s}\n", .{failMsg(f)});
+        return 2;
+    }
+    if (z.entries.items.len > 1) u.err("funzip warning: zipfile has more than one entry--rest ignored\n");
+    return 0;
+}
+
 pub fn unzip(args: []const []const u8) u8 {
+    if (args.len == 1 and (std.mem.eql(u8, args[0], "-v") or std.mem.eql(u8, args[0], "--version"))) {
+        u.out(version_text);
+        return 0;
+    }
     var o = UOpts{};
     var zipfile: ?[]const u8 = null;
     var inc = u.Vec([]const u8).init(u.alloc);
@@ -545,18 +745,35 @@ pub fn unzip(args: []const []const u8) u8 {
                     'l' => o.list = true,
                     'v' => o.verbose = true,
                     't' => o.test_only = true,
-                    'p', 'c' => o.pipe = true,
+                    'p' => o.pipe = true,
+                    'c' => {
+                        o.pipe = true;
+                        o.with_names = true;
+                    },
+                    'a' => o.text += 1,
+                    'L' => o.lower += 1,
+                    'C' => any_case = true,
+                    'z' => o.comment = true,
                     'q' => o.quiet += 1,
                     'o' => o.overwrite = true,
                     'n' => o.never = true,
                     'j' => o.junk = true,
                     'D' => o.no_times = true,
-                    'a', 'b', 'L', 'U', 'X', 'K', 'M', 'C', 'S', 'V', 'T', 'W', 'u', 'f' => {},
+                    'u' => o.update = true,
+                    'f' => o.freshen = true,
+                    'b' => o.text = 0,
+                    'U', 'X', 'K', 'M', 'S', 'V', 'T', 'W' => {},
                     'Z' => {
                         if (k + 1 < a.len and a[k + 1] == '1') {
                             o.names_only = true;
                             k += 1;
-                        } else o.list = true;
+                        } else {
+                            // the rest is for zipinfo
+                            var left = u.Vec([]const u8).init(u.alloc);
+                            if (k + 1 < a.len) left.push(u.allocPrint(u.alloc, "-{s}", .{a[k + 1 ..]}) catch return 4);
+                            left.pushSlice(args[i + 1 ..]);
+                            return zipinfo(left.items);
+                        }
                     },
                     'x' => {
                         in_exc = true;
@@ -617,12 +834,18 @@ pub fn unzip(args: []const []const u8) u8 {
         };
         return if (any or inc.items.len == 0) 0 else 11;
     }
+    if (o.comment) {
+        if (o.quiet == 0) u.outf("Archive:  {s}\n", .{path});
+        if (z.comment.len > 0) u.outf("{s}\n", .{z.comment});
+        return 0;
+    }
     if (o.list or o.verbose) return listZip(&z, path, &o, inc.items, exc.items);
     return extractZip(&z, path, &o, inc.items, exc.items);
 }
 
 fn listZip(z: *Zip, path: []const u8, o: *const UOpts, inc: []const []const u8, exc: []const []const u8) u8 {
     if (o.quiet < 2) u.outf("Archive:  {s}\n", .{path});
+    if (o.quiet == 0 and z.comment.len > 0) u.outf("{s}\n", .{z.comment});
     if (o.verbose) {
         u.out(" Length   Method    Size  Cmpr    Date    Time   CRC-32   Name\n--------  ------  ------- ---- ---------- ----- --------  ----\n");
     } else u.out("  Length      Date    Time    Name\n---------  ---------- -----   ----\n");
@@ -658,7 +881,10 @@ fn listZip(z: *Zip, path: []const u8, o: *const UOpts, inc: []const []const u8, 
 }
 
 fn extractZip(z: *Zip, path: []const u8, o: *const UOpts, inc: []const []const u8, exc: []const []const u8) u8 {
-    if (o.quiet == 0 and !o.pipe) u.outf("Archive:  {s}\n", .{path});
+    if (o.quiet == 0 and (!o.pipe or o.with_names)) {
+        u.outf("Archive:  {s}\n", .{path});
+        if (z.comment.len > 0) u.outf("{s}\n", .{z.comment});
+    }
     var rc: u8 = 0;
     var matched: usize = 0;
     var errors: usize = 0;
@@ -670,7 +896,10 @@ fn extractZip(z: *Zip, path: []const u8, o: *const UOpts, inc: []const []const u
         matched += 1;
         if (o.pipe) {
             if (e.is_dir) continue;
-            const f = inflateEntry(z, e, FdSink{ .fd = 1 }, fdEmit);
+            if (o.with_names and o.quiet == 0) u.outf("{s}: {s: <22}  \n", .{ if (e.method == 0) " extracting" else "  inflating", e.name });
+            u.flush();
+            const f = unpackTo(z, e, o, 1);
+            if (o.with_names and o.quiet == 0) u.out("\n");
             if (f != .ok) {
                 u.errf("unzip: {s}: {s}\n", .{ e.name, failMsg(f) });
                 rc = 2;
@@ -696,6 +925,7 @@ fn extractZip(z: *Zip, path: []const u8, o: *const UOpts, inc: []const []const u
             std.mem.replaceScalar(u8, tmp, '\\', '/');
             raw = tmp;
         }
+        if (o.lower > 1 or o.lower == 1 and e.made_by >> 8 == 0) raw = std.ascii.allocLowerString(u.alloc, raw) catch raw;
         const rel = au.safePath(raw, o.junk and !e.is_dir) orelse {
             if (e.is_dir and (raw.len == 0 or o.junk)) continue;
             u.errf("unzip: skipping unsafe path: {s}\n", .{e.name});
@@ -720,9 +950,11 @@ fn extractZip(z: *Zip, path: []const u8, o: *const UOpts, inc: []const []const u
         }
         if (u.stat(dest, false) != null) {
             if (o.never) continue;
+            // -u, -f: only what is newer in the archive (its times count two seconds)
+            if ((o.update or o.freshen) and u.stat(dest, true).?.mtime + 1 >= e.mtime) continue;
             if (!o.overwrite and !au.confirmOverwrite(dest)) continue;
             _ = linux.unlink(u.zstr(dest));
-        }
+        } else if (o.freshen) continue;
         if (e.isSymlink()) {
             var tgt = u.Vec(u8).init(u.alloc);
             const f = inflateEntry(z, e, MemSink{ .v = &tgt }, memEmit);
@@ -742,7 +974,7 @@ fn extractZip(z: *Zip, path: []const u8, o: *const UOpts, inc: []const []const u
             rc = 1;
             continue;
         };
-        const f = inflateEntry(z, e, FdSink{ .fd = out.fd }, fdEmit);
+        const f = unpackTo(z, e, o, out.fd);
         out.close();
         if (f != .ok) {
             u.errf("unzip: {s}: {s}\n", .{ rel, failMsg(f) });
@@ -896,24 +1128,36 @@ const ZOpts = struct {
     store_links: bool = false,
     no_dirs: bool = false,
     update: bool = false,
+    no_extra: bool = false,
     freshen: bool = false,
     move: bool = false,
     delete: bool = false,
     charset: cs.Charset = .utf8,
     pw: ?[]const u8 = null,
     aes: u8 = 0, // 0 = ZipCrypto, 1 = AES-128, 3 = AES-256 (WinZip AE-2)
+    patterns: bool = false, // -R
+    lines: enum { as_is, to_crlf, from_crlf } = .as_is,
+    stored: ?[]const u8 = null, // -n: suffixes of what is not compressed
+    since: ?i64 = null,
+    before: ?i64 = null,
+    sync: bool = false,
+    test_it: bool = false,
+    latest: bool = false,
+    ask_comment: bool = false,
+    ask_comments: bool = false,
+    only_list: bool = false,
+    fix: u8 = 0,
+    adjust: bool = false,
+    junk_prefix: bool = false,
+    verbose: bool = false,
+    say: i32 = 1,
+    to: ?[]const u8 = null,
     inc: u.Vec([]const u8),
     exc: u.Vec([]const u8),
 };
 
 fn zipUsage() u8 {
-    u.err("Usage: zip [-rjqyXDumd0-9e] [-P PASSWORD] [--aes256|--aes128] [-x PATTERN...] [-i PATTERN...] [--charset NAME] [-@] ZIPFILE [FILE...]\n" ++
-        "  -P PASSWORD / -e  encrypt (ZipCrypto; --aes256/--aes128 select WinZip AES instead)\n" ++
-        "  -r recurse into directories   -j junk directory names   -0..-9 compression level\n" ++
-        "  -y store symlinks as links    -D no directory entries   -u update   -f freshen\n" ++
-        "  -d delete entries             -m move files into archive  -q quiet\n" ++
-        "  --charset NAME  (alias -UN=NAME)  encoding of stored names: utf-8 (default),\n" ++
-        "                  cp932/sjis, cp437, latin1   (non-UTF-8 names also get a Unicode Path field)\n");
+    u.err(u.helpText("zip"));
     return 16;
 }
 
@@ -959,7 +1203,7 @@ fn copyRaw(src: i32, off: u64, len: u64, out: *CountSink) bool {
     return true;
 }
 
-const AddResult = struct { ok: bool, stored: bool = false, pct: i64 = 0 };
+const AddResult = struct { ok: bool, stored: bool = false, pct: i64 = 0, in: u64 = 0, out: u64 = 0 };
 
 fn withAesExtra(o: *const ZOpts, base: []const u8) []const u8 {
     if (o.aes == 0) return base;
@@ -1062,7 +1306,7 @@ fn addFile(o: *const ZOpts, out: *CountSink, disk: []const u8, st: u.Stat, name:
         .ext_attr = (st.mode << 16) | (if (is_dir) @as(u32, 0x10) else 0),
         .int_attr = 0,
         .made_by = (3 << 8) | 30,
-        .extra = if (o.pw != null and !is_dir and !is_link) withAesExtra(o, makeExtra(name, enc.raw, st.mtime, enc.uni)) else makeExtra(name, enc.raw, st.mtime, enc.uni),
+        .extra = if (o.pw != null and !is_dir and !is_link) withAesExtra(o, makeExtra(name, enc.raw, st.mtime, enc.uni)) else if (o.no_extra and !enc.uni) "" else makeExtra(name, enc.raw, st.mtime, enc.uni),
         .comment = "",
         .mtime = st.mtime,
         .z64 = z64,
@@ -1084,7 +1328,7 @@ fn addFile(o: *const ZOpts, out: *CountSink, disk: []const u8, st: u.Stat, name:
         entries.push(e);
         return .{ .ok = true, .stored = true };
     }
-    const f = u.File.open(disk, .{ .ACCMODE = .RDONLY }, 0) orelse {
+    var f = u.File.open(disk, .{ .ACCMODE = .RDONLY }, 0) orelse {
         u.errf("zip warning: could not open for reading: {s}\n", .{disk});
         _ = linux.ftruncate(out.fd, @intCast(hdr_start));
         _ = u.seek(out.fd, @intCast(hdr_start), std.posix.SEEK.SET);
@@ -1093,11 +1337,32 @@ fn addFile(o: *const ZOpts, out: *CountSink, disk: []const u8, st: u.Stat, name:
     };
     defer f.close();
     const data_start = out.count;
+    {
+        // text or not, as zipinfo shows it: no control characters but white space
+        var first: [4096]u8 = undefined;
+        const n = linux.pread(f.fd, &first, first.len, 0);
+        if (u.ok(n) and n > 0) {
+            const odd = for (first[0..n]) |ch| {
+                if (ch < 7 or ch > 13 and ch < 32 and ch != 26 and ch != 27) break true;
+            } else false;
+            if (!odd) e.int_attr = 1;
+        }
+    }
+    if (o.lines != .as_is and e.int_attr == 1) if (converted(f, o.lines == .to_crlf)) |t| {
+        f.close();
+        f = t;
+    };
+    if (o.level == 0) e.int_attr = 0;
+    const as_is = if (o.stored) |list| suffix: {
+        var it = std.mem.tokenizeAny(u8, list, ":,");
+        while (it.next()) |x| if (std.ascii.endsWithIgnoreCase(name, x)) break :suffix true;
+        break :suffix false;
+    } else false;
     var crc = Crc32.init();
     var total: u64 = 0;
     var buf: [32768]u8 = undefined;
     var deflated = false;
-    if (o.level > 0 and st.size > 0) {
+    if (o.level > 0 and st.size > 0 and !as_is) {
         const eng = u.alloc.create(Deflate) catch return .{ .ok = false };
         defer u.alloc.destroy(eng);
         eng.init(&out.writer, o.level);
@@ -1154,22 +1419,208 @@ fn addFile(o: *const ZOpts, out: *CountSink, disk: []const u8, st: u.Stat, name:
     hdr = localHeader(&e);
     if (!au.pwriteAll(out.fd, hdr, hdr_start)) return .{ .ok = false };
     entries.push(e);
-    const pct: i64 = if (e.usize == 0) 0 else @max(0, @as(i64, @intCast(@divTrunc((e.usize -| e.csize) * 100, e.usize))));
-    return .{ .ok = true, .stored = e.method == 0, .pct = pct };
+    const pct: i64 = if (e.usize == 0) 0 else @max(0, @as(i64, @intCast(@divTrunc((e.usize -| e.csize) * 200 + e.usize, e.usize * 2))));
+    return .{ .ok = true, .stored = e.method == 0, .pct = pct, .in = e.usize, .out = e.csize };
 }
 
-const Job = struct { disk: []const u8, name: []const u8 };
+const Job = struct { disk: []const u8, name: []const u8, st: ?u.Stat = null };
+
+/// The standard input as a file with a name of its own.
+fn stdinJob() ?Job {
+    const m = linux.memfd_create("zip", 0);
+    if (!u.ok(m)) return null;
+    const f = u.File{ .fd = @intCast(m) };
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = (u.File{ .fd = 0 }).read(&buf);
+        if (n == 0) break;
+        if (!f.write(buf[0..n])) return null;
+    }
+    var st = u.statFd(f.fd) orelse return null;
+    const from = u.statFd(0);
+    st.mode = linux.S.IFREG | if (from) |x| x.mode & 0o777 else 0o600;
+    st.mtime = if (from) |x| (if (x.mode & linux.S.IFMT == linux.S.IFREG) x.mtime else u.nowSecs()) else u.nowSecs();
+    return .{ .disk = u.allocPrint(u.alloc, "/proc/self/fd/{d}", .{f.fd}) catch return null, .name = "-", .st = st };
+}
+/// -l and -ll: the text with other line ends, in a file of its own.
+fn converted(f: u.File, to_crlf: bool) ?u.File {
+    const m = linux.memfd_create("zip-text", 0);
+    if (!u.ok(m)) return null;
+    const out = u.File{ .fd = @intCast(m) };
+    var buf: [32768]u8 = undefined;
+    var t = u.Vec(u8).init(u.alloc);
+    defer t.deinit();
+    var held = false; // a carriage return that may belong to a line end
+    while (true) {
+        const n = f.read(&buf);
+        t.items.len = 0;
+        for (buf[0..n]) |ch| {
+            if (to_crlf) {
+                if (ch == '\n') t.push('\r');
+            } else {
+                if (held and ch != '\n') t.push('\r');
+                held = ch == '\r';
+                if (held) continue;
+            }
+            t.push(ch);
+        }
+        if (n == 0 and held) t.push('\r');
+        if (!out.write(t.items)) return null;
+        if (n == 0) break;
+    }
+    _ = u.seek(out.fd, 0, std.posix.SEEK.SET);
+    return out;
+}
+/// mmddyyyy or yyyy-mm-dd
+fn optionDate(t: []const u8) ?i64 {
+    var y: []const u8 = undefined;
+    var m: []const u8 = undefined;
+    var d: []const u8 = undefined;
+    if (t.len == 10 and t[4] == '-' and t[7] == '-') {
+        y = t[0..4];
+        m = t[5..7];
+        d = t[8..10];
+    } else if (t.len == 8) {
+        m = t[0..2];
+        d = t[2..4];
+        y = t[4..8];
+    } else return null;
+    const yy = std.fmt.parseInt(u16, y, 10) catch return null;
+    const mm = std.fmt.parseInt(u16, m, 10) catch return null;
+    const dd = std.fmt.parseInt(u16, d, 10) catch return null;
+    if (yy < 1980 or yy > 2107 or mm < 1 or mm > 12 or dd < 1 or dd > 31) return null;
+    return au.dosToUnix((yy - 1980) << 9 | mm << 5 | dd, 0);
+}
+const long_names = [_][2][]const u8{
+    .{ "recurse-paths", "r" },    .{ "recurse-patterns", "R" }, .{ "junk-paths", "j" },     .{ "quiet", "q" },
+    .{ "symlinks", "y" },         .{ "no-dir-entries", "D" },   .{ "update", "u" },         .{ "freshen", "f" },
+    .{ "move", "m" },             .{ "delete", "d" },           .{ "strip-extra", "X" },    .{ "grow", "g" },
+    .{ "verbose", "v" },          .{ "test", "T" },             .{ "password", "P" },       .{ "encrypt", "e" },
+    .{ "names-stdin", "@" },      .{ "exclude", "x" },          .{ "include", "i" },        .{ "to-crlf", "l" },
+    .{ "from-crlf", "ll" },       .{ "suffixes", "n" },         .{ "temp-path", "b" },      .{ "latest-time", "o" },
+    .{ "from-date", "t" },        .{ "before-date", "tt" },     .{ "archive-comment", "z" }, .{ "filesync", "FS" },
+    .{ "output-file", "O" },      .{ "out", "O" },              .{ "show-files", "sf" },    .{ "fix", "F" },
+    .{ "fixfix", "FF" },          .{ "adjust-sfx", "A" },       .{ "junk-sfx", "J" },       .{ "entry-comments", "c" },
+    .{ "compression-method", "Z" }, .{ "store", "0" },          .{ "compress-1", "1" },     .{ "compress-9", "9" },
+};
+/// The arguments with the long names replaced by the letters, and @FILE after -x and -i by its lines.
+fn plainArgs(args: []const []const u8) ?[]const []const u8 {
+    var out = u.Vec([]const u8).init(u.alloc);
+    var lists = false;
+    next: for (args, 0..) |a, at| {
+        if (std.mem.eql(u8, a, "--")) {
+            out.pushSlice(args[at..]);
+            break;
+        }
+        if (std.mem.startsWith(u8, a, "--")) {
+            const eq = std.mem.indexOfScalar(u8, a, '=') orelse a.len;
+            for (long_names) |l| if (std.mem.eql(u8, l[0], a[2..eq])) {
+                out.push(u.allocPrint(u.alloc, "-{s}", .{l[1]}) catch return null);
+                if (eq < a.len) out.push(a[eq + 1 ..]);
+                lists = l[1][0] == 'x' or l[1][0] == 'i';
+                continue :next;
+            };
+            out.push(a);
+            continue;
+        }
+        if (a.len > 1 and a[0] == '-') lists = std.mem.indexOfAny(u8, a[1..], "xi") != null;
+        if (lists and std.mem.eql(u8, a, "@")) { // the end of the list
+            out.pushSlice(&.{ "-b", "" });
+            lists = false;
+            continue;
+        }
+        const file: ?[]const u8 = if (lists and a.len > 1 and a[0] == '@') a[1..] else if (a.len > 3 and (std.mem.startsWith(u8, a, "-x@") or std.mem.startsWith(u8, a, "-i@"))) a[3..] else null;
+        if (file) |name| {
+            if (a[0] == '-') out.push(a[0..2]);
+            const text = @import("input.zig").read(name, true) orelse {
+                u.errf("\nzip error: File not found or no read permission ({s})\n", .{name});
+                return null;
+            };
+            var it = std.mem.tokenizeAny(u8, text, "\r\n");
+            while (it.next()) |l| out.push(l);
+        } else if (lists and a.len > 2 and (std.mem.startsWith(u8, a, "-x") or std.mem.startsWith(u8, a, "-i")) and a[2] != 'q') {
+            out.push(a[0..2]);
+            out.push(a[2..]);
+        } else out.push(a);
+    }
+    return out.items;
+}
+/// -FF: the entries of a damaged archive, from their local headers.
+fn salvage(path: []const u8, charset: cs.Charset) ?Zip {
+    const f = u.File.open(path, .{ .ACCMODE = .RDONLY }, 0) orelse return null;
+    var z = Zip{ .fd = f.fd, .size = f.size(), .vols = u.Vec(Vol).init(u.alloc), .entries = u.Vec(Entry).init(u.alloc) };
+    z.vols.push(.{ .fd = f.fd, .size = z.size, .start = 0 });
+    var text = @import("bulk.zig").Text.open(f.fd, 0);
+    var at: u64 = 0;
+    scan: while (at + 30 <= z.size) {
+        const part = text.get(at, 30);
+        if (part.len < 30) break;
+        if (rd32(part, 0) != 0x04034b50) {
+            const p = std.mem.indexOfScalarPos(u8, part, 1, 'P') orelse part.len;
+            at += @max(1, @min(p, part.len));
+            continue;
+        }
+        const nl = rd16(part, 26);
+        const xl = rd16(part, 28);
+        const whole = text.slice(at, @intCast(@min(z.size - at, 30 + @as(u64, nl) + xl)));
+        if (whole.len < 30 + @as(usize, nl) + xl) break;
+        const h = u.alloc.dupe(u8, whole) catch return null;
+        var e = Entry{ .raw_name = h[30..][0..nl], .name = "", .extra = h[30 + @as(usize, nl) ..], .comment = "", .made_by = 3 << 8 | 30, .flags = rd16(h, 6), .method = rd16(h, 8), .dos_time = rd16(h, 10), .dos_date = rd16(h, 12), .crc = rd32(h, 14), .csize = rd32(h, 18), .usize = rd32(h, 22), .lho = at, .int_attr = 0, .ext_attr = 0, .mtime = 0, .is_dir = false };
+        const data = at + h.len;
+        if (findExtra(e.extra, 1)) |x| if (x.len >= 16 and e.csize == 0xffffffff) {
+            e.usize = rd64(x, 0);
+            e.csize = rd64(x, 8);
+        };
+        var after = data;
+        if (e.flags & 8 != 0 and e.csize == 0) {
+            // the sizes follow the data
+            var q = data;
+            while (q + 16 <= z.size) {
+                const d = text.get(q, 16);
+                if (d.len < 16) break;
+                if (rd32(d, 0) == 0x08074b50 and rd32(d, 8) == q - data) {
+                    e.crc = rd32(d, 4);
+                    e.csize = rd32(d, 8);
+                    e.usize = rd32(d, 12);
+                    break;
+                }
+                q += @max(1, @min(std.mem.indexOfScalarPos(u8, d, 1, 'P') orelse d.len, d.len));
+            } else break :scan;
+            after = q + 16;
+            e.flags &= ~@as(u16, 8);
+        }
+        if (data + e.csize > z.size) {
+            at += 4;
+            continue;
+        }
+        if (after == data) after = data + e.csize;
+        e.name = decodeName(e.raw_name, e.flags, e.extra, charset);
+        e.is_dir = std.mem.endsWith(u8, e.name, "/");
+        e.ext_attr = if (e.is_dir) @as(u32, linux.S.IFDIR | 0o755) << 16 | 0x10 else @as(u32, linux.S.IFREG | 0o644) << 16;
+        e.mtime = au.dosToUnix(e.dos_date, e.dos_time);
+        z.entries.push(e);
+        at = after;
+    }
+    return z;
+}
 
 fn zipName(path: []const u8, junk: bool) ?[]const u8 {
     return au.safePath(path, junk);
 }
 
+var above = u.Vec(u.Stat).init(u.alloc);
 fn collect(o: *const ZOpts, path: []const u8, jobs: *u.Vec(Job), top: bool) bool {
-    const st = u.stat(path, false) orelse {
-        u.errf("zip warning: name not matched: {s}\n", .{path});
+    const link = u.stat(path, false);
+    // a link to a directory is followed too, unless -y; one that leads back up is left out
+    const st = (if (o.store_links) link else u.stat(path, true) orelse link) orelse {
+        if (!o.quiet) note(o.say, "\tzip warning: name not matched: {s}\n", .{path});
         return false;
     };
     const is_dir = st.mode & linux.S.IFMT == linux.S.IFDIR;
+    if (is_dir) for (above.items) |x| if (x.dev == st.dev and x.ino == st.ino) {
+        note(o.say, "\tzip warning: {s} leads back to a directory above it, not followed\n", .{path});
+        return true;
+    };
     const nm = zipName(path, o.junk) orelse {
         u.errf("zip warning: skipping unsafe name: {s}\n", .{path});
         return false;
@@ -1181,6 +1632,8 @@ fn collect(o: *const ZOpts, path: []const u8, jobs: *u.Vec(Job), top: bool) bool
         }
     }
     if (is_dir and (o.recurse or false)) {
+        above.push(st);
+        defer above.items.len -= 1;
         var ents = u.Vec(u.DirEnt).init(u.alloc);
         if (!u.listDir(path, &ents)) return true;
         for (ents.items) |en| {
@@ -1205,6 +1658,26 @@ fn passes(o: *const ZOpts, name: []const u8) bool {
 }
 
 pub fn zip(args: []const []const u8) u8 {
+    if (args.len == 1 and (std.mem.eql(u8, args[0], "-v") or std.mem.eql(u8, args[0], "--version"))) {
+        u.out("This is Zip 3.0 compatible (cmdbox zip): Zip64, Unicode names, ZipCrypto and AES, methods store and deflate\n");
+        return 0;
+    }
+    return if (plainArgs(args)) |a| zipMain(a) else 18;
+}
+fn note(fd: i32, comptime fmt: []const u8, args: anytype) void {
+    if (fd == 1) u.outf(fmt, args) else u.errf(fmt, args);
+}
+/// A line of the standard input, without what ends it.
+fn inputLine() ?[]const u8 {
+    var t = u.Vec(u8).init(u.alloc);
+    var ch: [1]u8 = undefined;
+    while ((u.File{ .fd = 0 }).read(&ch) == 1) {
+        if (ch[0] == '\n') return std.mem.trimEnd(u8, t.items, "\r");
+        t.push(ch[0]);
+    }
+    return if (t.items.len > 0) t.items else null;
+}
+fn zipMain(args: []const []const u8) u8 {
     var o = ZOpts{ .inc = u.Vec([]const u8).init(u.alloc), .exc = u.Vec([]const u8).init(u.alloc) };
     var pos = u.Vec([]const u8).init(u.alloc);
     var from_stdin = false;
@@ -1243,7 +1716,59 @@ pub fn zip(args: []const []const u8) u8 {
             mode_list = .files;
             var k: usize = 1;
             while (k < a.len) : (k += 1) {
+                const two = a[k..@min(k + 2, a.len)];
+                const pairs = [_][]const u8{ "ll", "tt", "FS", "FF", "sf", "ds", "lf", "la", "nw", "ic", "TT", "MM" };
+                const pair = for (pairs) |p| {
+                    if (std.mem.eql(u8, p, two)) break true;
+                } else false;
+                if (pair) {
+                    k += 1;
+                    if (std.mem.eql(u8, two, "ll")) o.lines = .from_crlf else if (std.mem.eql(u8, two, "FS")) o.sync = true else if (std.mem.eql(u8, two, "FF")) o.fix = 2 else if (std.mem.eql(u8, two, "sf")) o.only_list = true else if (std.mem.eql(u8, two, "tt")) {
+                        i += 1;
+                        o.before = optionDate(if (i < args.len) args[i] else "") orelse {
+                            u.err("\nzip error: Invalid command arguments (invalid date entered for -tt option - use mmddyyyy or yyyy-mm-dd)\n");
+                            return 16;
+                        };
+                    } else {
+                        u.errf("zip error: option -{s} is not supported\n", .{two});
+                        return 16;
+                    }
+                    continue;
+                }
                 switch (a[k]) {
+                    'R' => {
+                        o.recurse = true;
+                        o.patterns = true;
+                    },
+                    'l' => o.lines = .to_crlf,
+                    'o' => o.latest = true,
+                    'z' => o.ask_comment = true,
+                    'c' => o.ask_comments = true,
+                    'F' => o.fix = 1,
+                    'A' => o.adjust = true,
+                    'J' => o.junk_prefix = true,
+                    'n', 'b', 't', 'O', 'Z' => {
+                        const value = if (k + 1 < a.len) a[k + 1 ..] else blk: {
+                            i += 1;
+                            break :blk if (i < args.len) args[i] else return zipUsage();
+                        };
+                        switch (a[k]) {
+                            'n' => o.stored = value,
+                            'O' => o.to = value,
+                            't' => o.since = optionDate(value) orelse {
+                                u.err("\nzip error: Invalid command arguments (invalid date entered for -t option - use mmddyyyy or yyyy-mm-dd)\n");
+                                return 16;
+                            },
+                            'Z' => if (std.ascii.startsWithIgnoreCase(value, "store")) {
+                                o.level = 0;
+                            } else if (!std.ascii.startsWithIgnoreCase(value, "deflate")) {
+                                u.errf("\nzip error: Invalid command arguments (compression method {s} is not supported)\n", .{value});
+                                return 16;
+                            },
+                            else => {},
+                        }
+                        break;
+                    },
                     'r' => o.recurse = true,
                     'j' => o.junk = true,
                     'q' => o.quiet = true,
@@ -1253,11 +1778,17 @@ pub fn zip(args: []const []const u8) u8 {
                     'f' => o.freshen = true,
                     'm' => o.move = true,
                     'd' => o.delete = true,
-                    'X', 'g', 'v', 'T' => {},
+                    'X' => o.no_extra = true,
+                    'g' => {},
+                    'v' => o.verbose = true,
+                    'T' => o.test_it = true,
                     'P' => {
-                        i += 1;
-                        if (i >= args.len) return zipUsage();
-                        o.pw = args[i];
+                        if (k + 1 < a.len) o.pw = a[k + 1 ..] else {
+                            i += 1;
+                            if (i >= args.len) return zipUsage();
+                            o.pw = args[i];
+                        }
+                        break;
                     },
                     'e' => want_prompt = true,
                     '0'...'9' => o.level = a[k] - '0',
@@ -1278,7 +1809,10 @@ pub fn zip(args: []const []const u8) u8 {
             .inc => o.inc.push(a),
         }
     }
-    if (pos.items.len == 0) return zipUsage();
+    if (pos.items.len == 0) {
+        if (u.isTty(0) or u.isTty(1)) return zipUsage();
+        pos.pushSlice(&.{ "-", "-" }); // a filter
+    }
     if (want_prompt and o.pw == null) {
         const p1 = ac.askPassword("Enter password: ") orelse {
             u.err("zip error: cannot read a password from the terminal (use -P)\n");
@@ -1297,7 +1831,14 @@ pub fn zip(args: []const []const u8) u8 {
         return 16;
     }
     var archive = pos.items[0];
-    if (u.stat(archive, true) == null and std.mem.indexOfScalar(u8, u.basename(archive), '.') == null) {
+    const to_stdout = std.mem.eql(u8, archive, "-");
+    const say: i32 = if (to_stdout) 2 else 1; // where the messages go
+    o.say = say;
+    if (to_stdout and u.isTty(1)) {
+        u.err("\nzip error: Invalid command arguments (cannot write zip file to terminal)\n");
+        return 16;
+    }
+    if (!to_stdout and u.stat(archive, true) == null and std.mem.indexOfScalar(u8, u.basename(archive), '.') == null) {
         archive = u.allocPrint(u.alloc, "{s}.zip", .{archive}) catch return 4;
     }
     var names = u.Vec([]const u8).init(u.alloc);
@@ -1313,20 +1854,29 @@ pub fn zip(args: []const []const u8) u8 {
         var it = std.mem.tokenizeScalar(u8, all.items, '\n');
         while (it.next()) |l| names.push(l);
     }
+    if (o.patterns) {
+        for (names.items) |n| o.inc.push(n);
+        names.items.len = 0;
+        var here = u.Vec(u.DirEnt).init(u.alloc);
+        _ = u.listDir(".", &here);
+        for (here.items) |e| names.push(e.name);
+    }
+    const no_work = !o.ask_comment and !o.ask_comments and !o.latest and !o.test_it and !o.only_list and o.fix == 0 and !o.adjust and !o.junk_prefix and o.to == null;
 
     var existing: ?Zip = null;
-    if (u.stat(archive, true) != null) {
-        existing = openZip(archive, o.charset) catch {
+    if (!to_stdout) if (u.stat(archive, true)) |st| if (st.size > 0) {
+        existing = openZip(archive, o.charset) catch blk: {
+            if (o.fix == 2) break :blk salvage(archive, o.charset) orelse return 3;
             u.errf("zip error: Zip file structure invalid ({s})\n", .{archive});
             return 3;
         };
-    }
+    };
     if (names.items.len == 0 and existing == null) {
-        u.err("zip error: Nothing to do!\n");
+        note(say, "\nzip error: Nothing to do! ({s})\n", .{archive});
         return 12;
     }
-    if (names.items.len == 0 and !o.delete) {
-        u.err("zip error: Nothing to do!\n");
+    if (names.items.len == 0 and !o.delete and no_work) {
+        note(say, "\nzip error: Nothing to do! ({s})\n", .{archive});
         return 12;
     }
 
@@ -1338,28 +1888,75 @@ pub fn zip(args: []const []const u8) u8 {
     var missing = false;
     if (o.delete) {
         const z = if (existing) |*zz| zz else {
-            u.err("zip error: Nothing to do!\n");
+            note(say, "\nzip error: Nothing to do! ({s})\n", .{archive});
             return 12;
         };
         var hit = false;
+        var used = u.Vec(bool).init(u.alloc);
+        for (names.items) |_| used.push(false);
         for (z.entries.items, 0..) |*e, idx| {
-            for (names.items) |p| if (std.mem.eql(u8, p, e.name) or u.matchPat(p, e.name) or u.matchPat(p, std.mem.trimEnd(u8, e.name, "/"))) {
+            for (names.items, 0..) |p, pi| if (std.mem.eql(u8, p, e.name) or u.matchPat(p, e.name) or u.matchPat(p, std.mem.trimEnd(u8, e.name, "/"))) {
+                used.items[pi] = true;
                 if (keep.items[idx]) {
                     keep.items[idx] = false;
-                    if (!o.quiet) u.outf("deleting: {s}\n", .{e.name});
+                    if (!o.quiet and !o.only_list) note(say, "deleting: {s}\n", .{e.name});
                     hit = true;
                 }
             };
         }
+        for (names.items, 0..) |n, k| if (!used.items[k]) note(say, "\tzip warning: name not matched: {s}\n", .{n});
+        if (hit and !o.only_list) for (keep.items) |k| {
+            if (k) break;
+        } else note(say, "\tzip warning: zip file empty\n", .{});
         if (!hit) {
-            u.err("zip error: Nothing to do!\n");
+            note(say, "\nzip error: Nothing to do! ({s})\n", .{archive});
             return 12;
         }
     } else for (names.items) |n| {
-        if (!collect(&o, n, &jobs, true)) missing = true;
+        if (std.mem.eql(u8, n, "-")) {
+            jobs.push(stdinJob() orelse return 18);
+        } else if (!collect(&o, n, &jobs, true)) missing = true;
+    }
+    if (o.since != null or o.before != null) {
+        var kept = u.Vec(Job).init(u.alloc);
+        for (jobs.items) |j| {
+            const st: u.Stat = j.st orelse u.stat(j.disk, true) orelse continue;
+            const t = st.mtime;
+            if (o.since) |x| if (t < x) continue;
+            if (o.before) |x| if (t >= x) continue;
+            kept.push(j);
+        }
+        jobs = kept;
+    }
+    if (o.only_list) {
+        var n: usize = 0;
+        var total: u64 = 0;
+        if (jobs.items.len > 0) {
+            u.out(if (existing == null) "Would Add/Update:\n" else "Would Add/Update:\n");
+            for (jobs.items) |j| {
+                u.outf("  {s}\n", .{j.name});
+                n += 1;
+                const st: u.Stat = j.st orelse u.stat(j.disk, true) orelse continue;
+                if (st.mode & linux.S.IFMT == linux.S.IFREG) total += st.size;
+            }
+        } else if (existing) |*z| {
+            u.out(if (o.delete) "Would Delete:\n" else "Archive contains:\n");
+            for (z.entries.items, 0..) |*e, k| if (!o.delete or !keep.items[k]) {
+                u.outf("  {s}\n", .{e.name});
+                n += 1;
+                total += e.usize;
+            };
+        }
+        u.outf("Total {d} entries ({d} bytes)\n", .{ n, total });
+        return 0;
+    }
+    if (jobs.items.len == 0 and names.items.len > 0 and !o.delete and !o.sync) {
+        note(say, "\nzip error: Nothing to do! ({s})\n", .{archive});
+        return 12;
     }
 
-    const tmp_path = u.allocPrint(u.alloc, "{s}.tmp{d}", .{ archive, linux.getpid() }) catch return 4;
+    if (o.to) |t| archive = t;
+    const tmp_path = if (to_stdout) (u.allocPrint(u.alloc, "{s}/zip.tmp{d}", .{ u.getEnv("TMPDIR") orelse "/tmp", linux.getpid() }) catch return 4) else u.allocPrint(u.alloc, "{s}.tmp{d}", .{ archive, linux.getpid() }) catch return 4;
     const ofile = u.File.open(tmp_path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o666) orelse {
         u.errf("zip error: could not create output file {s}\n", .{tmp_path});
         return 15;
@@ -1372,6 +1969,36 @@ pub fn zip(args: []const []const u8) u8 {
 
     // decide which existing entries are replaced by new jobs
     if (existing) |*z| {
+        // what is in front of the archive (a self-extractor) stays
+        if (z.base > 0 and !o.junk_prefix and !copyRaw(z.fd, 0, z.base, &out)) failed = true;
+        if (o.sync) {
+            var changed = u.Vec(Job).init(u.alloc);
+            for (z.entries.items, 0..) |*e, idx| {
+                for (jobs.items) |j| {
+                    if (std.mem.eql(u8, e.name, j.name)) break;
+                } else {
+                    keep.items[idx] = false;
+                    if (!o.quiet) note(say, "deleting: {s}\n", .{e.name});
+                }
+            }
+            sync: for (jobs.items) |j| {
+                for (z.entries.items) |*e| if (std.mem.eql(u8, e.name, j.name)) {
+                    const st: u.Stat = j.st orelse u.stat(j.disk, !o.store_links) orelse continue :sync;
+                    const step: i64 = if (findExtra(e.extra, 0x5455) != null) 0 else 1;
+                    if (st.mtime >= e.mtime and st.mtime <= e.mtime + step and (e.is_dir or st.size == e.usize)) continue :sync;
+                };
+                changed.push(j);
+            }
+            jobs = changed;
+            if (jobs.items.len == 0) for (keep.items) |k| {
+                if (!k) break;
+            } else {
+                if (!o.quiet) u.out("Archive is current\n");
+                ofile.close();
+                _ = linux.unlink(u.zstr(tmp_path));
+                return 0;
+            };
+        }
         for (jobs.items, 0..) |j, ji| {
             _ = ji;
             for (z.entries.items, 0..) |*e, idx| {
@@ -1423,8 +2050,11 @@ pub fn zip(args: []const []const u8) u8 {
     }
 
     var moved = u.Vec([]const u8).init(u.alloc);
+    if (o.fix > 0 and !o.quiet) for (final.items) |*e| u.outf(" copying: {s}\n", .{e.utf8});
+    var total_in: u64 = 0;
+    var total_out: u64 = 0;
     if (!failed) for (jobs.items) |j| {
-        const st = u.stat(j.disk, false) orelse continue;
+        const st: u.Stat = j.st orelse u.stat(j.disk, false) orelse continue;
         const is_link = st.mode & linux.S.IFMT == linux.S.IFLNK;
         var target: []const u8 = "";
         var use = st;
@@ -1455,8 +2085,16 @@ pub fn zip(args: []const []const u8) u8 {
         }
         added += 1;
         if (!o.quiet) {
-            if (r.stored) u.outf("  adding: {s} (stored {d}%)\n", .{ j.name, r.pct }) else u.outf("  adding: {s} (deflated {d}%)\n", .{ j.name, r.pct });
+            var word: []const u8 = "  adding";
+            if (existing) |*z| for (z.entries.items) |*e| if (std.mem.eql(u8, e.name, j.name)) {
+                word = "updating";
+            };
+            note(say, "{s}: {s}", .{ word, j.name });
+            if (o.verbose) note(say, "\t(in={d}) (out={d})", .{ r.in, r.out });
+            note(say, " ({s} {d}%)\n", .{ if (r.stored) "stored" else "deflated", r.pct });
         }
+        total_in += r.in;
+        total_out += r.out;
         if (o.move) moved.push(j.disk);
     };
 
@@ -1469,8 +2107,30 @@ pub fn zip(args: []const []const u8) u8 {
     if (final.items.len == 0 and added == 0 and !o.delete) {
         ofile.close();
         _ = linux.unlink(u.zstr(tmp_path));
-        u.err("zip error: Nothing to do!\n");
+        note(say, "\nzip error: Nothing to do! ({s})\n", .{archive});
         return 12;
+    }
+    if (o.verbose and added > 0 and !o.quiet) note(say, "total bytes={d}, compressed={d} -> {d}% savings\n", .{ total_in, total_out, if (total_in == 0) 0 else (total_in -| total_out) * 100 / total_in });
+    var zcomment: []const u8 = if (existing) |z| z.comment else "";
+    if (o.ask_comments) for (final.items) |*e| {
+        if (names.items.len > 0) for (jobs.items) |j| {
+            if (std.mem.eql(u8, j.name, e.utf8)) break;
+        } else continue;
+        u.flush();
+        u.errf("Enter comment for {s}:\n", .{e.utf8});
+        const l = inputLine() orelse break;
+        if (l.len > 0) e.comment = l[0..@min(l.len, 0xffff)];
+    };
+    if (o.ask_comment) {
+        u.flush();
+        u.err("enter new zip file comment (end with .):\n");
+        var t = u.Vec(u8).init(u.alloc);
+        while (inputLine()) |l| {
+            if (std.mem.eql(u8, l, ".")) break;
+            if (t.items.len > 0) t.pushSlice("\r\n");
+            t.pushSlice(l);
+        }
+        zcomment = t.items[0..@min(t.items.len, 0xffff)];
     }
     // central directory
     const cd_off = out.count;
@@ -1502,7 +2162,6 @@ pub fn zip(args: []const []const u8) u8 {
         wr64(&tail, rec_off);
         wr32(&tail, 1);
     }
-    const zcomment: []const u8 = if (existing) |z| z.comment else "";
     wr32(&tail, 0x06054b50);
     wr16(&tail, 0);
     wr16(&tail, 0);
@@ -1517,7 +2176,28 @@ pub fn zip(args: []const []const u8) u8 {
         _ = linux.unlink(u.zstr(tmp_path));
         return 14;
     }
+    if (to_stdout) {
+        const good = copyRaw(ofile.fd, 0, out.count, @constCast(&CountSink.init(1, &obuf)));
+        ofile.close();
+        _ = linux.unlink(u.zstr(tmp_path));
+        return if (good) 0 else 14;
+    }
     ofile.close();
+    if (o.test_it) {
+        const good = unzip(&(if (o.pw) |pw| [_][]const u8{ "-tqq", "-P", pw, tmp_path } else [_][]const u8{ "-tqq", "-P", "", tmp_path })) == 0;
+        if (!good) {
+            u.errf("test of {s} FAILED\n\nzip error: Zip file invalid, could not spawn unzip, or wrong unzip (original files unmodified)\n", .{archive});
+            _ = linux.unlink(u.zstr(tmp_path));
+            return 8;
+        }
+        if (!o.quiet) u.outf("test of {s} OK\n", .{archive});
+    }
+    if (o.latest) {
+        var newest: i64 = 0;
+        for (final.items) |*e| newest = @max(newest, e.mtime);
+        const ts = [2]linux.timespec{ .{ .sec = @intCast(newest), .nsec = 0 }, .{ .sec = @intCast(newest), .nsec = 0 } };
+        if (newest > 0) _ = linux.utimensat(linux.AT.FDCWD, u.zstr(tmp_path), &ts, 0);
+    }
     if (existing) |z| {
         // keep the permissions of the archive being updated
         if (u.stat(archive, true)) |st| _ = linux.chmod(u.zstr(tmp_path), st.mode & 0o7777);

@@ -4,6 +4,7 @@
 // sh_zcmd.zig - the builtin commands, special parameters and prompts of zsh
 const std = @import("std");
 const term = @import("term.zig");
+const M = @import("sh_zmods.zig");
 const linux = std.os.linux;
 const u = @import("util.zig");
 const P = @import("sh_parse.zig");
@@ -11,11 +12,14 @@ const S = @import("sh.zig");
 const Z = @import("sh_zsh.zig");
 const G = @import("sh_glob.zig");
 const B = @import("sh_bash.zig");
-const E = @import("sh_edit.zig");
+const L = @import("sh_zle.zig");
+const X = @import("sh_zcomp.zig");
+const V = @import("sh_zutil.zig");
 const c = @cImport({
     @cInclude("time.h");
     @cInclude("unistd.h");
     @cInclude("pwd.h");
+    @cInclude("grp.h");
     @cInclude("stdlib.h");
 });
 const Allocator = std.mem.Allocator;
@@ -49,8 +53,70 @@ fn text(a: Allocator, comptime fmt: []const u8, args: anytype) []const u8 {
 pub var galiases: Texts = .{};
 pub var saliases: Texts = .{};
 var named_dirs: Texts = .{};
-pub var math_functions: Texts = .{};
-pub var math_result: []const u8 = "0";
+const MathFunc = struct { name: []const u8, min: i64, max: i64, func: []const u8, str: bool };
+var math_functions = u.Vec(MathFunc).init(u.alloc); // the newest is the last one
+pub fn mathFunction(name: []const u8) ?MathFunc {
+    for (math_functions.items) |f| if (same(f.name, name)) return f;
+    return null;
+}
+fn dropMath(k: usize) void {
+    std.mem.copyForwards(MathFunc, math_functions.items[k..], math_functions.items[k + 1 ..]);
+    math_functions.pop();
+}
+fn mathCommand(a: Allocator, name: []const u8, args: Args, add: bool, match: bool, str: bool) u8 {
+    if (args.len == 0 or match) {
+        var k = math_functions.items.len;
+        while (k > 0) {
+            k -= 1;
+            const f = math_functions.items[k];
+            const hit = args.len == 0 or for (args) |x| {
+                var p = G.Pattern.init(a, x);
+                if (p.matches(f.name)) break true;
+            } else false;
+            if (!hit) continue;
+            if (!add) {
+                dropMath(k);
+                continue;
+            }
+            const other = !same(f.func, f.name);
+            u.outf("functions -M{s} {s}", .{ if (f.str) "s" else "", f.name });
+            if (other or f.min > 0 or f.max != -1) u.outf(" {d}", .{f.min});
+            if (other or f.max != (if (f.min > 0) f.min else -1)) u.outf(" {d}", .{f.max});
+            if (other) u.outf(" {s}", .{Z.quoted(a, f.func, 1, 0)});
+            u.out("\n");
+        }
+        return 0;
+    }
+    if (!add) {
+        for (args) |x| for (math_functions.items, 0..) |f, k| if (same(f.name, x)) {
+            dropMath(k);
+            break;
+        };
+        return 0;
+    }
+    for (args[0], 0..) |ch, k| if (!S.isNameChar(ch) or k == 0 and std.ascii.isDigit(ch)) return warn(name, "-M {s}: bad math function name", .{args[0]});
+    var f = MathFunc{ .name = args[0], .min = if (str) 1 else 0, .max = if (str) 1 else -1, .func = args[0], .str = str };
+    if (args.len > 1) {
+        f.min = S.parseInt(args[1]) orelse -1;
+        if (f.min < 0) return warn(name, "-M: invalid min number of arguments: {s}", .{args[1]});
+        f.max = f.min;
+    }
+    if (args.len > 2) {
+        f.max = S.parseInt(args[2]) orelse -2;
+        if (f.max < -1 or f.max != -1 and f.max < f.min) return warn(name, "-M: invalid max number of arguments: {s}", .{args[2]});
+    }
+    if (str and (f.min != 1 or f.max != 1)) return warn(name, "-Ms: must take a single string argument", .{});
+    if (args.len > 3) f.func = args[3];
+    if (args.len > 4) return warn(name, "-M: too many arguments", .{});
+    for (math_functions.items, 0..) |x, k| if (same(x.name, f.name)) {
+        dropMath(k);
+        break;
+    };
+    f.name = S.own(f.name);
+    f.func = S.own(f.func);
+    math_functions.push(f);
+    return 0;
+}
 pub var mathfunc = false;
 var modules = u.Vec([]const u8).init(u.alloc);
 
@@ -77,11 +143,23 @@ const reserved = [_][]const u8{ "do", "done", "esac", "then", "elif", "else", "f
 
 /// Names whose elements are looked up one at a time.
 pub fn single(name: []const u8) bool {
-    for ([_][]const u8{ "commands", "functions", "aliases", "galiases", "saliases", "options", "builtins", "terminfo", "termcap", "nameddirs", "parameters", "modules", "history", "userdirs", "widgets", "langinfo" }) |x| if (same(x, name)) return !S.vars.contains(name) and (name[0] != 'l' or loaded("zsh/langinfo"));
+    for ([_][]const u8{ "commands", "functions", "aliases", "galiases", "saliases", "options", "builtins", "terminfo", "termcap", "nameddirs", "parameters", "modules", "history", "userdirs", "widgets", "langinfo", "dis_aliases", "dis_galiases", "dis_saliases", "dis_functions", "dis_builtins", "functions_source", "dis_functions_source", "usergroups" }) |x| if (same(x, name)) return !S.vars.contains(name) and (name[0] != 'l' or loaded("zsh/langinfo"));
     return false;
 }
 pub fn element(a: Allocator, name: []const u8, key: []const u8) ?[]const u8 {
+    if (std.mem.endsWith(u8, name, "functions_source")) {
+        if (!(if (name[0] == 'd') off_funcs else S.funcs).contains(key)) return null;
+        return S.func_source.get(key) orelse "";
+    }
+    if (same(name, "usergroups")) return if (c.getgrnam(u.zstr(key))) |g| S.fmtU(a, g.*.gr_gid) else null;
     switch (name[0]) {
+        'd' => return switch (name[4]) {
+            'a' => off_aliases.get(key),
+            'g' => off_galiases.get(key),
+            's' => off_saliases.get(key),
+            'f' => if (off_funcs.get(key)) |body| bodyText(a, body) else null,
+            else => if (isBuiltin(key) and S.isDisabled(key)) "defined" else null,
+        },
         'c' => return if (std.mem.indexOfScalar(u8, key, '/') == null) (if (S.hashed.get(key)) |h| h.path else S.findCmd(a, key, S.getVar("PATH") orelse "")) else null,
         'f' => return if (S.funcs.get(key)) |body| bodyText(a, body) else null,
         'a' => return S.aliases.get(key),
@@ -90,6 +168,7 @@ pub fn element(a: Allocator, name: []const u8, key: []const u8) ?[]const u8 {
         'o' => return if (Z.findOption(key)) |o| (if (Z.opt(o.opt) == o.value) "on" else "off") else null,
         'b' => return if (isBuiltin(key)) "defined" else null,
         't' => {
+            if (same(key, "colors") or same(key, "Co")) return S.fmtU(a, colorCount());
             for (terminfo) |t| if (same(t[0], key)) return t[1];
             return null;
         },
@@ -105,7 +184,7 @@ pub fn element(a: Allocator, name: []const u8, key: []const u8) ?[]const u8 {
         'm' => return if (loaded(key)) "loaded" else null,
         'h' => return B.historyEntry(S.parseInt(key) orelse return null),
         'u' => return if (c.getpwnam(u.zstr(key))) |pw| a.dupe(u8, std.mem.span(pw.*.pw_dir)) catch null else null,
-        'w' => return if (widgets.get(key)) |f| text(a, "user:{s}", .{f}) else null,
+        'w' => return L.widgetText(a, key),
         else => return null,
     }
 }
@@ -119,7 +198,21 @@ fn bodyText(a: Allocator, body: *P.Node) []const u8 {
 pub fn special(a: Allocator, name: []const u8) ?Val {
     const eq = same;
     if (single(name)) {
-        const keys: Args = switch (name[0]) {
+        bring(if (same(name, "widgets")) "zsh/zleparameter" else if (same(name, "terminfo") or same(name, "termcap") or same(name, "langinfo")) text(a, "zsh/{s}", .{name}) else "zsh/parameter");
+        const keys: Args = if (std.mem.endsWith(u8, name, "functions_source"))
+            sortedKeys(a, if (name[0] == 'd') off_funcs else S.funcs)
+        else if (same(name, "usergroups")) groupNames(a) else switch (name[0]) {
+            'd' => switch (name[4]) {
+                'a' => sortedKeys(a, off_aliases),
+                'g' => sortedKeys(a, off_galiases),
+                's' => sortedKeys(a, off_saliases),
+                'f' => sortedKeys(a, off_funcs),
+                else => blk: {
+                    var o = u.Vec([]const u8).init(a);
+                    for (builtin_names) |x| if (S.isDisabled(x)) o.push(x);
+                    break :blk o.items;
+                },
+            },
             'c' => {
                 var seen: Texts = .{};
                 var known = S.hashed.iterator();
@@ -158,10 +251,24 @@ pub fn special(a: Allocator, name: []const u8) ?Val {
                 for (langinfo) |t| o.push(t.name);
                 break :blk o.items;
             },
-            'p' => S.sortedVarNames(a),
+            'p' => blk: {
+                var all: Texts = .{};
+                for (S.sortedVarNames(a)) |n| all.put(a, n, "") catch {};
+                for (Z.special_types) |t| if (std.mem.indexOf(u8, t[1], "-hide") != null or Z.fetch(a, t[0]).set) all.put(a, t[0], "") catch {};
+                for (Z.local_types) |t| if (Z.localType(t[0]) != null) all.put(a, t[0], "") catch {};
+                for ([_][]const u8{ "_", "!", "#", "$", "*", "-", "0", "?", "@" }) |n| all.put(a, n, "") catch {};
+                break :blk sortedKeys(a, all);
+            },
             'm' => modules.items,
             'h' => B.historyNumbers(a),
-            'w' => sortedKeys(a, widgets),
+            'w' => L.widgetNames(a),
+            'u' => blk: {
+                var o = u.Vec([]const u8).init(a);
+                c.setpwent();
+                while (c.getpwent()) |pw| o.push(a.dupe(u8, std.mem.span(pw.*.pw_name)) catch break);
+                c.endpwent();
+                break :blk o.items;
+            },
             else => &.{},
         };
         var vals = u.Vec([]const u8).init(a);
@@ -177,7 +284,7 @@ pub fn special(a: Allocator, name: []const u8) ?Val {
             k -= 1;
             const f = S.frames.items[k];
             if (k == 0 and same(f.name, "main")) break;
-            o.push(if (same(f.name, "source")) f.source else f.name);
+            o.push(frameName(f));
         }
     } else if (eq(name, "funcfiletrace") or eq(name, "functrace") or eq(name, "funcsourcetrace")) {
         var k = S.frames.items.len;
@@ -185,7 +292,15 @@ pub fn special(a: Allocator, name: []const u8) ?Val {
             k -= 1;
             const f = S.frames.items[k];
             if (k == 0 and same(f.name, "main")) break;
-            o.push(text(a, "{s}:{d}", .{ if (name[4] == 's') f.source else if (k > 0) S.frames.items[k - 1].name else S.arg0, f.line }));
+            const outer = if (k > 0) S.frames.items[k - 1] else null;
+            const caller = if (outer) |x| frameName(x) else S.arg0;
+            const direct = outer == null or same(outer.?.name, "source") or same(outer.?.name, "main");
+            o.push(if (name[4] == 's')
+                text(a, "{s}:{d}", .{ f.source, f.file_line })
+            else if (same(name, "functrace") or direct)
+                text(a, "{s}:{d}", .{ caller, f.line })
+            else
+                text(a, "{s}:{d}", .{ outer.?.source, (outer.?.file_line + f.line) -| @intFromBool(outer.?.eval) }));
         }
     } else if (eq(name, "sysparams")) {
         if (!loaded("zsh/system")) return null;
@@ -194,21 +309,29 @@ pub fn special(a: Allocator, name: []const u8) ?Val {
     } else if (eq(name, "dirstack")) {
         o.pushSlice(S.dstack.items);
     } else if (eq(name, "reswords")) {
-        o.pushSlice(&reserved);
+        for (reserved) |x| if (!P.wordOff(x)) o.push(x);
+    } else if (eq(name, "dis_reswords")) {
+        o.pushSlice(P.words_off.items);
+    } else if (eq(name, "patchars") or eq(name, "dis_patchars")) {
+        for (pattern_signs) |x| if (contains(off_patterns.items, x) == (name[0] == 'd')) o.push(x);
+    } else if (eq(name, "watch")) {
+        var it = std.mem.tokenizeScalar(u8, S.getVar("WATCH") orelse "", ':');
+        while (it.next()) |x| o.push(x);
+    } else if (eq(name, "zsh_scheduled_events")) {
     } else if (eq(name, "historywords")) {
         return .{ .arr = true };
     } else if (eq(name, "signals")) {
-        for (u.signals) |s| o.push(s);
+        for (u.signals) |s| o.push(if (same(s, "ABRT")) "IOT" else if (same(s, "IO")) "POLL" else s);
+        o.pushSlice(&.{ "ZERR", "DEBUG" });
     } else if (eq(name, "epochtime")) {
         var ts: linux.timespec = undefined;
         _ = linux.clock_gettime(.REALTIME, &ts);
         o.push(S.fmtU(a, ts.sec));
         o.push(S.fmtU(a, ts.nsec));
     } else if (eq(name, "zsh_eval_context")) {
-        o.push(if (S.interactive) "toplevel" else if (S.cmd_mode) "cmdarg" else "filecode");
-        for (S.frames.items) |f| if (!same(f.name, "main")) o.push(if (same(f.name, "source")) "file" else "shfunc");
+        o.pushSlice(S.contexts.items);
     } else if (eq(name, "keymaps")) {
-        o.pushSlice(&.{ "command", "emacs", "isearch", "main", "vicmd", "viins" });
+        o.pushSlice(L.keymapNames(a));
     } else if (eq(name, "jobstates") or eq(name, "jobtexts") or eq(name, "jobdirs")) {
         var keys = u.Vec([]const u8).init(a);
         for (S.jobs.items) |j| if (j.num > 0 and j.state != .done) {
@@ -216,7 +339,7 @@ pub fn special(a: Allocator, name: []const u8) ?Val {
             o.push(if (name[3] == 't') j.cmd else if (name[3] == 'd') S.curDir(a) else text(a, "{s}:+:{d}={s}", .{ if (j.state == .stopped) "suspended" else "running", j.pid, if (j.state == .stopped) "suspended" else "running" }));
         };
         return .{ .arr = true, .keys = keys.items, .list = o.items };
-    } else return null;
+    } else return .{ .arr = true, .list = L.list(a, name) orelse return null };
     return .{ .arr = true, .list = o.items };
 }
 
@@ -239,14 +362,24 @@ pub fn variable(a: Allocator, name: []const u8) ?[]const u8 {
     }
     if (eq(name, "ERRNO")) return "0";
     if (eq(name, "prompt") or eq(name, "PROMPT")) return S.getVar("PS1");
+    if (eq(name, "PROMPT2") or eq(name, "PROMPT3") or eq(name, "PROMPT4")) return S.getVar(if (name[6] == '2') "PS2" else if (name[6] == '3') "PS3" else "PS4");
+    if (eq(name, "HISTCHARS") or eq(name, "histchars")) return S.getVar(if (name[0] == 'h') "HISTCHARS" else "histchars") orelse "!^#";
+    if (eq(name, "WATCH") or eq(name, "KEYBOARD_HACK")) return "";
+    if (eq(name, "FUNCNEST")) return "500";
+    if (eq(name, "TRY_BLOCK_ERROR") or eq(name, "TRY_BLOCK_INTERRUPT")) return "-1";
+    if (eq(name, "TTYIDLE")) return "-1";
+    if (eq(name, "COLUMNS")) return S.fmtU(a, if (term.size()) |z| z.col else 0);
+    if (eq(name, "LINES")) return S.fmtU(a, if (term.size()) |z| z.row else 0);
+    if (eq(name, "ZSH_EVAL_CONTEXT")) return std.mem.join(a, ":", (special(a, "zsh_eval_context") orelse return "").list) catch "";
     if (eq(name, "RPS1")) return S.getVar("RPROMPT");
-    return null;
+    return L.get(a, name);
 }
 fn userName(a: Allocator) []const u8 {
     return if (c.getpwuid(c.geteuid())) |pw| a.dupe(u8, std.mem.span(pw.*.pw_name)) catch "" else "";
 }
 
 pub fn setSpecial(a: Allocator, name: []const u8, list: Args) bool {
+    if (L.setList(name, list)) return true;
     if (same(name, "dirstack")) {
         S.dstack.items.len = 0;
         for (list) |x| S.dstack.push(S.own(x));
@@ -361,11 +494,23 @@ pub fn strftime(a: Allocator, format0: []const u8, when: i64) []const u8 {
     return o.items;
 }
 
+/// How many colors the terminal has, by the name of its kind.
+pub fn colorCount() u32 {
+    const t = S.getVar("TERM") orelse "";
+    const first = t[0 .. std.mem.indexOfAny(u8, t, "-.") orelse t.len];
+    const few = [_][]const u8{ "xterm", "linux", "screen", "tmux", "ansi", "rxvt", "cygwin", "putty", "konsole", "eterm", "dtterm" };
+    if (std.mem.indexOf(u8, t, "256") != null or std.mem.indexOf(u8, t, "direct") != null) return 256;
+    if (t.len == 0 or same(t, "dumb") or std.mem.startsWith(u8, t, "vt")) return 256; // unknown: take what is asked for
+    if (!same(first, t) and same(first, "xterm") and !same(t, "xterm-color")) return 256; // xterm-kitty and others
+    for (few) |x| if (same(first, x)) return 8;
+    return 256;
+}
 const Prompt = struct {
     a: Allocator,
     s: []const u8,
     i: usize = 0,
     o: u.Vec(u8),
+    nested: usize = 0, // %{ in %{
     bold: bool = false,
     under: bool = false,
     stand: bool = false,
@@ -391,7 +536,12 @@ const Prompt = struct {
             _ = std.fmt.hexToBytes(&rgb, spec[1..]) catch return S.fmtU(p.a, base + 9);
             return text(p.a, "{d};2;{d};{d};{d}", .{ base + 8, rgb[0], rgb[1], rgb[2] });
         }
+        if (spec.len == 4 and spec[0] == '#') {
+            const x = std.fmt.parseInt(u32, spec[1..], 16) catch return S.fmtU(p.a, base + 9);
+            return text(p.a, "{d};2;{d};{d};{d}", .{ base + 8, (x >> 8) * 17, (x >> 4 & 15) * 17, (x & 15) * 17 });
+        }
         const n = std.fmt.parseInt(u32, spec, 10) catch return S.fmtU(p.a, base + 9);
+        if (n > 255 or n > 7 and n >= colorCount()) return S.fmtU(p.a, base + 9);
         return if (n < 8) S.fmtU(p.a, base + n) else if (n < 16) S.fmtU(p.a, base + 60 + n - 8) else text(p.a, "{d};5;{d}", .{ base + 8, n });
     }
     fn braces(p: *Prompt) ?[]const u8 {
@@ -410,7 +560,7 @@ const Prompt = struct {
         var i: usize = 0;
         const wide = S.isWide(t);
         while (i < t.len) : (i += S.charLen(t, i, wide)) {
-            if (t[i] == 1) hidden = true else if (t[i] == 2) hidden = false else if (!hidden) n += term.char(t[i..]).width;
+            if (t[i] == 1) hidden = true else if (t[i] == 2) hidden = false else if (t[i] == 3) n += 1 else if (!hidden) n += term.char(t[i..]).width;
         }
         if (n <= p.cut_n) return;
         const keep = p.cut_n -| term.width(p.cut_text);
@@ -422,7 +572,8 @@ const Prompt = struct {
         while (i < t.len) {
             const len = S.charLen(t, i, wide);
             if (t[i] == 1) hidden = true;
-            if (hidden or t[i] == 2) {
+            if (hidden or t[i] == 2 or t[i] == 3) {
+                k += @intFromBool(t[i] == 3);
                 p.o.pushSlice(t[i..][0..len]);
             } else {
                 const w = term.char(t[i..]).width;
@@ -447,7 +598,23 @@ const Prompt = struct {
                 for (S.jobs.items) |j| k += @intFromBool(j.num > 0 and j.state != .done);
                 break :blk k >= n;
             },
-            'l' => false,
+            'l' => blk: {
+                // the columns that are in use on this line
+                var used: i64 = 0;
+                var i = if (std.mem.lastIndexOfScalar(u8, p.o.items, '\n')) |x| x + 1 else 0;
+                var hidden = false;
+                const wide = S.isWide(p.o.items);
+                while (i < p.o.items.len) : (i += S.charLen(p.o.items, i, wide)) switch (p.o.items[i]) {
+                    1 => hidden = true,
+                    3 => used += 1,
+                    2 => hidden = false,
+                    else => if (!hidden) {
+                        used += @intCast(term.char(p.o.items[i..]).width);
+                    },
+                };
+                if (n0 != null and n0.? < 0) used = (S.parseInt(S.lookup(p.a, "COLUMNS") orelse "80") orelse 80) - used;
+                break :blk used >= @abs(n);
+            },
             '/', 'C' => std.mem.count(u8, if (same(cwd, "/")) "" else cwd, "/") >= n,
             '~', '.', 'c' => blk: {
                 const d = tildeName(p.a, cwd);
@@ -459,7 +626,7 @@ const Prompt = struct {
                 const l = Z.fetch(p.a, "psvar").list;
                 break :blk n >= 1 and n <= l.len and l[@intCast(n - 1)].len > 0;
             },
-            'S' => u.nowSecs() - S.start_time >= n,
+            'S' => @divFloor(S.Seconds.now() - S.seconds.start, std.time.ns_per_s) >= n,
             'g' => c.getegid() == n,
             '_' => S.pending_text.len > 0,
             'T', 't', 'd', 'D', 'w' => blk: {
@@ -577,14 +744,15 @@ const Prompt = struct {
             'C' => p.o.pushSlice(lastParts(cwd, n orelse 1)),
             'e' => p.o.pushSlice(S.fmtU(a, S.func_depth + S.source_depth)),
             'h', '!' => p.o.pushSlice(S.fmtU(a, B.historyNext() - @intFromBool(!S.interactive and B.historyNext() > 0))),
-            'i', 'I' => p.o.pushSlice(S.lookup(a, "LINENO") orelse ""),
+            'I' => p.o.pushSlice(S.fmtU(a, S.fileLine(S.lineNow()) + @intFromBool(S.frames.items.len > 0 and S.frames.items[S.frames.items.len - 1].eval))), // zsh counts one too many in eval
+            'i' => p.o.pushSlice(S.lookup(a, "LINENO") orelse ""),
             'j' => {
                 var k: usize = 0;
                 for (S.jobs.items) |j| k += @intFromBool(j.num > 0 and j.state != .done);
                 p.o.pushSlice(S.fmtU(a, k));
             },
             'L' => p.o.pushSlice(S.getVar("SHLVL") orelse "1"),
-            'N' => p.o.pushSlice(if (S.frames.items.len > 0 and !same(S.frames.items[S.frames.items.len - 1].name, "main")) (if (same(S.frames.items[S.frames.items.len - 1].name, "source")) S.cur_source else S.frames.items[S.frames.items.len - 1].name) else S.script_name),
+            'N' => p.o.pushSlice(if (S.frames.items.len > 0 and !same(S.frames.items[S.frames.items.len - 1].name, "main")) frameName(S.frames.items[S.frames.items.len - 1]) else S.script_name),
             'x' => p.o.pushSlice(if (S.cur_source.len > 0) S.cur_source else S.script_name),
             'D' => p.o.pushSlice(strftime(a, arg orelse "%y-%m-%d", now)),
             'T' => p.o.pushSlice(strftime(a, "%K:%M", now)),
@@ -631,9 +799,18 @@ const Prompt = struct {
                 p.sgr("49");
             },
             'E' => p.o.pushSlice("\x01\x1b[K\x02"),
-            '{' => p.o.push(1),
-            '}' => p.o.push(2),
-            'G', 'H' => {},
+            // \x03 stands for a column that the text inside of %{ %} takes
+            '{' => {
+                p.nested += 1;
+                if (p.nested == 1) p.o.push(1);
+                if (n) |k| if (k > 0) p.o.pushN(3, @intCast(@min(k, 1000)));
+            },
+            '}' => {
+                if (p.nested == 1) p.o.push(2);
+                p.nested -|= 1;
+            },
+            'G' => p.o.pushN(3, @intCast(std.math.clamp(n orelse 1, 1, 1000))),
+            'H' => {},
             else => {},
         }
     }
@@ -655,7 +832,7 @@ pub fn promptMarked(a: Allocator, s0: []const u8) []const u8 {
 }
 pub fn unmarked(a: Allocator, s: []const u8) []const u8 {
     var o = u.Vec(u8).init(a);
-    for (s) |ch| if (ch != 1 and ch != 2) o.push(ch);
+    for (s) |ch| if (ch == 0 or ch > 3) o.push(ch);
     return o.items;
 }
 /// For print -P and ${(%)x}.
@@ -668,7 +845,7 @@ pub fn promptPlain(a: Allocator, s: []const u8) []const u8 {
 
 /// precmd, preexec, chpwd, zshexit, and the functions that add-zsh-hook adds to them
 pub fn hook(name: []const u8, args: Args) void {
-    var arena = std.heap.ArenaAllocator.init(u.alloc);
+    var arena = u.Arena.init(u.alloc);
     defer arena.deinit();
     const a = arena.allocator();
     var names = u.Vec([]const u8).init(a);
@@ -688,14 +865,16 @@ pub fn hook(name: []const u8, args: Args) void {
 
 // ===================== builtin commands =====================
 pub const builtin_names = [_][]const u8{
-    ".", ":", "add-zle-hook-widget", "add-zsh-hook", "alias", "autoload", "bg", "bindkey", "break", "builtin", "bye", "cd", "chdir", "command", "compaudit", "compdef", "compinit", "continue",
+    "-", ".", ":", "compadd", "compset", "comparguments", "compdescribe", "compvalues", "comptags", "comptry", "compquote", "compgroups", "compfiles", "add-zsh-hook", "alias", "autoload", "bg", "bindkey", "break", "builtin", "bye", "cd", "chdir", "command", "compaudit", "compdef", "compinit", "continue",
     "declare", "dirs", "disable", "disown", "echo", "echotc", "echoti", "emulate", "enable", "eval", "exec", "exit", "export", "false", "fc", "fg", "float", "functions", "getln", "getopts",
     "hash", "history", "integer", "is-at-least", "jobs", "kill", "let", "limit", "local", "log", "logout", "noglob", "popd", "print", "printf", "pushd", "pushln", "pwd", "r", "read", "readonly", "rehash",
     "return", "sched", "set", "setopt", "shift", "source", "stat", "strftime", "suspend", "test", "times", "trap", "true", "ttyctl", "type", "typeset", "ulimit", "umask", "unalias", "unfunction", "unhash",
-    "unlimit", "unset", "unsetopt", "vared", "wait", "whence", "where", "which", "zcompile", "zformat", "zle", "zmodload", "zparseopts", "zrecompile", "zstat", "zstyle", "[", "sysopen", "sysread", "syswrite", "syserror",
+    "unlimit", "unset", "unsetopt", "vared", "wait", "whence", "where", "which", "zcompile", "zformat", "zle", "zmodload", "zparseopts", "zrecompile", "zregexparse", "zstat", "zstyle", "[", "sysopen", "sysread", "syswrite", "syserror",
 };
+const module_commands = std.StaticStringMap([]const u8).initComptime(.{ .{ "zselect", "zsh/zselect" }, .{ "zpty", "zsh/zpty" }, .{ "ztcp", "zsh/net/tcp" }, .{ "zsocket", "zsh/net/socket" }, .{ "pcre_compile", "zsh/pcre" }, .{ "pcre_match", "zsh/pcre" }, .{ "pcre_study", "zsh/pcre" } });
 pub fn isBuiltin(name: []const u8) bool {
     if (same(name, "stat")) return loaded("zsh/stat");
+    if (module_commands.get(name)) |m| return loaded(m);
     if (std.mem.startsWith(u8, name, "zf_")) return loaded("zsh/files") and for ([_][]const u8{ "chgrp", "chmod", "chown", "ln", "mkdir", "mv", "rm", "rmdir", "sync" }) |x| {
         if (same(x, name[3..])) break true;
     } else false;
@@ -712,21 +891,26 @@ pub fn run(a: Allocator, argv: Args) ?u8 {
         .{ "set", set },               .{ "emulate", emulate },        .{ "autoload", autoload },   .{ "functions", functions },   .{ "unfunction", unfunction },
         .{ "typeset", typeset },       .{ "declare", typeset },        .{ "local", typeset },       .{ "integer", typeset },       .{ "float", typeset },
         .{ "export", typeset },        .{ "readonly", typeset },       .{ "whence", whence },       .{ "which", whence },          .{ "where", whence },
-        .{ "type", whence },           .{ "command", command },        .{ "zmodload", zmodload },   .{ "zstyle", zstyle },         .{ "bindkey", bindkey },
-        .{ "zle", zle },               .{ "vared", vared },            .{ "zparseopts", zparseopts }, .{ "strftime", strftimeCmd }, .{ "stat", zstat },
+        .{ "type", whence },           .{ "command", command },        .{ "zmodload", zmodload },   .{ "zstyle", zstyle },         .{ "bindkey", L.bindkey },
+        .{ "zle", L.zle },               .{ "vared", vared },            .{ "zparseopts", zparseopts }, .{ "strftime", strftimeCmd }, .{ "stat", zstat },
         .{ "zstat", zstat },           .{ "alias", alias },            .{ "unalias", unalias },     .{ "hash", hash },             .{ "unhash", unhash },
         .{ "rehash", unhash },         .{ "enable", enable },          .{ "disable", enable },      .{ "read", read },             .{ "shift", shift },
         .{ "unset", unsetCmd },        .{ "cd", cd },                  .{ "chdir", cd },            .{ "pushd", pushd },           .{ "popd", popd },
-        .{ "dirs", dirs }, .{ "getopts", getopts }, .{ "kill", kill }, .{ "sysopen", sysopen }, .{ "sysread", sysread }, .{ "syswrite", syswrite }, .{ "syserror", syserror }, .{ "umask", umask }, .{ "test", testing }, .{ "[", testing }, .{ "pwd", pwd },             .{ "zformat", zformat },        .{ "echoti", echoti },       .{ "echotc", echoti },         .{ "add-zsh-hook", addHook },
-        .{ "is-at-least", isAtLeast }, .{ "let", let },                .{ "compdef", nothing },     .{ "compinit", nothing },
-        .{ "zcompile", nothing }, .{ "zrecompile", nothing }, .{ "compaudit", nothing },      .{ "sched", nothing },          .{ "ttyctl", nothing },      .{ "log", nothing },           .{ "limit", nothing },
-        .{ "unlimit", nothing },       .{ "add-zle-hook-widget", nothing }, .{ "history", history }, .{ "getln", getln },          .{ "trap", trap },
+        .{ "dirs", dirs }, .{ "getopts", getopts }, .{ "kill", kill }, .{ "sysopen", sysopen }, .{ "sysread", sysread }, .{ "syswrite", syswrite }, .{ "syserror", syserror }, .{ "umask", umask }, .{ "test", testing }, .{ "[", testing }, .{ "pwd", pwd },             .{ "zformat", zformat }, .{ "zselect", M.zselect }, .{ "zpty", M.zpty }, .{ "ztcp", M.ztcp }, .{ "zsocket", M.zsocket }, .{ "pcre_compile", M.pcreCompile }, .{ "pcre_match", M.pcreMatch }, .{ "pcre_study", M.pcreStudy }, .{ "zregexparse", @import("sh_zregex.zig").zregexparse },        .{ "echoti", echoti },       .{ "echotc", echoti },         .{ "add-zsh-hook", addHook },
+        .{ "is-at-least", isAtLeast },
+        .{ "compadd", X.compadd }, .{ "compset", X.compset }, .{ "comparguments", V.comparguments }, .{ "compdescribe", V.compdescribe }, .{ "compvalues", V.compvalues },
+        .{ "comptags", V.comptags }, .{ "comptry", V.comptry }, .{ "compquote", V.compquote }, .{ "compgroups", V.compgroups }, .{ "compfiles", V.compfiles }, .{ "let", let },                .{ "compdef", nothing },     .{ "compinit", nothing },
+        .{ "zcompile", zcompile }, .{ "zrecompile", nothing }, .{ "compaudit", nothing },      .{ "sched", nothing },          .{ "ttyctl", nothing },      .{ "log", nothing },           .{ "limit", nothing },
+        .{ "unlimit", nothing },       .{ "history", history }, .{ "getln", getln },          .{ "trap", trap },
     });
-    if (map.get(name)) |f| return f(a, name, args);
+    if (map.get(name)) |f| {
+        if (f == L.zle or f == L.bindkey or f == vared) bring("zsh/zle") else if (f == zstyle or f == zformat or f == zparseopts) bring("zsh/zutil");
+        return f(a, name, args);
+    }
     if (std.mem.startsWith(u8, name, "zf_") and isBuiltin(name)) return S.runExternal(a, std.mem.concat(a, []const u8, &.{ &.{name[3..]}, args }) catch return 1);
     if (same(name, "bye")) return S.runEngine(a, std.mem.concat(a, []const u8, &.{ &.{"exit"}, args }) catch return 1);
     if (same(name, "noglob")) return if (args.len == 0) 0 else S.runNamed(a, args);
-    if (same(name, "r")) return S.runEngine(a, &.{ "fc", "-e", "-" });
+    if (same(name, "r")) return B.zshFc(a, "r", args);
     return null;
 }
 /// Is the next argument an option? "--" ends them and is taken away.
@@ -735,6 +919,58 @@ fn option(args: *Args) bool {
     if (!same(args.*[0], "--")) return true;
     args.* = args.*[1..];
     return false;
+}
+/// Scripts are read as they are; a .zwc file only says what it stands for, and the real zsh passes over it.
+fn zcompile(a: Allocator, name: []const u8, args0: Args) u8 {
+    const magic = "cmdbox zwc\n";
+    var args = args0;
+    var given: [128]bool = @splat(false);
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') : (args = args[1..]) {
+        if (same(args[0], "--")) {
+            args = args[1..];
+            break;
+        }
+        for (args[0][1..]) |ch| {
+            if (std.mem.indexOfScalar(u8, "tUMRcmzka", ch) == null) return warn(name, "bad option: -{c}", .{ch});
+            given[ch] = true;
+        }
+    }
+    if (given['k'] and given['z'] or given['R'] and given['M'] or given['c'] and (given['U'] or given['k'] or given['z']) or !(given['c'] or given['a']) and given['m'])
+        return warn(name, "illegal combination of options", .{});
+    if (args.len == 0) return warn(name, "too few arguments", .{});
+    const file = if (std.mem.endsWith(u8, args[0], ".zwc")) args[0] else text(a, "{s}.zwc", .{args[0]});
+    if (given['t']) {
+        const data = S.readWhole(file) orelse return warn(name, "can't open zwc file: {s}", .{file});
+        if (!std.mem.startsWith(u8, data, magic)) return warn(name, "invalid zwc file: {s}", .{file});
+        const list = data[magic.len..];
+        if (args.len == 1) {
+            u.out("zwc file (read) for zsh-5.9\n");
+            u.out(list);
+            return 0;
+        }
+        next: for (args[1..]) |x| {
+            var it = std.mem.tokenizeScalar(u8, list, '\n');
+            while (it.next()) |y| if (same(x, y)) continue :next;
+            return 1;
+        }
+        return 0;
+    }
+    var o = u.Vec(u8).init(a);
+    o.pushSlice(magic);
+    const live = given['c'] or given['a'];
+    const names = if (live or args.len > 1) args[1..] else args;
+    for (names) |x| {
+        if (live) {
+            if (S.funcs.get(x) == null) return warn(name, "no such function: {s}", .{x});
+        } else if (u.stat(x, true) == null) return warn(name, "can't open file: {s}", .{x});
+        o.pushSlice(x);
+        o.push('\n');
+    }
+    _ = linux.unlink(u.zstr(file));
+    const out = u.File.open(file, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o444) orelse return warn(name, "can't write zwc file: {s}", .{file});
+    defer out.close();
+    if (!out.write(o.items)) return warn(name, "can't write zwc file: {s}", .{file});
+    return 0;
 }
 fn nothing(_: Allocator, _: []const u8, _: Args) u8 {
     return 0;
@@ -879,9 +1115,10 @@ fn print(a: Allocator, name: []const u8, args0: Args) u8 {
     options: while (args.len > 0 and args[0].len > 0 and args[0][0] == '-') {
         const w = args[0];
         args = args[1..];
-        if (w.len == 1 or w[1] == '-') break;
+        if (w.len == 1 or same(w, "--")) break;
         var i: usize = 1;
         while (i < w.len) : (i += 1) switch (w[i]) {
+            '-' => {},
             'r' => raw = true,
             'R' => {
                 raw = true;
@@ -899,7 +1136,9 @@ fn print(a: Allocator, name: []const u8, args0: Args) u8 {
             'D' => dirs_too = true,
             'o', 'O' => sort = w[i],
             'i' => fold = true,
-            'c' => columns = 1 << 20, // as many as fit
+            'c' => if (columns == 0) {
+                columns = 1 << 20;
+            }, // as many as fit
             'a' => across = true,
             's', 'S', 'z' => to = w[i],
             'p' => fd = S.coproc_ends[1],
@@ -968,11 +1207,15 @@ fn print(a: Allocator, name: []const u8, args0: Args) u8 {
         _ = S.setVar("REPLY", reply);
     } else if (columns > 0) {
         // -c and -C N
-        var wide: usize = 0;
-        for (list.items) |x| wide = @max(wide, S.charCount(x));
-        wide += 2;
         const n = list.items.len;
-        const cols = if (columns < 1 << 20) columns else @max(@as(usize, 1), (std.fmt.parseInt(usize, S.getVar("COLUMNS") orelse "80", 10) catch 80) / wide);
+        var wide: usize = 0;
+        for (list.items, 0..) |x, k| {
+            // the last column does not count
+            if (columns < 1 << 20) if (if (across) k % columns == columns - 1 else k >= (n + columns - 1) / columns * (columns - 1)) continue;
+            wide = @max(wide, term.width(x));
+        }
+        wide += 2;
+        const cols = if (columns < 1 << 20) @max(columns, 1) else @max(@as(usize, 1), ((std.fmt.parseInt(usize, S.getVar("COLUMNS") orelse "80", 10) catch 80) + 1) / wide);
         const rows = (n + cols - 1) / @max(cols, 1);
         for (0..rows) |r| {
             for (0..cols) |k| {
@@ -980,7 +1223,7 @@ fn print(a: Allocator, name: []const u8, args0: Args) u8 {
                 if (at >= n) break;
                 o.pushSlice(list.items[at]);
                 const next = if (across) at + 1 else at + rows;
-                if (k + 1 < cols and next < n) o.pushN(' ', wide - S.charCount(list.items[at]));
+                if (k + 1 < cols and next < n) o.pushN(' ', wide -| term.width(list.items[at]));
             }
             o.push('\n');
         }
@@ -1226,22 +1469,37 @@ fn printFunction(a: Allocator, name: []const u8) void {
     @import("sh_zprint.zig").function(&o, name, S.funcs.get(name).?);
     u.out(o.items);
 }
+fn setTrace(n: []const u8, mark: u8) void {
+    if (mark == '+') {
+        _ = traced.remove(n);
+    } else if (traced.getPtr(n)) |m| {
+        m.* = mark;
+    } else traced.put(u.alloc, S.own(n), mark) catch {};
+}
+pub var traced: std.StringHashMapUnmanaged(u8) = .empty; // name -> t or T
 fn functions(a: Allocator, name: []const u8, args: Args) u8 {
+    var mark: u8 = 0;
+    var plus = false;
+    var str = false;
     var i: usize = 0;
     var kind: u8 = 0;
     var match = false;
     while (i < args.len and args[i].len > 1 and (args[i][0] == '-' or args[i][0] == '+')) : (i += 1) for (args[i][1..]) |ch| switch (ch) {
-        'M', 'c', 'u' => kind = if (args[i][0] == '+') '+' else ch,
+        't', 'T' => mark = if (args[i][0] == '+') '+' else ch,
+        'M' => {
+            kind = ch;
+            plus = args[i][0] == '+';
+        },
+        'c', 'u' => kind = if (args[i][0] == '+') '+' else ch,
         'm' => match = true,
+        's' => str = true,
         else => {},
     };
     const rest = args[i..];
     switch (kind) {
         'M' => {
             // a function for $(( ))
-            if (rest.len == 0) return 0;
-            put(&math_functions, rest[0], if (rest.len > 3) rest[3] else rest[0]);
-            return 0;
+            return mathCommand(a, name, rest, !plus, match, str);
         },
         '+' => return 0,
         'c' => {
@@ -1252,6 +1510,20 @@ fn functions(a: Allocator, name: []const u8, args: Args) u8 {
         },
         'u' => if (rest.len > 0) return autoload(a, name, rest),
         else => {},
+    }
+    if (mark != 0) {
+        if (rest.len == 0) {
+            for (sortedKeys(a, S.funcs)) |n| if (traced.get(n)) |m| if (m == mark) printFunction(a, n);
+            return 0;
+        }
+        var bad: u8 = 0;
+        for (rest) |x| {
+            if (match) {
+                var p = G.Pattern.init(a, x);
+                for (sortedKeys(a, S.funcs)) |n| if (p.matches(n)) setTrace(n, mark);
+            } else if (S.funcs.contains(x)) setTrace(x, mark) else bad = 1;
+        }
+        return bad;
     }
     if (rest.len == 0) {
         for (sortedKeys(a, S.funcs)) |n| printFunction(a, n);
@@ -1298,13 +1570,10 @@ fn printVar(a: Allocator, name: []const u8, v: S.Var, form: Form) void {
         o.pushSlice(if (v.exported and v.arr == null) "export" else "typeset");
         _ = local;
         if (v.integer and v.digits > 0) {
-            flags.push(' ');
             flags.pushSlice(S.fmtU(a, v.digits));
         } else if (v.float != 0) {
-            flags.push(' ');
-            flags.pushSlice(S.fmtU(a, if (v.digits == 0) 10 else v.digits));
+            if (v.digits != 0 and v.digits != 10) flags.pushSlice(S.fmtU(a, v.digits));
         } else if (v.justify != 0) {
-            flags.push(' ');
             flags.pushSlice(S.fmtU(a, v.width));
         }
         if (flags.items.len > 0) {
@@ -1314,11 +1583,25 @@ fn printVar(a: Allocator, name: []const u8, v: S.Var, form: Form) void {
         o.push(' ');
     }
     o.pushSlice(name);
-    if (form != .quiet) {
+    if (form != .quiet and !(v.hideval and form == .plain)) {
         o.push('=');
         if (v.arr) |ar| {
             o.push('(');
-            for (ar.keys.items, ar.vals.items) |k, x| {
+            const order = a.alloc(usize, ar.vals.items.len) catch return;
+            for (order, 0..) |*x, n| x.* = n;
+            if (ar.assoc) u.sort(usize, order, ar.keys.items, struct {
+                fn less(keys: []const []const u8, x: usize, y: usize) bool {
+                    // zsh compares signed characters
+                    for (keys[x], 0..) |ch, n| {
+                        if (n >= keys[y].len) return false;
+                        if (ch != keys[y][n]) return @as(i8, @bitCast(ch)) < @as(i8, @bitCast(keys[y][n]));
+                    }
+                    return keys[x].len < keys[y].len;
+                }
+            }.less);
+            for (order) |n| {
+                const k = if (ar.assoc) ar.keys.items[n] else "";
+                const x = ar.vals.items[n];
                 o.push(' ');
                 if (ar.assoc) {
                     o.push('[');
@@ -1377,6 +1660,20 @@ fn typeset(a: Allocator, name: []const u8, args: Args) u8 {
         }
     }
     const names = args[i..];
+    if (off.isSet('f')) {
+        // the names of functions
+        var st: u8 = 0;
+        const all = sortedKeys(a, S.funcs);
+        if (names.len == 0) for (all) |n| u.outf("{s}\n", .{n});
+        for (names) |x| if (off.isSet('m') or given.isSet('m')) {
+            var p = G.Pattern.init(a, x);
+            for (all) |n| if (p.matches(n)) u.outf("{s}\n", .{n});
+        } else if (S.funcs.contains(x)) u.outf("{s}\n", .{x}) else {
+            st = 1;
+        };
+        return st;
+    }
+    if (given.isSet('f') and given.isSet('m') and !given.isSet('u')) return functions(a, name, std.mem.concat(a, []const u8, &.{ &.{"-m"}, names }) catch return 1);
     if (given.isSet('f')) return if (given.isSet('u')) autoload(a, name, names) else functions(a, name, names);
     if (given.isSet('x') and !same(name, "local") and Z.opt(.globalexport)) given.set('g');
     if (names.len == 0) {
@@ -1407,6 +1704,13 @@ fn typeset(a: Allocator, name: []const u8, args: Args) u8 {
     }
     var st: u8 = 0;
     for (names) |x| {
+        if (given.isSet('m') or off.isSet('m')) {
+            var p = G.Pattern.init(a, x);
+            for (S.sortedVarNames(a)) |n| if (p.matches(n)) {
+                if (off.isSet('m')) u.outf("{s}\n", .{n}) else printVar(a, n, S.vars.get(n).?, if (given.isSet('p')) .typeset else .plain);
+            };
+            continue;
+        }
         const eq = std.mem.indexOfScalar(u8, x, '=');
         var nm = x[0..(eq orelse x.len)];
         var append = false;
@@ -1416,11 +1720,6 @@ fn typeset(a: Allocator, name: []const u8, args: Args) u8 {
         }
         if (S.splitSubscript(nm)) |part| {
             _ = Z.setPart(a, part.name, part.sub, .{ .s = if (eq) |e| x[e + 1 ..] else "" }, append) catch return 1;
-            continue;
-        }
-        if (given.isSet('m')) {
-            var p = G.Pattern.init(a, nm);
-            for (S.sortedVarNames(a)) |n| if (p.matches(n)) printVar(a, n, S.vars.get(n).?, .plain);
             continue;
         }
         if (!P.Parser.validName(nm)) {
@@ -1433,15 +1732,31 @@ fn typeset(a: Allocator, name: []const u8, args: Args) u8 {
         }
         const pending = S.isPending(nm); // name=(...) follows
         const local = S.func_depth > 0 and !given.isSet('g');
+        if (same(nm, "SECONDS") and !given.isSet('h') and !S.vars.contains(nm)) {
+            if (local and !S.seconds.local) S.seconds = .{ .start = S.Seconds.now(), .local = true, .inner = true };
+            if (given.isSet('F') or given.isSet('E') or given.isSet('i')) {
+                S.seconds.float = if (given.isSet('F')) 'F' else if (given.isSet('E')) 'E' else 0;
+                S.seconds.digits = @intCast(@min(digits orelse 0, 250));
+            }
+            if (eq) |e| S.seconds.set(x[e + 1 ..]);
+            continue;
+        }
         const here = !local or S.isLocalHere(nm);
         const typed = for ("aAiEFLRZulrxUHhTt") |ch| {
             if (given.isSet(ch) or off.isSet(ch)) break true;
         } else false;
+        if (local and !here and off.isSet('h') and eq == null and !pending and !S.vars.contains(nm) and special(a, nm) != null) continue; // stays what it is
         if (local and !here) {
             S.makeLocal(nm);
+            if (!typed and !given.isSet('h') and Z.tieOf(nm) != null and std.ascii.isLower(nm[0])) {
+                if (S.getOrCreateVar(nm)) |v| S.setArr(v, S.newArr(false));
+                Z.changed(a, nm);
+            }
+        } else if (eq == null and same(nm, "region_highlight") and !here) {
+            continue; // the editor has it
         } else if (eq == null and !typed and !pending) {
             if (S.vars.get(nm)) |v| {
-                if (!Z.opt(.typesetsilent)) printVar(a, nm, v, .plain);
+                if (!Z.opt(.typesetsilent) and !given.isSet('g')) printVar(a, nm, v, .plain);
                 continue;
             }
         }
@@ -1455,6 +1770,10 @@ fn typeset(a: Allocator, name: []const u8, args: Args) u8 {
             if (existed and v.arr == null and v.val.len > 0 and !local) S.arrPut(ar, "0", v.val);
             S.setArr(v, ar);
         }
+        if (given.isSet('h')) v.hide = true;
+        if (given.isSet('H')) v.hideval = true;
+        if (off.isSet('h')) v.hide = false;
+        if (off.isSet('H')) v.hideval = false;
         if (given.isSet('U')) v.unique = true;
         if (off.isSet('U')) v.unique = false;
         if (given.isSet('i') or given.isSet('E') or given.isSet('F')) {
@@ -1693,6 +2012,9 @@ fn getln(a: Allocator, _: []const u8, args: Args) u8 {
 
 fn vared(a: Allocator, name: []const u8, args: Args) u8 {
     var prompt: []const u8 = "";
+    var right: []const u8 = "";
+    var map: []const u8 = "main";
+    var vicmd: []const u8 = "vicmd";
     var i: usize = 0;
     var create = false;
     while (i < args.len and args[i].len > 1 and args[i][0] == '-') : (i += 1) for (args[i][1..]) |ch| switch (ch) {
@@ -1700,6 +2022,9 @@ fn vared(a: Allocator, name: []const u8, args: Args) u8 {
             if (i + 1 >= args.len) return 1;
             i += 1;
             if (ch == 'p') prompt = promptMarked(a, args[i]);
+            if (ch == 'r') right = promptMarked(a, args[i]);
+            if (ch == 'M') map = args[i];
+            if (ch == 'm') vicmd = args[i];
             break;
         },
         'c' => create = true,
@@ -1708,7 +2033,13 @@ fn vared(a: Allocator, name: []const u8, args: Args) u8 {
     if (i >= args.len) return warn(name, "not enough arguments", .{});
     const v = Z.fetch(a, args[i]);
     if (!v.set and !create) return warn(name, "no such variable: {s}", .{args[i]});
-    const t = B.readEdited(a, prompt, Z.joined(a, v)) orelse return 1;
+    const outer_name = L.vared_name;
+    L.vared_name = args[i];
+    defer L.vared_name = outer_name;
+    const t = switch (L.read(.{ .prompt = prompt, .right = right, .initial = Z.joined(a, v), .keymap = map, .vicmd = vicmd, .vared = true })) {
+        .line => |x| x,
+        else => return 1,
+    };
     return @intFromBool(!(if (v.arr) Z.setList(a, args[i], Z.splitBlank(a, t)) else S.setVar(args[i], t)));
 }
 
@@ -1945,28 +2276,101 @@ fn unhash(a: Allocator, name: []const u8, args0: Args) u8 {
 fn enable(a: Allocator, name: []const u8, args0: Args) u8 {
     var args = args0;
     var kind: u8 = 'b';
-    while (option(&args)) : (args = args[1..]) kind = args[0][1];
-    const on = name[0] == 'e';
-    if (kind != 'b') {
-        // functions and aliases can only be taken away
-        if (on) return 0;
-        for (args) |x| if (kind == 'f') S.dropFunction(x) else if (kind == 'a') {
-            _ = S.aliases.remove(x);
-        };
-        return 0;
-    }
-    if (args.len == 0) {
-        for (builtin_names) |x| if (S.isDisabled(x) != on) u.outf("{s}\n", .{x});
-        return 0;
-    }
-    var st: u8 = 0;
-    for (args) |x| if (isBuiltin(x)) {
-        if (on) _ = S.disabled.remove(x) else S.disabled.put(u.alloc, S.own(x), {}) catch {};
+    var match = false;
+    while (option(&args)) : (args = args[1..]) for (args[0][1..]) |x| if (x == 'm') {
+        match = true;
     } else {
-        st = warn(name, "no such hash table element: {s}", .{x});
+        kind = x;
     };
-    _ = a;
+    const on = name[0] == 'e';
+    const none = "no such hash table element: {s}";
+    var st: u8 = 0;
+    switch (kind) {
+        'f' => {
+            const from = if (on) &off_funcs else &S.funcs;
+            if (args.len == 0) for (sortedKeys(a, from.*)) |x| {
+                u.outf("{s} () {{\n", .{x});
+                u.outf("{s}\n}}\n", .{bodyText(a, from.get(x).?)});
+            };
+            for (chosen(a, sortedKeys(a, from.*), args, match)) |x| {
+                const body = from.get(x) orelse {
+                    st = warn(name, none, .{x});
+                    continue;
+                };
+                const key = S.own(x);
+                if (on) {
+                    _ = off_funcs.remove(x);
+                    S.funcs.put(u.alloc, key, body) catch {};
+                } else {
+                    S.dropFunction(x);
+                    off_funcs.put(u.alloc, key, body) catch {};
+                }
+            }
+        },
+        'a', 's' => {
+            for ([_]*Texts{ if (on) &off_aliases else &S.aliases, if (on) &off_galiases else &galiases, if (on) &off_saliases else &saliases }, [_]*Texts{ if (on) &S.aliases else &off_aliases, if (on) &galiases else &off_galiases, if (on) &saliases else &off_saliases }, 0..) |from, to, i| {
+                if ((kind == 's') != (i == 2)) continue;
+                if (args.len == 0) for (sortedKeys(a, from.*)) |x| u.outf("{s}={s}\n", .{ x, quote(a, from.get(x).?) });
+                for (chosen(a, sortedKeys(a, from.*), args, match)) |x| if (from.get(x)) |t| {
+                    put(to, x, t);
+                    _ = from.remove(x);
+                } else if (i != 1 and (i == 2 or !(if (on) off_galiases else galiases).contains(x))) {
+                    st = warn(name, none, .{x});
+                };
+            }
+        },
+        'r', 'p' => {
+            const all: Args = if (kind == 'r') &reserved else &pattern_signs;
+            const off = if (kind == 'r') &P.words_off else &off_patterns;
+            if (args.len == 0) for (all) |x| if (contains(off.items, x) != on) u.outf("{s}\n", .{x});
+            for (chosen(a, all, args, match)) |x| if (!contains(all, x)) {
+                st = if (kind == 'p') warn(name, "invalid pattern: {s}", .{x}) else warn(name, none, .{x});
+            } else if (on) {
+                for (off.items, 0..) |y, i| if (same(y, x)) {
+                    std.mem.copyForwards([]const u8, off.items[i .. off.items.len - 1], off.items[i + 1 ..]);
+                    off.items.len -= 1;
+                    break;
+                };
+            } else if (!contains(off.items, x)) off.push(S.own(x));
+        },
+        else => {
+            if (args.len == 0) for (builtin_names) |x| if (S.isDisabled(x) != on) u.outf("{s}\n", .{x});
+            for (chosen(a, &builtin_names, args, match)) |x| if (isBuiltin(x)) {
+                if (on) _ = S.disabled.remove(x) else S.disabled.put(u.alloc, S.own(x), {}) catch {};
+            } else {
+                st = warn(name, none, .{x});
+            };
+        },
+    }
     return st;
+}
+var off_funcs: @TypeOf(S.funcs) = .{};
+var off_aliases: Texts = .{};
+var off_galiases: Texts = .{};
+var off_saliases: Texts = .{};
+var off_patterns = u.Vec([]const u8).init(u.alloc);
+const pattern_signs = [_][]const u8{ "|", "~", "(", "?", "*", "[", "<", "^", "#", "?(", "*(", "+(", "!(", "@(" };
+fn contains(list: Args, x: []const u8) bool {
+    for (list) |y| if (same(x, y)) return true;
+    return false;
+}
+/// The names that are given, or with -m the ones that fit the patterns.
+fn chosen(a: Allocator, all: Args, args: Args, match: bool) Args {
+    if (!match) return args;
+    var o = u.Vec([]const u8).init(a);
+    for (args) |x| {
+        var p = G.Pattern.init(a, x);
+        for (all) |n| if (p.matches(n)) o.push(n);
+    }
+    return o.items;
+}
+fn groupNames(a: Allocator) Args {
+    var ids: [128]c.gid_t = undefined;
+    const n = c.getgroups(ids.len, &ids);
+    var o = u.Vec([]const u8).init(a);
+    for (ids[0..@intCast(@max(n, 0))]) |id| if (c.getgrgid(id)) |g| o.push(a.dupe(u8, std.mem.span(g.*.gr_name)) catch continue);
+    if (o.items.len == 0) if (c.getgrgid(linux.getegid())) |g| o.push(a.dupe(u8, std.mem.span(g.*.gr_name)) catch "");
+    return o.items;
 }
 
 // ----- directories
@@ -2481,10 +2885,23 @@ const known_modules = [_][]const u8{
     "net/socket", "net/tcp", "param/private", "parameter", "pcre", "random", "regex", "rlimits", "sched", "stat", "system", "termcap", "terminfo", "watch", "zftp", "zle", "zleparameter", "zprof", "zpty", "zselect", "zutil",
 };
 /// The ones whose commands are not there.
-const missing_modules = [_][]const u8{ "attr", "cap", "clone", "curses", "example", "net/socket", "net/tcp", "pcre", "zftp", "zpty", "zselect" };
-fn loaded(name: []const u8) bool {
+const missing_modules = [_][]const u8{ "attr", "cap", "clone", "curses", "example", "zftp" };
+pub fn loaded(name: []const u8) bool {
     for (modules.items) |x| if (same(x, name)) return true;
     return false;
+}
+// what a shell with a line editor has loaded when the first plugin asks
+const at_once = std.StaticStringMap(void).initComptime(.{ .{"zsh/zle"}, .{"zsh/parameter"}, .{"zsh/zleparameter"}, .{"zsh/zutil"}, .{"zsh/main"}, .{"zsh/complete"} });
+/// Is there a module for this operator of [[ ]]?
+pub fn condition(op: []const u8) bool {
+    return same(op, "-pcre-match") and loaded("zsh/pcre") or same(op, "-regex-match") and loaded("zsh/regex");
+}
+pub fn frameName(f: anytype) []const u8 {
+    return if (same(f.name, "source")) f.source else if (same(f.name, "main")) S.script_name else f.name;
+}
+/// Some builtins bring their module with them.
+pub fn bring(module: []const u8) void {
+    if (!loaded(module)) modules.push(S.own(module));
 }
 fn zmodload(_: Allocator, name: []const u8, args0: Args) u8 {
     var args = args0;
@@ -2499,7 +2916,7 @@ fn zmodload(_: Allocator, name: []const u8, args0: Args) u8 {
     var st: u8 = 0;
     for (args) |x| {
         if (flags.isSet('e')) {
-            if (!loaded(x)) st = 1;
+            if (!loaded(x) and !(S.interactive and at_once.has(x))) st = 1;
             continue;
         }
         if (flags.isSet('u')) {
@@ -2545,7 +2962,7 @@ fn findStyle(a: Allocator, context: []const u8, name: []const u8) ?Args {
     const s = best orelse return null;
     if (!s.eval) return s.vals;
     S.dropVar("reply");
-    _ = S.evalString(std.mem.join(a, " ", s.vals) catch return null);
+    _ = S.evalAs("style", std.mem.join(a, " ", s.vals) catch return null);
     return dupList(a, Z.fetch(a, "reply").list);
 }
 fn isTrue(x: []const u8) bool {
@@ -2635,194 +3052,340 @@ fn zstyle(a: Allocator, name: []const u8, args0: Args) u8 {
         else => return warn(name, "bad option: -{c}", .{kind}),
     }
 }
+const Formatter = struct {
+    a: Allocator,
+    specs: [256]?[]const u8 = @splat(null),
+    presence: bool,
+    o: u.Vec(u8),
+    f: []const u8,
+
+    /// Text from i to `stop` (0: the end); where that is, or null when it is missing.
+    fn part(z: *Formatter, from: usize, stop: u8, skip: bool) ?usize {
+        const f = z.f;
+        var i = from;
+        while (i < f.len and (stop == 0 or f[i] != stop)) : (i += 1) {
+            if (f[i] != '%') {
+                if (!skip) z.o.push(f[i]);
+                continue;
+            }
+            const start = i;
+            i += 1;
+            var right = i < f.len and f[i] == '-';
+            if (right) i += 1;
+            const min = z.number(&i);
+            const test_ = i < f.len and f[i] == '(';
+            if (test_ and i + 1 < f.len and f[i + 1] == '-') {
+                right = true;
+                i += 1;
+            }
+            var max: ?usize = null;
+            if (i < f.len and (f[i] == '.' or test_)) {
+                i += 1;
+                max = z.number(&i);
+            }
+            if (i >= f.len) {
+                if (!skip) z.o.pushSlice(f[start..]);
+                return if (stop == 0) f.len else null;
+            }
+            const spec = z.specs[f[i]];
+            if (test_) {
+                const want: i64 = @intCast(min orelse max orelse 0);
+                var not: bool = undefined;
+                if (spec != null and spec.?.len > 0) {
+                    if (z.presence) {
+                        const have: i64 = if (want != 0) @intCast(term.width(spec.?)) else 1;
+                        not = if (right) want < have else want >= have;
+                    } else not = (Z.calc(z.a, spec.?) catch return null).int() != (if (right) -want else want);
+                } else not = if (z.presence) !right else want != 0;
+                i += 1;
+                if (i >= f.len) return null;
+                i = z.part(i + 1, f[i], skip or not) orelse return null;
+                i = z.part(i + 1, ')', skip or !not) orelse return null;
+            } else if (skip) {
+                continue;
+            } else if (spec) |x| {
+                const len = @min(x.len, max orelse x.len);
+                const pad = (min orelse 0) -| len;
+                if (right) z.o.pushN(' ', pad);
+                z.o.pushSlice(x[0..len]);
+                if (!right) z.o.pushN(' ', pad);
+            } else z.o.pushSlice(f[start .. i + 1]);
+        }
+        return i;
+    }
+    fn number(z: *Formatter, i: *usize) ?usize {
+        const from = i.*;
+        while (i.* < z.f.len and std.ascii.isDigit(z.f[i.*])) i.* += 1;
+        return if (i.* > from) std.fmt.parseInt(usize, z.f[from..i.*], 10) catch 0 else null;
+    }
+};
 fn zformat(a: Allocator, name: []const u8, args: Args) u8 {
     if (args.len < 3) return warn(name, "not enough arguments", .{});
-    if (same(args[0], "-f")) {
+    if (args[0].len != 2 or args[0][0] != '-') return warn(name, "invalid argument: {s}", .{args[0]});
+    const how = args[0][1];
+    if (how == 'f' or how == 'F') {
         // %c is replaced by what c:text gives
-        const f = args[2];
-        var o = u.Vec(u8).init(a);
-        var i: usize = 0;
-        while (i < f.len) : (i += 1) {
-            if (f[i] != '%' or i + 1 >= f.len) {
-                o.push(f[i]);
-                continue;
-            }
-            i += 1;
-            const from = i;
-            while (i < f.len and (std.ascii.isDigit(f[i]) or f[i] == '-' or f[i] == '.')) i += 1;
-            if (i >= f.len) break;
-            const width = std.fmt.parseInt(usize, std.mem.trimStart(u8, f[from..i], "-"), 10) catch 0;
-            if (f[i] == '%') {
-                o.push('%');
-                continue;
-            }
-            if (f[i] == '(' and i + 2 < f.len) {
-                // %(c.yes.no): is the number of c this one?
-                const want = std.fmt.parseInt(i64, f[from..i], 10) catch 0;
-                const ch = f[i + 1];
-                const mid = std.mem.indexOfScalarPos(u8, f, i + 3, f[i + 2]) orelse break;
-                const end = std.mem.indexOfScalarPos(u8, f, mid + 1, ')') orelse break;
-                var val: i64 = 0;
-                for (args[3..]) |x| if (x.len > 1 and x[0] == ch and x[1] == ':') {
-                    val = (Z.calc(a, x[2..]) catch return 1).int();
-                };
-                o.pushSlice(if (val == want) f[i + 3 .. mid] else f[mid + 1 .. end]);
-                i = end;
-                continue;
-            }
-            for (args[3..]) |x| if (x.len > 1 and x[0] == f[i] and x[1] == ':') {
-                o.pushSlice(x[2..]);
-                if (width > x.len - 2) o.pushN(' ', width - (x.len - 2));
-                break;
-            } else {} else {
-                o.push('%');
-                o.push(f[i]);
-            }
+        var z = Formatter{ .a = a, .presence = how == 'F', .o = u.Vec(u8).init(a), .f = args[2] };
+        z.specs['%'] = "%";
+        z.specs[')'] = ")";
+        for (args[3..]) |x| {
+            if (x.len < 2 or x[0] == '-' or x[0] == '.' or std.ascii.isDigit(x[0]) or x[1] != ':') return warn(name, "invalid argument: {s}", .{x});
+            z.specs[x[0]] = x[2..];
         }
-        return @intFromBool(!S.setVar(args[1], o.items));
+        _ = z.part(0, 0, false);
+        return @intFromBool(!S.setVar(args[1], z.o.items));
     }
+    if (how != 'a') return warn(name, "invalid option: -{c}", .{how});
     // -a array separator left:right ...
+    const Row = struct { left: []const u8, right: ?[]const u8 };
+    var rows = u.Vec(Row).init(a);
     var wide: usize = 0;
-    for (args[3..]) |x| wide = @max(wide, std.mem.indexOfScalar(u8, x, ':') orelse 0);
-    var o = u.Vec([]const u8).init(a);
     for (args[3..]) |x| {
-        const k = std.mem.indexOfScalar(u8, x, ':') orelse {
-            o.push(x);
-            continue;
-        };
-        var line = u.Vec(u8).init(a);
-        line.pushSlice(x[0..k]);
-        line.pushN(' ', wide - k);
-        line.pushSlice(args[2]);
-        line.pushSlice(x[k + 1 ..]);
-        o.push(line.items);
+        var left = u.Vec(u8).init(a);
+        var i: usize = 0;
+        while (i < x.len and x[i] != ':') : (i += 1) {
+            if (x[i] == '\\' and i + 1 < x.len) i += 1;
+            left.push(x[i]);
+        }
+        const more = i + 1 < x.len;
+        if (more) wide = @max(wide, term.width(left.items));
+        rows.push(.{ .left = left.items, .right = if (more) x[i + 1 ..] else null });
     }
+    var o = u.Vec([]const u8).init(a);
+    for (rows.items) |r| if (r.right) |right| {
+        var line = u.Vec(u8).init(a);
+        line.pushSlice(r.left);
+        line.pushN(' ', wide - term.width(r.left));
+        line.pushSlice(args[2]);
+        line.pushSlice(right);
+        o.push(line.items);
+    } else o.push(r.left);
     return @intFromBool(!Z.setList(a, args[1], o.items));
 }
 
+const OptValue = struct { name: []const u8, arg: ?[]const u8 = null, joined: ?[]const u8 = null };
+const OptArray = struct { name: []const u8, num: isize = 0, vals: u.Vec(*OptValue) };
+const OptSpec = struct {
+    name: []const u8,
+    arg: bool = false,
+    optional: bool = false,
+    same: bool = false,
+    many: bool = false,
+    map: bool = false,
+    busy: bool = false,
+    to: ?*OptArray = null,
+    vals: u.Vec(*OptValue),
+};
+
+fn optSpec(specs: []*OptSpec, name: []const u8) ?*OptSpec {
+    for (specs) |s| if (same(s.name, name)) return s;
+    return null;
+}
+
+/// The option that -M sends this one to; null for a cycle.
+fn optMapped(specs: []*OptSpec, s: *OptSpec) ?*OptSpec {
+    if (!s.map) return s;
+    const m = optSpec(specs, s.to.?.name) orelse return s;
+    if (m == s) {
+        s.map = false;
+        return s;
+    }
+    if (m.busy) return null;
+    s.busy = true;
+    defer s.busy = false;
+    return optMapped(specs, m);
+}
+
+fn optAdd(a: Allocator, specs: []*OptSpec, given: *OptSpec, arg: ?[]const u8) void {
+    const s = optMapped(specs, given) orelse given;
+    var v: *OptValue = undefined;
+    const fresh = s.many or s.vals.items.len == 0;
+    if (fresh) {
+        v = a.create(OptValue) catch return;
+        v.* = .{ .name = std.mem.concat(a, u8, &.{ "-", given.name }) catch return };
+    } else v = s.vals.items[0];
+    v.arg = arg;
+    v.joined = null;
+    if (arg != null and !(s.arg and !s.optional and !s.same))
+        v.joined = std.mem.concat(a, u8, &.{ "-", s.name, arg.? }) catch return;
+    if (s.to) |to| {
+        to.num += 1;
+        if (fresh) to.vals.push(v);
+    }
+    if (fresh) s.vals.push(v);
+}
+
 fn zparseopts(a: Allocator, name: []const u8, args0: Args) u8 {
-    const Spec = struct { name: []const u8, arg: u8 = 0, joined: bool = false, plus: bool = false, to: []const u8 = "", got: u.Vec([]const u8), alias: ?[]const u8 = null };
     var args = args0;
     var remove = false;
     var extract = false;
     var fail = false;
     var keep = false;
-    var array: []const u8 = "";
-    var assoc: []const u8 = "";
+    var map = false;
+    var default: ?*OptArray = null;
+    var assoc: ?[]const u8 = null;
     var from: []const u8 = "argv";
-    while (option(&args)) : (args = args[1..]) {
-        if (args[0][1] == '-' or args[0].len == 1) {
+    var arrays = u.Vec(*OptArray).init(a);
+    while (args.len > 0 and args[0].len > 0 and args[0][0] == '-') {
+        const o = args[0];
+        if (o.len == 1 or same(o, "--")) {
             args = args[1..];
             break;
         }
-        const ch = args[0][1];
-        if (std.mem.indexOfScalar(u8, "aAv", ch) != null) {
-            var v = args[0][2..];
+        const ch = o[1];
+        if (ch == 'a' or ch == 'A' or ch == 'v') {
+            if (ch == 'a' and default != null) return warn(name, "default array given more than once", .{});
+            if (ch == 'A' and assoc != null) return warn(name, "associative array given more than once", .{});
+            var v = o[2..];
             if (v.len == 0) {
                 if (args.len < 2) return warn(name, "missing array name", .{});
                 args = args[1..];
                 v = args[0];
             }
-            if (ch == 'a') array = v else if (ch == 'A') assoc = v else from = v;
-            continue;
-        }
-        for (args[0][1..]) |x| switch (x) {
+            if (ch == 'A') assoc = v else if (ch == 'v') from = v else {
+                const x = a.create(OptArray) catch return 1;
+                x.* = .{ .name = v, .vals = u.Vec(*OptValue).init(a) };
+                default = x;
+                arrays.push(x);
+            }
+        } else if (o.len == 2 and std.mem.indexOfScalar(u8, "DEFKM", ch) != null) switch (ch) {
             'D' => remove = true,
             'E' => extract = true,
             'F' => fail = true,
             'K' => keep = true,
-            'M', 'G' => {},
-            else => return warn(name, "bad option: -{c}", .{x}),
-        };
+            else => map = true,
+        } else break;
+        args = args[1..];
     }
-    var specs = u.Vec(Spec).init(a);
+    if (args.len == 0) return warn(name, "missing option descriptions", .{});
+    // the last one defined is looked at first
+    var specs: []*OptSpec = a.alloc(*OptSpec, args.len) catch return 1;
+    var room = specs.len;
     for (args) |x| {
-        var s = Spec{ .name = x, .got = u.Vec([]const u8).init(a) };
-        var t = x;
-        if (std.mem.indexOfScalar(u8, t, '=')) |e| {
-            s.to = t[e + 1 ..];
-            t = t[0..e];
+        const s = a.create(OptSpec) catch return 1;
+        s.* = .{ .name = "", .vals = u.Vec(*OptValue).init(a) };
+        if (x.len == 0) return warn(name, "invalid option description: {s}", .{x});
+        var p: usize = 0;
+        while (p < x.len) : (p += 1) {
+            if (x[p] == '\\' and p + 1 < x.len) {
+                p += 1;
+            } else if (p > 0 and (x[p] == '+' or x[p] == ':' or x[p] == '=')) break;
         }
-        if (std.mem.endsWith(u8, t, ":-")) {
-            s.arg = 1;
-            s.joined = true;
-            t = t[0 .. t.len - 2];
-        } else if (std.mem.endsWith(u8, t, "::")) {
-            s.arg = 2;
-            t = t[0 .. t.len - 2];
-        } else if (std.mem.endsWith(u8, t, ":")) {
-            s.arg = 1;
-            t = t[0 .. t.len - 1];
+        const raw = x[0..p];
+        var t = x[p..];
+        if (t.len > 0 and t[0] == '+') {
+            s.many = true;
+            t = t[1..];
         }
-        if (std.mem.endsWith(u8, t, "+")) {
-            s.plus = true;
-            t = t[0 .. t.len - 1];
+        if (t.len > 0 and t[0] == ':') {
+            s.arg = true;
+            t = t[1..];
+            if (t.len > 0 and t[0] == ':') {
+                s.optional = true;
+                t = t[1..];
+            }
+            if (t.len > 0 and t[0] == '-') {
+                s.same = true;
+                t = t[1..];
+            }
         }
-        s.name = t;
-        specs.push(s);
+        if (t.len > 0 and t[0] == '=') {
+            s.map = map;
+            for (arrays.items) |y| if (same(y.name, t[1..])) {
+                s.to = y;
+            };
+            if (s.to == null) {
+                const y = a.create(OptArray) catch return 1;
+                y.* = .{ .name = t[1..], .vals = u.Vec(*OptValue).init(a) };
+                arrays.push(y);
+                s.to = y;
+            }
+        } else if (t.len > 0) {
+            return warn(name, "invalid option description: {s}", .{x});
+        } else {
+            s.to = default;
+            if (default == null and assoc == null) return warn(name, "no default array defined: {s}", .{x});
+        }
+        var n = u.Vec(u8).init(a);
+        p = 0;
+        while (p < raw.len) : (p += 1) {
+            if (raw[p] == '\\' and p + 1 < raw.len) p += 1;
+            n.push(raw[p]);
+        }
+        s.name = n.items;
+        if (optSpec(specs[room..], s.name) != null) return warn(name, "option defined more than once: {s}", .{s.name});
+        room -= 1;
+        specs[room] = s;
+        if (map and optMapped(specs[room..], s) == null) return warn(name, "cyclic option mapping: {s}", .{x});
     }
     const list = dupList(a, Z.fetch(a, from).list);
     var left = u.Vec([]const u8).init(a);
-    var all = u.Vec([]const u8).init(a);
-    var pairs = u.Vec([]const u8).init(a);
     var i: usize = 0;
     outer: while (i < list.len) : (i += 1) {
         const w = list[i];
-        if (w.len < 2 or w[0] != '-') {
+        if (w.len == 0 or w[0] != '-') {
             if (!extract) break;
             left.push(w);
             continue;
         }
-        if (same(w, "--") or same(w, "-")) {
+        if (w.len == 1 or same(w, "--")) {
             if (extract) left.push(w);
             i += 1;
             break;
         }
-        var body = w[1..];
-        while (body.len > 0) {
-            // the longest name that fits
-            var best: ?*Spec = null;
-            for (specs.items) |*s| if (std.mem.startsWith(u8, body, s.name) and (best == null or s.name.len > best.?.name.len) and (body.len == s.name.len or s.arg > 0 or s.name.len == 1)) {
-                best = s;
-            };
-            const s = best orelse {
-                if (fail) return warn(name, "bad option: -{s}", .{body});
+        var long: ?*OptSpec = null;
+        for (specs) |s| if (if (s.arg) std.mem.startsWith(u8, w[1..], s.name) else same(w[1..], s.name)) {
+            long = s;
+            break;
+        };
+        var at: usize = 1;
+        while (at < w.len) {
+            const s = long orelse optSpec(specs, w[at .. at + 1]) orelse {
+                if (fail) {
+                    if (w[at] == '-') return warn(name, "bad option: -{s}", .{w[at..]});
+                    return warn(name, "bad option: -{c}", .{w[at]});
+                }
                 if (!extract) break :outer;
                 left.push(w);
                 continue :outer;
             };
-            const opt_name = std.mem.concat(a, u8, &.{ "-", s.name }) catch return 1;
-            body = body[s.name.len..];
-            var value: ?[]const u8 = null;
-            if (s.arg > 0) {
-                if (body.len > 0) {
-                    value = body;
-                    if (s.arg == 2 or s.joined) {}
-                } else if (s.arg == 1) {
-                    if (i + 1 >= list.len) return warn(name, "missing argument for option: -{s}", .{s.name});
-                    i += 1;
-                    value = list[i];
-                }
-                body = "";
-            }
-            if (!s.plus) s.got.items.len = 0;
-            const one = if (value != null and (s.joined or s.arg == 2)) std.mem.concat(a, u8, &.{ opt_name, value.? }) catch return 1 else opt_name;
-            const to = if (s.to.len > 0) &s.got else &all;
-            to.push(one);
-            if (value != null and !(s.joined or s.arg == 2)) to.push(value.?);
-            pairs.push(opt_name);
-            pairs.push(value orelse "");
+            at += s.name.len;
+            if (!s.arg) {
+                optAdd(a, specs, s, null);
+            } else if (at < w.len) {
+                optAdd(a, specs, s, w[at..]);
+                break;
+            } else if (!s.optional or (i + 1 < list.len and !std.mem.startsWith(u8, list[i + 1], "-"))) {
+                if (i + 1 >= list.len) return warn(name, "missing argument for option: -{s}", .{s.name});
+                i += 1;
+                optAdd(a, specs, s, list[i]);
+            } else optAdd(a, specs, s, null);
         }
     }
     left.pushSlice(list[@min(i, list.len)..]);
-    if (array.len > 0 and !(keep and all.items.len == 0)) _ = Z.setList(a, array, all.items);
-    for (specs.items) |s| if (s.to.len > 0 and !(keep and s.got.items.len == 0)) {
-        _ = Z.setList(a, s.to, s.got.items);
+    for (specs) |s| if (s.map and s.vals.items.len == 0 and s.to.?.num == 0 and optSpec(specs, s.to.?.name) != null) {
+        s.to.?.num = -1; // the name of another option, not of an array
     };
-    if (assoc.len > 0 and !(keep and pairs.items.len == 0)) {
-        const v = S.getOrCreateVar(assoc) orelse return 1;
-        S.setArr(v, S.newArr(true));
-        for (0..pairs.items.len / 2) |k| S.arrPut(v.arr.?, pairs.items[2 * k], pairs.items[2 * k + 1]);
+    for (arrays.items) |x| if (x.num >= 0 and (!keep or x.num > 0)) {
+        var out = u.Vec([]const u8).init(a);
+        for (x.vals.items) |v| if (v.joined) |j| out.push(j) else {
+            out.push(v.name);
+            if (v.arg) |g| out.push(g);
+        };
+        _ = Z.setList(a, x.name, out.items);
+    };
+    if (assoc) |x| {
+        var any = false;
+        for (specs) |s| any = any or s.vals.items.len > 0;
+        if (!keep or any) {
+            const v = S.getOrCreateVar(x) orelse return 1;
+            if (!keep or v.arr == null or !v.arr.?.assoc) S.setArr(v, S.newArr(true));
+            for (specs) |s| if (s.vals.items.len > 0) {
+                var t = u.Vec(u8).init(a);
+                for (s.vals.items) |y| if (y.arg) |g| t.pushSlice(g);
+                S.arrPut(v.arr.?, std.mem.concat(a, u8, &.{ "-", s.name }) catch return 1, t.items);
+            };
+        }
     }
     if (remove) _ = Z.setList(a, from, left.items);
     return 0;
@@ -2943,17 +3506,11 @@ fn isAtLeast(_: Allocator, _: []const u8, args: Args) u8 {
     return @intFromBool(u.fileverCmp(args[0], if (args.len > 1) args[1] else Z.version) == .gt);
 }
 fn history(a: Allocator, _: []const u8, args: Args) u8 {
-    // history is fc -l
-    return S.runEngine(a, std.mem.concat(a, []const u8, &.{ &.{ "fc", "-l" }, args }) catch return 1);
+    return B.zshFc(a, "history", args);
 }
 
 // ===================== keys =====================
-pub var widgets: Texts = .{}; // user widgets and their functions
-const Binding = struct { keys: []const u8, to: []const u8, text: bool };
-var bindings = u.Vec(Binding).init(u.alloc);
-pub var in_widget = false;
-
-fn keyBytes(a: Allocator, s: []const u8) []const u8 {
+pub fn keyBytes(a: Allocator, s: []const u8) []const u8 {
     var o = u.Vec(u8).init(a);
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
@@ -2966,8 +3523,7 @@ fn keyBytes(a: Allocator, s: []const u8) []const u8 {
                 'e', 'E' => o.push(27),
                 'C', 'M' => if (i + 2 < s.len and s[i + 1] == '-') {
                     if (s[i] == 'M') {
-                        o.push(27);
-                        o.push(s[i + 2]);
+                        o.push(s[i + 2] | 128);
                     } else o.push(if (s[i + 2] == '?') 127 else s[i + 2] & 31);
                     i += 2;
                 },
@@ -2986,274 +3542,62 @@ fn keyBytes(a: Allocator, s: []const u8) []const u8 {
     }
     return o.items;
 }
-fn bindkey(a: Allocator, name: []const u8, args0: Args) u8 {
-    var args = args0;
-    var string = false;
-    var remove = false;
-    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-' and args[0][1] != '^') : (args = args[1..]) {
-        if (same(args[0], "--")) {
-            args = args[1..];
-            break;
-        }
-        var skip = false;
-        for (args[0][1..]) |ch| switch (ch) {
-            'e', 'v', 'a', 'L', 'R', 'm' => {},
-            's' => string = true,
-            'r' => remove = true,
-            'l' => {
-                for ([_][]const u8{ ".safe", "command", "emacs", "isearch", "main", "vicmd", "viins", "viopp", "visual" }) |x| u.outf("{s}\n", .{x});
-                return 0;
-            },
-            'd' => {
-                bindings.items.len = 0;
-                return 0;
-            },
-            'M' => skip = true,
-            'N', 'A', 'D' => return 0,
-            'p' => remove = false,
-            else => return warn(name, "bad option: -{c}", .{ch}),
-        };
-        if (skip) {
-            if (args.len < 2) return warn(name, "argument expected: -M", .{});
-            args = args[1..];
-            // there is one map only; the keys of vi command mode would be in the way
-            if (same(args[0], "vicmd") or same(args[0], "visual") or same(args[0], "viopp") or same(args[0], "menuselect") or same(args[0], "isearch") or same(args[0], "command")) return 0;
-        }
-    }
-    if (args.len == 0) {
-        for (bindings.items) |b| u.outf("\"{s}\" {s}\n", .{ visible(a, b.keys), if (b.text) text(a, "\"{s}\"", .{visible(a, b.to)}) else b.to });
-        return 0;
-    }
-    if (args.len == 1 and !remove) {
-        const k = keyBytes(a, args[0]);
-        const to = for (bindings.items) |b| {
-            if (same(b.keys, k)) break b.to;
-        } else widgetOf(k) orelse "undefined-key";
-        u.outf("\"{s}\" {s}\n", .{ visible(a, k), to });
-        return 0;
-    }
-    var i: usize = 0;
-    while (i < args.len) : (i += if (remove) 1 else 2) {
-        const k = keyBytes(a, args[i]);
-        if (k.len == 0) continue;
-        if (!remove and i + 1 >= args.len) return warn(name, "not enough arguments", .{});
-        const b = Binding{ .keys = S.own(k), .to = if (remove) "undefined-key" else S.own(if (string) keyBytes(a, args[i + 1]) else args[i + 1]), .text = string };
-        for (bindings.items) |*x| if (same(x.keys, k)) {
-            x.* = b;
-            break;
-        } else {} else bindings.push(b);
-    }
-    return 0;
-}
 pub fn visible(a: Allocator, s: []const u8) []const u8 {
-    var o = u.Vec(u8).init(a);
-    for (s) |ch| if (ch < 32) {
-        if (ch == '\t' or ch == '\n') o.pushSlice(if (ch == '\t') "\\t" else "\\n") else o.pushSlice(&.{ '^', ch | 64 });
-    } else if (ch == 127) o.pushSlice("^?") else o.push(ch);
-    return o.items;
-}
-
-/// Widgets of the editor and a key that does the same in it.
-const native = [_][2][]const u8{
-    .{ "beginning-of-line", "\x01" },          .{ "end-of-line", "\x05" },             .{ "backward-char", "\x02" },           .{ "forward-char", "\x06" },
-    .{ "backward-word", "\x1bb" },             .{ "forward-word", "\x1bf" },           .{ "delete-char", "\x1b[3~" },          .{ "delete-char-or-list", "\x04" },
-    .{ "backward-delete-char", "\x7f" },       .{ "backward-kill-word", "\x1b\x7f" },  .{ "kill-word", "\x1bd" },              .{ "backward-kill-line", "\x15" },
-    .{ "kill-line", "\x0b" },                  .{ "kill-whole-line", "\x05\x15" },     .{ "kill-buffer", "\x05\x15" },         .{ "unix-word-rubout", "\x17" },
-    .{ "yank", "\x19" },                       .{ "transpose-chars", "\x14" },         .{ "clear-screen", "\x0c" },            .{ "accept-line", "\r" },
-    .{ "expand-or-complete", "\t" },           .{ "complete-word", "\t" },             .{ "menu-complete", "\t" },             .{ "menu-expand-or-complete", "\t" },
-    .{ "up-line-or-history", "\x1b[A" },       .{ "down-line-or-history", "\x1b[B" },  .{ "up-history", "\x10" },              .{ "down-history", "\x0e" },
-    .{ "history-incremental-search-backward", "\x12" }, .{ "history-incremental-pattern-search-backward", "\x12" }, .{ "beginning-of-buffer-or-history", "\x1b<" },
-    .{ "end-of-buffer-or-history", "\x1b>" },  .{ "beginning-of-history", "\x1b<" },   .{ "end-of-history", "\x1b>" },         .{ "insert-last-word", "\x1b." },
-    .{ "up-case-word", "\x1bu" },              .{ "down-case-word", "\x1bl" },         .{ "capitalize-word", "\x1bc" },        .{ "quoted-insert", "\x16" },
-    .{ "pound-insert", "\x1b#" },              .{ "magic-space", " " },                .{ "vi-beginning-of-line", "\x01" },    .{ "vi-end-of-line", "\x05" },
-    .{ "vi-backward-delete-char", "\x7f" },    .{ "vi-forward-char", "\x06" },         .{ "vi-backward-char", "\x02" },        .{ "vi-forward-word", "\x1bf" },
-    .{ "vi-backward-word", "\x1bb" },          .{ "emacs-forward-word", "\x1bf" },     .{ "emacs-backward-word", "\x1bb" },    .{ "vi-kill-line", "\x15" },
-    .{ "send-break", "\x03" },                 .{ "reset-prompt", "" },                .{ "redisplay", "" },                   .{ "undefined-key", "" },
-};
-fn widgetOf(keys: []const u8) ?[]const u8 {
-    for (native) |n| if (n[1].len > 0 and same(n[1], keys)) return n[0];
-    if (keys.len == 1 and keys[0] >= 32) return "self-insert";
-    return null;
-}
-
-/// For the editor: what to do about the keys that were typed.
-pub fn onKeys(keys: []const u8) E.Found {
-    var longer = false;
-    for (bindings.items) |b| {
-        if (same(b.keys, keys)) {
-            if (b.text) return .{ .keys = b.to };
-            return byWidget(b.to);
-        }
-        if (std.mem.startsWith(u8, b.keys, keys)) longer = true;
-    }
-    return if (longer) .more else .none;
-}
-fn byWidget(w0: []const u8) E.Found {
-    const w = if (w0.len > 1 and w0[0] == '.') w0[1..] else w0;
-    if (std.mem.indexOf(u8, w, "-line-or-beginning-search") == null) if (widgets.get(w0)) |f| return .{ .call = f };
-    if (std.mem.startsWith(u8, w, "history-beginning-search-") or std.mem.startsWith(u8, w, "history-search-") or std.mem.startsWith(u8, w, "up-line-or-search") or std.mem.startsWith(u8, w, "down-line-or-search") or std.mem.indexOf(u8, w, "-line-or-beginning-search") != null or std.mem.startsWith(u8, w, "history-substring-search-"))
-        return .{ .search = std.mem.indexOf(u8, w, "backward") != null or std.mem.startsWith(u8, w, "up") or std.mem.endsWith(u8, w, "-up") };
-    for (native) |n| if (same(n[0], w)) return .{ .keys = n[1] };
-    if (same(w, "self-insert")) return .none;
-    return .{ .keys = "" };
-}
-var in_buf: *u.Vec(u8) = undefined;
-var in_pos: *usize = undefined;
-var in_result: []const u8 = "";
-/// Run the function of a widget; what it returns are keys to go on with.
-pub fn callWidget(f: []const u8, buf: *u.Vec(u8), pos: *usize) []const u8 {
-    return callWith(f, &.{f}, buf, pos);
+    return Z.nice(a, s, false);
 }
 
 /// The files of `zle -F`, whose functions are called while nothing is typed.
 var watch_fds = u.Vec(i32).init(u.alloc);
+var watch_widgets = u.Vec(bool).init(u.alloc);
 var watch_names = u.Vec([]const u8).init(u.alloc);
 pub fn watchedFiles() []const i32 {
     return watch_fds.items;
 }
-fn watch(fd: i32, f: ?[]const u8) bool {
+fn watch(fd: i32, f: ?[]const u8, widget: bool) bool {
     const at = std.mem.indexOfScalar(i32, watch_fds.items, fd);
     if (f) |name| {
-        if (at) |k| watch_names.items[k] = S.own(name) else {
+        if (at) |k| {
+            watch_names.items[k] = S.own(name);
+            watch_widgets.items[k] = widget;
+        } else {
+            watch_widgets.push(widget);
             watch_fds.push(fd);
             watch_names.push(S.own(name));
         }
     } else if (at) |k| {
         watch_fds.items[k] = watch_fds.items[watch_fds.items.len - 1];
         watch_names.items[k] = watch_names.items[watch_names.items.len - 1];
+        watch_widgets.items[k] = watch_widgets.items[watch_widgets.items.len - 1];
         watch_fds.pop();
         watch_names.pop();
+        watch_widgets.pop();
     } else return false;
     return true;
 }
-pub fn fileReady(fd: i32, trouble: []const u8, buf: *u.Vec(u8), pos: *usize) void {
+pub fn fileReady(fd: i32, trouble: []const u8) void {
     const k = std.mem.indexOfScalar(i32, watch_fds.items, fd) orelse return;
     const f = watch_names.items[k];
     var num: [16]u8 = undefined;
     const n = u.bufPrint(&num, "{d}", .{fd}) catch return;
-    const known = S.funcs.contains(f);
+    const widget = watch_widgets.items[k];
+    const known = if (widget) L.isWidget(f) else S.funcs.contains(f);
     const saved = S.last_status;
-    if (known) _ = callWith(f, if (trouble.len > 0) &.{ f, n, trouble } else &.{ f, n }, buf, pos);
+    if (known) L.callHandler(f, if (trouble.len > 0) &.{ f, n, trouble } else &.{ f, n }, widget);
     S.last_status = saved;
     // a file that is closed would be ready for ever
-    if (!known or same(trouble, "nval")) _ = watch(fd, null);
+    if (!known or same(trouble, "nval")) _ = watch(fd, null, false);
 }
 
-fn callWith(f: []const u8, argv: Args, buf: *u.Vec(u8), pos: *usize) []const u8 {
-    const body = S.funcs.get(f) orelse return "";
-    const outer = in_widget;
-    in_widget = true;
-    in_buf = buf;
-    in_pos = pos;
-    in_result = "";
-    defer in_widget = outer;
-    putBuffer();
-    _ = S.callFunction(body, argv);
-    takeBuffer();
-    for ([_][]const u8{ "BUFFER", "CURSOR", "LBUFFER", "RBUFFER", "WIDGET" }) |n| S.dropVar(n);
-    return in_result;
-}
-var wants_prompt = false;
-pub fn newPrompts(a: Allocator) ?E.Prompts {
-    if (!wants_prompt) return null;
-    wants_prompt = false;
-    return .{ .left = promptMarked(a, S.getVar("PS1") orelse ""), .right = promptMarked(a, S.getVar("RPROMPT") orelse "") };
-}
-fn putBuffer() void {
-    const b = in_buf.items;
-    const p = @min(in_pos.*, b.len);
-    var tmp: [24]u8 = undefined;
-    seen_left = S.own(b[0..p]);
-    seen_right = S.own(b[p..]);
-    _ = S.setVar("LBUFFER", b[0..p]);
-    _ = S.setVar("RBUFFER", b[p..]);
-    _ = S.setVar("BUFFER", b);
-    _ = S.setVar("CURSOR", u.bufPrint(&tmp, "{d}", .{S.charCount(b[0..p])}) catch "0");
-    seen_cursor = S.charCount(b[0..p]);
-}
-var seen_left: []const u8 = "";
-var seen_right: []const u8 = "";
-var seen_cursor: usize = 0;
-fn takeBuffer() void {
-    const left = S.getVar("LBUFFER") orelse "";
-    const right = S.getVar("RBUFFER") orelse "";
-    const whole = S.getVar("BUFFER") orelse "";
-    var o = u.Vec(u8).init(in_buf.a);
-    var at: usize = 0;
-    if (!same(left, seen_left) or !same(right, seen_right)) {
-        o.pushSlice(left);
-        o.pushSlice(right);
-        at = left.len;
-    } else {
-        o.pushSlice(whole);
-        const n = S.parseInt(S.getVar("CURSOR") orelse "0") orelse 0;
-        const wide = S.isWide(whole);
-        // text that was added without moving the cursor keeps it where it was
-        var k: i64 = 0;
-        while (k < n and at < whole.len) : (k += 1) at += S.charLen(whole, at, wide);
-    }
-    in_buf.items.len = 0;
-    in_buf.pushSlice(o.items);
-    in_pos.* = @min(at, o.items.len);
-    u.alloc.free(seen_left);
-    u.alloc.free(seen_right);
-    seen_left = "";
-    seen_right = "";
-}
-
-fn zle(a: Allocator, name: []const u8, args: Args) u8 {
-    if (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
-        switch (args[0][1]) {
-            'N' => if (args.len > 1) put(&widgets, args[1], if (args.len > 2) args[2] else args[1]),
-            'D' => for (args[1..]) |x| {
-                _ = widgets.remove(x);
-            },
-            'A' => if (args.len > 2) {
-                if (widgets.get(args[1])) |f| put(&widgets, args[2], a.dupe(u8, f) catch "");
-            },
-            'l' => {
-                if (args.len > 1) {
-                    for (args[1..]) |x| if (!same(x, "-L") and !same(x, "-a") and !widgets.contains(x) and widgetKeys(x) == null) return 1;
-                    return 0;
-                }
-                for (sortedKeys(a, widgets)) |k| u.outf("{s}\n", .{k});
-            },
-            'F' => {
-                var rest = args[1..];
-                while (rest.len > 0 and (same(rest[0], "-w") or same(rest[0], "-L"))) rest = rest[1..];
-                if (rest.len == 0) {
-                    for (watch_fds.items, watch_names.items) |fd, f| u.outf("zle -F {d} {s}\n", .{ fd, f });
-                    return 0;
-                }
-                const fd: i32 = @intCast(S.parseInt(rest[0]) orelse return warn(name, "Bad file descriptor number for -F: {s}", .{rest[0]}));
-                return @intFromBool(!watch(fd, if (rest.len > 1) rest[1] else null));
-            },
-            'I', 'R', 'M', 'U', 'K', 'C', 'T' => return if (in_widget) 0 else if (args[0][1] == 'C' or args[0][1] == 'T' or args[0][1] == 'K') 0 else 1,
-            else => return warn(name, "bad option: -{c}", .{args[0][1]}),
-        }
+pub fn watchCommand(name: []const u8, args: Args) u8 {
+    var rest = args;
+    var widget = false;
+    while (rest.len > 0 and (same(rest[0], "-w") or same(rest[0], "-L"))) : (rest = rest[1..]) widget = widget or rest[0][1] == 'w';
+    if (rest.len == 0) {
+        for (watch_fds.items, watch_names.items, watch_widgets.items) |fd, f, w| u.outf("zle -F {s}{d} {s}\n", .{ if (w) "-w " else "", fd, f });
         return 0;
     }
-    if (args.len == 0) return @intFromBool(!in_widget);
-    if (!in_widget) return warn(name, "widgets can only be called when ZLE is active", .{});
-    // a widget from inside of another one
-    takeBuffer();
-    defer putBuffer();
-    if (widgets.get(args[0])) |f| if (S.funcs.get(f)) |body| {
-        putBuffer();
-        const st = S.callFunction(body, std.mem.concat(a, []const u8, &.{ &.{f}, args[1..] }) catch return 1);
-        takeBuffer();
-        return st;
-    };
-    const keys = widgetKeys(args[0]) orelse return 1;
-    if (same(keys, "") and std.mem.endsWith(u8, args[0], "reset-prompt")) wants_prompt = true;
-    if (E.apply(keys)) return 0;
-    in_result = std.mem.concat(u.alloc, u8, &.{ in_result, keys }) catch "";
-    return 0;
-}
-fn widgetKeys(w0: []const u8) ?[]const u8 {
-    const w = if (w0.len > 1 and w0[0] == '.') w0[1..] else w0;
-    for (native) |n| if (same(n[0], w)) return n[1];
-    return null;
+    const fd: i32 = @intCast(S.parseInt(rest[0]) orelse return warn(name, "Bad file descriptor number for -F: {s}", .{rest[0]}));
+    return @intFromBool(!watch(fd, if (rest.len > 1) rest[1] else null, widget));
 }
 
 pub fn globalAlias(name: []const u8) ?[]const u8 {
@@ -3337,9 +3681,14 @@ fn openParts(a: Allocator, s: []const u8) []const []const u8 {
     for (words, 0..) |w, i| {
         const top = if (o.items.len > 0) o.items[o.items.len - 1] else "";
         if (std.mem.indexOfScalar(u8, ";&|(){}", w[0]) != null and w[0] != '{' and w[0] != '}') {
+            if (std.mem.startsWith(u8, w, "((") and w.len > 2) {
+                if (!std.mem.endsWith(u8, w, "))")) o.push("math");
+                first = false;
+                continue;
+            }
             if (w[0] == '(') {
-                if (first) o.push("subsh") else def = true;
-                first = first or !def;
+                if (first and w.len == 1) o.push("subsh") else def = true;
+                first = first or !def or w.len == 2;
                 continue;
             }
             if (w[0] == ')' and !def and (same(top, "subsh") or same(top, "array"))) {

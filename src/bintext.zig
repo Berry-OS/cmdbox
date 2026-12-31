@@ -240,28 +240,6 @@ const Dump = struct {
         }
     }
 };
-const xxd_usage =
-    \\Usage: xxd [options] [infile [outfile]]
-    \\       xxd -r [-s offset] [-c cols] [-p] [infile [outfile]]
-    \\Make a hex dump, or turn one back into bytes.
-    \\
-    \\  -a           a "*" for rows of zeros
-    \\  -b           bits
-    \\  -C           upper case names with -i
-    \\  -c cols      bytes in a row (16; -i 12, -p 30, -b 6)
-    \\  -d           offsets in decimal
-    \\  -e           little endian groups
-    \\  -g bytes     bytes in a group (2; -e 4, -b 1)
-    \\  -i           output as a C array
-    \\  -l len       stop after len bytes
-    \\  -n name      name of the array
-    \\  -o off       add off to the printed offset
-    \\  -p           plain hex digits
-    \\  -r           from hex to bytes
-    \\  -s [+][-]n   start at n (from the end with -)
-    \\  -u           upper case hex digits
-    \\
-;
 fn number(s: []const u8) ?i64 {
     const plus = std.mem.startsWith(u8, s, "+");
     return std.fmt.parseInt(i64, if (plus) s[1..] else s, 0) catch null;
@@ -316,14 +294,14 @@ pub fn xxd(args: []const []const u8) u8 {
                 return 0;
             },
             'h' => {
-                u.out(xxd_usage);
+                u.out(u.helpText("xxd"));
                 return 0;
             },
             'c', 'g', 'l', 'n', 'o', 's', 'R' => {
                 const v = if (k + 1 < a.len) a[k + 1 ..] else n: {
                     i += 1;
                     if (i >= args.len) {
-                        u.err(xxd_usage);
+                        u.err(u.helpText("xxd"));
                         return 1;
                     }
                     break :n args[i];
@@ -342,13 +320,13 @@ pub fn xxd(args: []const []const u8) u8 {
                 break;
             },
             else => {
-                u.err(xxd_usage);
+                u.err(u.helpText("xxd"));
                 return 1;
             },
         };
     }
     if (files.items.len > 2) {
-        u.err(xxd_usage);
+        u.err(u.helpText("xxd"));
         return 1;
     }
     const name = if (files.items.len > 0) files.items[0] else "-";

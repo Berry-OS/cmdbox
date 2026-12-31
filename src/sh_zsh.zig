@@ -6,9 +6,12 @@ const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util.zig");
 const P = @import("sh_parse.zig");
+const Lex = @import("sh_zlex.zig");
 const S = @import("sh.zig");
 const G = @import("sh_glob.zig");
 const C = @import("sh_zcmd.zig");
+const X = @import("sh_zcomp.zig");
+const L = @import("sh_zle.zig");
 const c = @cImport({
     @cInclude("math.h");
     @cInclude("stdio.h");
@@ -172,11 +175,13 @@ pub const Val = struct {
     set: bool = true,
     arr: bool = false,
     each: bool = false, // [@] or (@): stays a list inside of double quotes
+    soft: bool = false, // split in quotes: empty parts in the middle are no words
     s: []const u8 = "",
     list: []const []const u8 = &.{},
     keys: ?[]const []const u8 = null, // of an associative array
     vals: ?[]const []const u8 = null, // what belongs to the keys that a search has found
     found: bool = false,
+    by_name: bool = false, // ${(P)x} of an associative array
 
     fn str(s: []const u8) Val {
         return .{ .s = s };
@@ -207,9 +212,65 @@ fn ifsFirst() []const u8 {
     return if (set.len == 0) "" else set[0..S.charLen(set, 0, S.isWide(set))];
 }
 
+/// An associative array with its keys in the order in which zsh keeps them (Src/hashtable.c).
+/// Not needed for one element: `rest` is what follows the name.
+fn inOrder(a: Allocator, name: []const u8, v: Val, rest: []const u8) Val {
+    const keys = v.keys orelse return v;
+    if (keys.len < 2 or keys.len != v.list.len or !S.vars.contains(S.resolveRef(name))) return v;
+    if (rest.len > 1 and rest[0] == '[' and rest[1] != '(' and !std.mem.startsWith(u8, rest, "[@]") and !std.mem.startsWith(u8, rest, "[*]")) return v;
+    const hashes = a.alloc(u32, keys.len) catch return v;
+    const next = a.alloc(u32, keys.len) catch return v;
+    for (keys, hashes) |k, *h| {
+        h.* = 0;
+        for (k) |ch| h.* = if (ch >= 0x83 and ch <= 0xa2) (h.* *% 33 +% 0x83) *% 33 +% (ch ^ 32) else h.* *% 33 +% ch;
+    }
+    const none = std.math.maxInt(u32);
+    var size: usize = 17;
+    var heads = a.alloc(u32, size) catch return v;
+    @memset(heads, none);
+    var count: usize = 0;
+    for (0..keys.len) |k| {
+        const at = hashes[k] % size;
+        next[k] = heads[at];
+        heads[at] = @intCast(k);
+        count += 1;
+        if (count < size * 2) continue;
+        const old = heads;
+        size *= 4;
+        heads = a.alloc(u32, size) catch return v;
+        @memset(heads, none);
+        for (old) |first| {
+            var n = first;
+            while (n != none) {
+                const after = next[n];
+                const to = hashes[n] % size;
+                next[n] = heads[to];
+                heads[to] = n;
+                n = after;
+            }
+        }
+    }
+    const l = a.alloc([]const u8, keys.len) catch return v;
+    const ks = a.alloc([]const u8, keys.len) catch return v;
+    var o: usize = 0;
+    for (heads) |first| {
+        var n = first;
+        while (n != none) : (n = next[n]) {
+            ks[o] = keys[n];
+            l[o] = v.list[n];
+            o += 1;
+        }
+    }
+    var r = v;
+    r.keys = ks;
+    r.list = l;
+    return r;
+}
+
 pub fn fetch(a: Allocator, name0: []const u8) Val {
     const name = S.resolveRef(name0);
     if (name.len == 1 and (name[0] == '@' or name[0] == '*') or same(name, "argv")) return .{ .arr = true, .each = name[0] == '@', .list = S.pos_args.items };
+    if (X.stale and same(name, "compstate")) X.freshen();
     if (S.vars.get(name)) |v| {
         const ar = v.arr orelse return .str(v.val);
         return .{ .arr = true, .list = ar.vals.items, .keys = if (ar.assoc) ar.keys.items else null };
@@ -219,15 +280,50 @@ pub fn fetch(a: Allocator, name0: []const u8) Val {
 }
 
 /// A subscript as text: like in double quotes, but quotes are ordinary characters.
+/// The end of ${...} or $(...) if one starts at `i`.
+fn substitution(a: Allocator, s: []const u8, i: usize) ?usize {
+    if (s[i] != '$' or i + 1 >= s.len or s[i + 1] != '{' and s[i + 1] != '(') return null;
+    return P.closing(a, s, i + 1, true);
+}
 fn keyText(a: Allocator, sub: []const u8) ShErr![]const u8 {
     if (std.mem.indexOfAny(u8, sub, "$`\\") == null) return sub;
     var o = u.Vec(u8).init(a);
     var i: usize = 0;
     while (i < sub.len) : (i += 1) {
+        if (substitution(a, sub, i)) |end| {
+            o.pushSlice(sub[i..end]);
+            i = end - 1;
+            continue;
+        }
         if (sub[i] == '\\' and i + 1 < sub.len) {
             i += 1;
             // it stays, but for the characters that need it
             if (std.mem.indexOfScalar(u8, "[]", sub[i]) == null) o.pushSlice(if (std.mem.indexOfScalar(u8, "$`\\", sub[i]) != null) "\\" else "\\\\");
+        }
+        o.push(sub[i]);
+    }
+    return S.quotedOrFail(a, o.items);
+}
+
+/// The pattern of a[(r)...]: quotes are characters here, and what is in a parameter is a pattern too.
+fn subPattern(a: Allocator, sub: []const u8) ShErr![]const u8 {
+    if (std.mem.indexOfAny(u8, sub, "$`") == null and std.mem.indexOf(u8, sub, "\\\\") == null) return sub;
+    var o = u.Vec(u8).init(a);
+    var i: usize = 0;
+    while (i < sub.len) : (i += 1) {
+        if (substitution(a, sub, i)) |end| {
+            o.pushSlice(sub[i..end]);
+            i = end - 1;
+            continue;
+        }
+        if (sub[i] == '\\' and i + 1 < sub.len) {
+            i += 1;
+            // \\\\ becomes \\ before it is a pattern
+            o.pushSlice(switch (sub[i]) {
+                '\\' => "\\",
+                '$', '`' => "\\\\\\",
+                else => "\\\\",
+            });
         }
         o.push(sub[i]);
     }
@@ -243,7 +339,7 @@ const SubFlags = struct {
     exact: bool = false,
     words: ?[]const u8 = null, // (w), (s:x:) and (f)
     n: i64 = 1,
-    begin: i64 = 1,
+    begin: ?i64 = null,
 
     fn parse(a: Allocator, sub: *[]const u8) ShErr!SubFlags {
         var f = SubFlags{};
@@ -301,13 +397,13 @@ fn commaAt(s: []const u8) ?usize {
 
 /// Position (from 1) of the element that a pattern subscript finds; 0 or n + 1 if there is none.
 fn search(a: Allocator, f: SubFlags, list: []const []const u8, text: []const u8) ShErr!i64 {
-    const pat = if (f.exact) try keyText(a, text) else try S.patternFrom(a, text, false);
+    const pat = if (f.exact) try keyText(a, text) else try subPattern(a, text);
     var p = if (f.exact) G.Pattern{ .root = undefined, .plain = pat, .caps = 0, .backrefs = false, .whole = false } else G.Pattern.init(a, pat);
     const n: i64 = @intCast(list.len);
     var left = f.n;
     const back = f.find == 'R' or f.find == 'I';
     var k: i64 = if (back) n else 1;
-    if (f.begin != 1) k = if (f.begin < 0) n + f.begin + 1 else f.begin;
+    if (f.begin) |b| k = if (b < 0) n + b + 1 else @max(b, 1);
     while (k >= 1 and k <= n) : (k += if (back) -1 else 1) if (p.matches(list[@intCast(k - 1)])) {
         left -= 1;
         if (left <= 0) return k;
@@ -316,11 +412,17 @@ fn search(a: Allocator, f: SubFlags, list: []const []const u8, text: []const u8)
 }
 /// The same in a string: where a match starts, and where it ends.
 fn searchText(a: Allocator, f: SubFlags, s: []const u8, text: []const u8, end: bool) ShErr!i64 {
-    var p = G.Pattern.init(a, if (f.exact) try keyText(a, text) else try S.patternFrom(a, text, false));
+    var p = G.Pattern.init(a, if (f.exact) try keyText(a, text) else try subPattern(a, text));
     const wide = S.isWide(s);
     const back = f.find == 'R' or f.find == 'I';
     var left = f.n;
     var k: usize = if (back) s.len else 0;
+    if (f.begin) |b| {
+        const n: i64 = @intCast(S.charCount(s));
+        const from = if (b < 0) n + b + 1 else @max(b, 1);
+        if (from < 1 or from > n + 1) return if (back) 0 else n + 1;
+        k = offsetOf(s, from);
+    }
     while (true) {
         if (S.charEdge(s, k, wide)) {
             var e = k;
@@ -336,7 +438,7 @@ fn searchText(a: Allocator, f: SubFlags, s: []const u8, text: []const u8, end: b
     return if (back) 0 else @intCast(S.charCount(s) + 1);
 }
 
-const Range = struct { lo: i64, hi: i64, one: bool, index: bool = false };
+const Range = struct { lo: i64, hi: i64, one: bool, index: bool = false, before: bool = false };
 /// The part that a subscript names, counted from 1.
 fn range(a: Allocator, v: Val, sub: []const u8) ShErr!Range {
     const comma = commaAt(sub);
@@ -351,7 +453,10 @@ fn range(a: Allocator, v: Val, sub: []const u8) ShErr!Range {
         const x = try number(a, text);
         r = .{ .lo = if (x < 0) n + x + 1 else x + base, .hi = 0, .one = comma == null };
         // before the start
-        if (x < 0 and r.lo < 1) r.lo = if (r.one) 0 else 1;
+        if (x < 0 and r.lo < 1) {
+            r.before = true;
+            r.lo = if (r.one) 0 else 1;
+        }
         if (x == 0 and base == 0 and !r.one) r.lo = 1;
     }
     r.hi = r.lo;
@@ -386,14 +491,14 @@ pub fn subscript(a: Allocator, v: Val, sub0: []const u8) ShErr!Val {
         r.each = v.arr and sub[0] == '@';
         return r;
     }
-    if (v.keys) |keys| {
+    if (v.keys) |keys| if (v.arr or !v.set) {
         const f = try SubFlags.parse(a, &sub);
         if (f.find == 0) {
             const key = try keyText(a, sub);
             for (keys, v.list, 0..) |k, x, i| if (same(k, key)) return .{ .s = x, .keys = keys[i .. i + 1] };
             return .{ .set = false, .keys = &.{} };
         }
-        const text = if (f.exact) try keyText(a, sub) else try S.patternFrom(a, sub, false);
+        const text = if (f.exact or f.find == 'k' or f.find == 'K') try keyText(a, sub) else try subPattern(a, sub);
         const by_key = f.find == 'i' or f.find == 'I' or f.find == 'k' or f.find == 'K';
         const as_key = f.find == 'i' or f.find == 'I';
         const all = f.find == 'R' or f.find == 'I' or f.find == 'K';
@@ -416,7 +521,7 @@ pub fn subscript(a: Allocator, v: Val, sub0: []const u8) ShErr!Val {
             if (!all) return .{ .s = xs.items[0], .keys = ks.items, .vals = vs.items, .found = true };
         }
         return if (all) .{ .arr = true, .list = xs.items, .keys = ks.items, .vals = vs.items } else .{ .set = false, .keys = &.{} };
-    }
+    };
     if (!v.arr) {
         var text = sub;
         const f = try SubFlags.parse(a, &text);
@@ -426,15 +531,27 @@ pub fn subscript(a: Allocator, v: Val, sub0: []const u8) ShErr!Val {
             inner.words = null;
             if (f.find != 0) {
                 const at = try search(a, inner, words.list, text);
-                if (f.find == 'i' or f.find == 'I') return .str(S.fmtU(a, at));
+                if (f.find == 'i' or f.find == 'I') {
+                    // where the word begins
+                    if (at < 1 or at > words.list.len) return .str("0");
+                    const w = words.list[@intCast(at - 1)];
+                    return .str(S.fmtU(a, S.charCount(v.s[0 .. @intFromPtr(w.ptr) - @intFromPtr(v.s.ptr)]) + 1));
+                }
                 return if (at >= 1 and at <= words.list.len) .str(words.list[@intCast(at - 1)]) else unset;
+            }
+            if (commaAt(text)) |k| {
+                // from a word to a character
+                const from = try number(a, text[0..k]);
+                const at = if (from < 0) @as(i64, @intCast(words.list.len)) + from else from - 1;
+                const lo = if (at < 0) 1 else if (at < words.list.len) S.charCount(v.s[0 .. @intFromPtr(words.list[@intCast(at)].ptr) - @intFromPtr(v.s.ptr)]) + 1 else S.charCount(v.s) + 1;
+                return subscript(a, v, u.allocPrint(a, "{d},{s}", .{ lo, text[k + 1 ..] }) catch return error.OutOfMemory);
             }
             const w = try subscript(a, words, text);
             return .{ .s = joinWith(a, if (w.arr) w.list else &.{w.s}, if (sep.len == 0) " " else sep), .set = w.set };
         }
     }
     const r = try range(a, v, sub);
-    if (r.index) return .str(S.fmtU(a, if (opt(.ksharrays)) r.lo - 1 else r.lo));
+    if (r.index) return .{ .s = S.fmtU(a, if (opt(.ksharrays)) r.lo - 1 else r.lo), .set = v.set };
     if (v.arr) {
         const n: i64 = @intCast(v.list.len);
         if (r.one) return if (r.lo >= 1 and r.lo <= n) .str(v.list[@intCast(r.lo - 1)]) else .{ .set = false };
@@ -445,7 +562,7 @@ pub fn subscript(a: Allocator, v: Val, sub0: []const u8) ShErr!Val {
     if (r.one and r.lo < 1) return .{ .set = v.set };
     const from = offsetOf(v.s, r.lo);
     const to = if (r.hi < 1) 0 else offsetOf(v.s, r.hi + 1);
-    return .{ .s = if (to > from) v.s[from..to] else "", .set = v.set };
+    return .{ .s = if (to > from) v.s[from..to] else "", .set = v.set, .keys = v.keys };
 }
 
 pub fn splitBlank(a: Allocator, s: []const u8) []const []const u8 {
@@ -463,6 +580,13 @@ pub fn splitBlank(a: Allocator, s: []const u8) []const []const u8 {
         at += sep;
     }
     return o.items;
+}
+/// "${=x}": blanks at the ends leave an empty word there.
+fn splitQuoted(a: Allocator, s: []const u8, dq: bool) []const []const u8 {
+    const l = splitBlank(a, s);
+    if (!dq or l.len == 0) return l;
+    const none = &[_][]const u8{""};
+    return std.mem.concat(a, []const u8, &.{ if (S.isBlank(s[0])) none else &.{}, l, if (S.isBlank(s[s.len - 1])) none else &.{} }) catch l;
 }
 pub fn splitAt(a: Allocator, s: []const u8, sep: []const u8, drop: bool) []const []const u8 {
     var o = u.Vec([]const u8).init(a);
@@ -509,6 +633,8 @@ const Flags = struct {
     eval: bool = false,
     prompt: u8 = 0,
     lex: bool = false,
+    lex_mode: Lex.Mode = .{},
+    live: bool = false, // (~): the texts of j and the like are patterns
     count: u8 = 0,
     code: bool = false,
     dirs: bool = false,
@@ -570,6 +696,7 @@ const Flags = struct {
                 'c', 'w', 'W' => f.count = s[i],
                 '#' => f.code = true,
                 'D' => f.dirs = true,
+                '~' => f.live = !f.live,
                 'p' => print = true,
                 's', 'j', 'I', 'g', 'Z', '_' => {
                     const text = try argument(a, s, &i, print) orelse return badFlags();
@@ -578,7 +705,15 @@ const Flags = struct {
                         'j' => f.join = text.s,
                         'I' => f.nth = try number(a, text.s),
                         'g' => f.escapes = true,
-                        'Z' => f.lex = true,
+                        'Z' => {
+                            f.lex = true;
+                            for (text.s) |ch| switch (ch) {
+                                'c' => f.lex_mode.comments = .keep,
+                                'C' => f.lex_mode.comments = .strip,
+                                'n' => f.lex_mode.newlines = false,
+                                else => return badFlags(),
+                            };
+                        },
                         else => {},
                     }
                 },
@@ -621,7 +756,10 @@ const Flags = struct {
     }
     fn printText(a: Allocator, text: []const u8) ShErr![]const u8 {
         // (p) allows $name too
-        if (text.len > 1 and text[0] == '$') return joined(a, fetch(a, text[1..]));
+        if (text.len > 1 and text[0] == '$' and nameEnd(text, 1) == text.len) {
+            const v = fetch(a, text[1..]);
+            if (v.set) return joined(a, v);
+        }
         return S.ansiText(a, text);
     }
 };
@@ -660,8 +798,19 @@ fn subEnd(s: []const u8, at: usize) ?usize {
 
 const Result = struct { v: Val, glob: bool = false, cross: bool = false };
 
+var keep_list = false; // the next ${ } is inside of another one
 /// What is inside of ${ }.
+/// The parts of a value that has been split; in quotes they stay separate words.
+fn splitValue(list: []const []const u8, each: bool, dq: bool) Val {
+    if (list.len < 2) return .str(if (list.len == 1) list[0] else "");
+    return .{ .arr = true, .list = list, .each = each or dq, .soft = dq and !each };
+}
+var one_word = false; // no splitting in the next one
 pub fn braceValue(a: Allocator, body: []const u8, dq: bool) ShErr!Result {
+    const inner = keep_list;
+    keep_list = false;
+    const single = one_word;
+    one_word = false;
     var i: usize = 0;
     var f = Flags{};
     if (body.len > 0 and body[0] == '(') {
@@ -706,7 +855,20 @@ pub fn braceValue(a: Allocator, body: []const u8, dq: bool) ShErr!Result {
         if (body[i] == '"') {
             v = try wordValue(a, body[i..end], false);
         } else if (body[i + 1] == '{') {
+            keep_list = true;
             v = (try braceValue(a, body[i + 2 .. end - 1], dq and !f.each)).v;
+            if (v.soft) {
+                // what was split comes without its empty parts
+                var o = u.Vec([]const u8).init(a);
+                for (v.list) |x| if (x.len > 0) o.push(x);
+                v = if (o.items.len > 1) .of(o.items) else .str(if (o.items.len == 1) o.items[0] else "");
+            }
+            // of ${(P)x} the one outside still sees the keys
+            if (!v.by_name) {
+                v.keys = null;
+                v.vals = null;
+            }
+            v.by_name = false;
         } else {
             const text = try wordValue(a, body[i..end], true);
             v = if (dq) text else .of(splitBlank(a, text.s));
@@ -724,7 +886,7 @@ pub fn braceValue(a: Allocator, body: []const u8, dq: bool) ShErr!Result {
             part = body[i + 1 .. close - 1];
             i = close;
             v = if (C.element(a, name, key)) |x| .{ .s = x, .keys = a.dupe([]const u8, &.{key}) catch return error.OutOfMemory } else .{ .set = false, .keys = &.{} };
-        } else if (name.len > 0) v = fetch(a, name) else v = .{ .s = "", .set = false };
+        } else if (name.len > 0) v = inOrder(a, name, fetch(a, name), body[i..]) else v = .{ .s = "", .set = false };
         if (name.len == 0 and i < body.len and std.mem.indexOfScalar(u8, ":-+=?", body[i]) == null) return S.badSubst();
     }
     if (opt(.ksharrays) and v.arr and v.keys == null and !nested and !length and !f.indirect and (i >= body.len or body[i] != '[') and !same(name, "@") and !same(name, "*")) v = if (v.list.len > 0) .str(v.list[0]) else .str("");
@@ -733,7 +895,7 @@ pub fn braceValue(a: Allocator, body: []const u8, dq: bool) ShErr!Result {
     if (name.len > 0 and part == null and i < body.len and body[i] == '[') if (subEnd(body, i)) |end| {
         part = body[i + 1 .. end - 1];
     };
-    while (i < body.len and body[i] == '[') {
+    while (i < body.len and body[i] == '[' and !(nested and f.indirect)) {
         const end = subEnd(body, i) orelse return S.badSubst();
         v = try subscript(a, v, body[i + 1 .. end - 1]);
         i = end;
@@ -742,13 +904,19 @@ pub fn braceValue(a: Allocator, body: []const u8, dq: bool) ShErr!Result {
         const text = joined(a, v);
         const end = nameEnd(text, 0);
         name = text[0..end];
-        v = if (name.len == 0) unset else fetch(a, name);
+        v = if (name.len == 0) unset else inOrder(a, name, fetch(a, name), text[end..]);
+        v.by_name = v.keys != null and v.arr and !f.keys and !f.vals;
         if (f.kind) return .{ .v = .str(typeOf(a, name)) };
         var k = end;
         while (k < text.len and text[k] == '[') {
             const e = subEnd(text, k) orelse break;
             v = try subscript(a, v, text[k + 1 .. e - 1]);
             k = e;
+        }
+        while (i < body.len and body[i] == '[') {
+            const e = subEnd(body, i) orelse return S.badSubst();
+            v = try subscript(a, v, body[i + 1 .. e - 1]);
+            i = e;
         }
     }
     if (plus) return .{ .v = .str(if (v.set) "1" else "0") };
@@ -768,7 +936,7 @@ pub fn braceValue(a: Allocator, body: []const u8, dq: bool) ShErr!Result {
     };
     if (f.each and v.arr) v.each = true;
     // inside of quotes a list becomes one word first
-    if (dq and v.arr and !v.each and !length) v = .str(joinWith(a, v.list, f.join orelse ifsFirst()));
+    if (dq and v.arr and !v.each and !length and !(inner and f.indirect)) v = .str(joinWith(a, v.list, f.join orelse ifsFirst()));
 
     const rest = body[i..];
     if (rest.len > 0) {
@@ -791,6 +959,7 @@ pub fn braceValue(a: Allocator, body: []const u8, dq: bool) ShErr!Result {
                 },
                 else => if (missing) {
                     const text = joined(a, try wordValue(a, word, dq));
+                    S.failed_hard = !S.interactive or S.in_subshell;
                     return S.fatal(1, "{s}: {s}", .{ name, if (text.len > 0) text else "parameter not set" });
                 },
             }
@@ -808,7 +977,16 @@ pub fn braceValue(a: Allocator, body: []const u8, dq: bool) ShErr!Result {
         const n: usize = switch (f.count) {
             'w', 'W' => blk: {
                 var n: usize = 0;
-                for (if (v.arr) v.list else @as([]const []const u8, &.{v.s})) |x| n += (if (f.split) |sep| splitAt(a, x, sep, f.count == 'w') else splitBlank(a, x)).len;
+                for (if (v.arr) v.list else @as([]const []const u8, &.{v.s})) |x| {
+                    const sep = f.split orelse {
+                        n += splitBlank(a, x).len;
+                        continue;
+                    };
+                    // the separators, but with (w) not those after an empty part
+                    const l = splitAt(a, x, sep, false);
+                    n += 1;
+                    for (l[0 .. l.len -| 1]) |y| n += @intFromBool(f.count == 'W' or y.len > 0);
+                }
                 break :blk n;
             },
             'c' => S.charCount(joinWith(a, if (v.arr) v.list else &.{v.s}, f.join orelse f.split orelse " ")),
@@ -817,20 +995,31 @@ pub fn braceValue(a: Allocator, body: []const u8, dq: bool) ShErr!Result {
         return .{ .v = .str(S.fmtU(a, n)) };
     }
     if (f.join) |sep| if (v.arr) {
+        if (f.live) {
+            // what comes from the list stays as it is
+            const l = a.alloc([]const u8, v.list.len) catch return error.OutOfMemory;
+            for (v.list, l) |x, *y| y.* = G.quotedText(a, x);
+            v.list = l;
+            glob = true;
+        }
         v = .str(joinWith(a, v.list, sep));
     };
-    if (f.split) |sep| {
-        v = asList(f.each, splitAt(a, joined(a, v), sep, false));
-    } else if (words) v = asList(f.each, splitBlank(a, joined(a, v)));
+    const each = f.each or v.arr and v.each;
+    if (single) {
+        // an assignment and the like: nothing is split
+        if ((f.split != null or words) and v.arr) v = .str(joinWith(a, v.list, ifsFirst()));
+    } else if (f.split) |sep| {
+        v = splitValue(splitAt(a, if (f.each and v.arr) joinWith(a, v.list, sep) else joined(a, v), sep, false), each, dq);
+    } else if (words) v = splitValue(splitQuoted(a, joined(a, v), dq), each, dq);
     if (f.case != 0) v = try map(a, v, .{ .case = f.case });
     if (f.code) v = try map(a, v, .code);
     if (f.eval) v = try map(a, v, .eval);
     if (f.escapes) v = try map(a, v, .escapes);
-    if (f.prompt > 0) v = try map(a, v, .prompt);
+    if (f.prompt > 0) v = try map(a, v, .{ .prompt = f.prompt > 1 });
     if (f.dirs) v = try map(a, v, .dirs);
     if (f.unquote) v = try map(a, v, .unquote);
     if (f.quote > 0 or f.quote_as != 0) v = try map(a, v, .{ .quote = .{ .n = f.quote, .as = f.quote_as } });
-    if (f.lex) v = asList(f.each, lexWords(a, joined(a, v)));
+    if (f.lex) v = splitValue(Lex.words(a, joined(a, v), f.lex_mode), each, dq);
     if (f.visible) v = try map(a, v, .visible);
     if (v.arr and f.uniq) v.list = unique(a, v.list);
     if (v.arr and f.sort != 0) v.list = sorted(a, v.list, f);
@@ -883,7 +1072,7 @@ const Op = union(enum) {
     code,
     eval,
     escapes,
-    prompt,
+    prompt: bool, // with $ if the option promptsubst says so
     dirs,
     unquote,
     quote: struct { n: u8, as: u8 },
@@ -931,7 +1120,7 @@ fn apply(a: Allocator, s: []const u8, op: Op) ShErr![]const u8 {
         },
         .eval => return joined(a, try wordValue(a, s, true)),
         .escapes => return S.ansiText(a, s),
-        .prompt => return C.promptPlain(a, s),
+        .prompt => |all| return if (all) C.unmarked(a, C.promptMarked(a, s)) else C.promptPlain(a, s),
         .dirs => return C.tildeName(a, s),
         .unquote => return unquoted(a, s),
         .quote => |q| return quoted(a, s, q.n, q.as),
@@ -1008,44 +1197,110 @@ pub fn unquoted(a: Allocator, s: []const u8) []const u8 {
     return o.items;
 }
 const special_chars = " \t\n'\"\\|&;()<>!{}*[]?^$`~#=";
+fn isSpecial(ch: u8) bool {
+    return std.mem.indexOfScalar(u8, special_chars, ch) != null and (ch != '!' or S.interactive and opt(.banghist));
+}
 fn plainWord(s: []const u8) bool {
-    if (s.len == 0) return false;
-    for (s, 0..) |ch, i| {
-        if (ch < ' ' or ch == 127) return false;
-        if (std.mem.indexOfScalar(u8, special_chars, ch) == null) continue;
-        if (ch == '=' and i > 0 or (ch == '~' or ch == '#') and i > 0) continue;
-        return false;
+    for (s) |ch| if (isSpecial(ch)) return false;
+    return s.len > 0;
+}
+/// One character: its bytes and whether it can be shown.
+const Glyph = struct { len: usize, cp: ?u21, print: bool };
+fn glyph(s: []const u8, at: usize) Glyph {
+    const ch = s[at];
+    if (ch < 128) return .{ .len = 1, .cp = ch, .print = ch >= ' ' and ch != 127 };
+    const bad = Glyph{ .len = 1, .cp = null, .print = false };
+    if (!S.isWide(s[at..])) return bad;
+    const n = std.unicode.utf8ByteSequenceLength(ch) catch return bad;
+    if (at + n > s.len) return bad;
+    const cp = std.unicode.utf8Decode(s[at..][0..n]) catch return bad;
+    return .{ .len = n, .cp = cp, .print = cp >= 0xa0 and cp != 0x2028 and cp != 0x2029 and cp & 0xfffe != 0xfffe and !(cp >= 0xfff9 and cp <= 0xfffb) };
+}
+/// Text with nothing in it that a terminal would not show: ^A and \M-^A, or \C-A and \M-\C-A for `quotable`.
+pub fn nice(a: Allocator, s: []const u8, quotable: bool) []const u8 {
+    var o = u.Vec(u8).init(a);
+    var i: usize = 0;
+    while (i < s.len) {
+        const g = glyph(s, i);
+        defer i += g.len;
+        if (g.print) {
+            if (quotable and (s[i] == '\'' or s[i] == '\\')) o.push('\\');
+            o.pushSlice(s[i..][0..g.len]);
+            continue;
+        }
+        if (g.cp) |cp| if (cp >= 0x100) {
+            if (cp >= 0x10000) o.pushSlice(u.allocPrint(a, "\\U{x:0>8}", .{cp}) catch "") else o.pushSlice(u.allocPrint(a, "\\u{x:0>4}", .{cp}) catch "");
+            continue;
+        };
+        var ch: u8 = if (g.cp) |cp| @intCast(cp) else s[i];
+        if (ch >= 128) {
+            o.pushSlice("\\M-");
+            ch &= 127;
+        }
+        switch (ch) {
+            '\n' => o.pushSlice("\\n"),
+            '\t' => o.pushSlice("\\t"),
+            else => {
+                if (ch < ' ' or ch == 127) o.pushSlice(if (quotable) "\\C-" else "^");
+                o.push(if (ch < ' ') ch + 64 else if (ch == 127) '?' else ch);
+            },
+        }
     }
-    return true;
+    return o.items;
+}
+/// How typeset, the trace and ${(q+)x} show a value.
+fn quotedValue(a: Allocator, s: []const u8) []const u8 {
+    if (s.len == 0) return "''";
+    var i: usize = 0;
+    while (i < s.len) {
+        const g = glyph(s, i);
+        if (!g.print) return std.mem.concat(a, u8, &.{ "$'", nice(a, s, true), "'" }) catch s;
+        i += g.len;
+    }
+    if (plainWord(s)) return s;
+    var o = u.Vec(u8).init(a);
+    if (opt(.rcquotes)) {
+        o.push('\'');
+        for (s) |ch| o.pushSlice(if (ch == '\'') "''" else &.{ch});
+        o.push('\'');
+        return o.items;
+    }
+    // no empty pairs of quotes
+    var inside = false;
+    for (s) |ch| {
+        if (inside == (ch == '\'')) {
+            o.push('\'');
+            inside = !inside;
+        }
+        if (ch == '\'') o.push('\\');
+        o.push(ch);
+    }
+    if (inside) o.push('\'');
+    return o.items;
 }
 pub fn quoted(a: Allocator, s: []const u8, level: u8, as: u8) []const u8 {
-    const control = for (s) |ch| {
-        if (ch < ' ' or ch == 127) break true;
-    } else false;
-    if (as == '-' or as == '+') {
-        if (plainWord(s)) return s;
-        if (as == '+' and control) return quoted(a, s, 4, 0);
-        if (as == '-' or std.mem.indexOfScalar(u8, s, '\'') == null) {
-            // quotes only around what needs them
-            var o = u.Vec(u8).init(a);
-            if (s.len == 0) return "''";
-            var it = std.mem.splitScalar(u8, s, '\'');
-            var first = true;
-            while (it.next()) |part| {
-                if (!first) o.pushSlice("\\'");
-                first = false;
-                if (part.len == 0) continue;
-                if (plainWord(part)) o.pushSlice(part) else {
-                    o.push('\'');
-                    o.pushSlice(part);
-                    o.push('\'');
-                }
-            }
-            return o.items;
-        }
-        return quoted(a, s, 2, 0);
-    }
+    if (as == '+') return quotedValue(a, s);
     var o = u.Vec(u8).init(a);
+    if (s.len == 0 and (as == '-' or as != 'b' and level < 2)) return "''";
+    if (as == '-') {
+        // quotes only around what needs them
+        var it = std.mem.splitScalar(u8, s, '\'');
+        var first = true;
+        while (it.next()) |part| {
+            if (!first) o.pushSlice("\\'");
+            first = false;
+            const plain = for (part, @intFromPtr(part.ptr) - @intFromPtr(s.ptr)..) |ch, k| {
+                if (isSpecial(ch) and (ch != '=' and ch != '~' or k == 0 or ch == '~' and opt(.extendedglob))) break false;
+            } else true;
+            if (plain) o.pushSlice(part) else {
+                o.push('\'');
+                o.pushSlice(part);
+                o.push('\'');
+            }
+        }
+        return o.items;
+    }
+    var i: usize = 0;
     switch (level) {
         0, 1 => {
             if (as == 'b') {
@@ -1055,19 +1310,23 @@ pub fn quoted(a: Allocator, s: []const u8, level: u8, as: u8) []const u8 {
                 }
                 return o.items;
             }
-            if (s.len == 0) return "''";
-            for (s, 0..) |ch, i| {
-                if (ch < ' ' or ch == 127) {
-                    o.pushSlice("$'");
-                    ansiChar(&o, ch);
-                    o.push('\'');
-                    continue;
+            while (i < s.len) {
+                const g = glyph(s, i);
+                const ch = s[i];
+                if (!g.print) {
+                    for (s[i..][0..g.len], i..) |b, k| {
+                        o.pushSlice("$'");
+                        ansiChar(&o, b, s[k + 1 ..]);
+                        o.push('\'');
+                    }
+                } else {
+                    if (isSpecial(ch) and (ch != '=' and ch != '~' or i == 0 or ch == '~' and opt(.extendedglob))) o.push('\\');
+                    o.pushSlice(s[i..][0..g.len]);
                 }
-                if (std.mem.indexOfScalar(u8, special_chars, ch) != null and (ch != '=' and ch != '~' and ch != '#' or i == 0 or ch != '=')) o.push('\\');
-                o.push(ch);
+                i += g.len;
             }
         },
-        2 => return S.quoteSingle(a, s),
+        2 => return if (opt(.rcquotes)) std.mem.concat(a, u8, &.{ "'", std.mem.replaceOwned(u8, a, s, "'", "''") catch s, "'" }) catch s else S.quoteSingle(a, s),
         3 => {
             o.push('"');
             for (s) |ch| {
@@ -1078,16 +1337,20 @@ pub fn quoted(a: Allocator, s: []const u8, level: u8, as: u8) []const u8 {
         },
         else => {
             o.pushSlice("$'");
-            for (s) |ch| {
-                if (ch == '\'' or ch == '\\') o.push('\\');
-                if (ch < ' ' or ch == 127) ansiChar(&o, ch) else o.push(ch);
+            while (i < s.len) {
+                const g = glyph(s, i);
+                if (g.print) {
+                    if (s[i] == '\'' or s[i] == '\\' or s[i] == '!' and opt(.banghist)) o.push('\\');
+                    o.pushSlice(s[i..][0..g.len]);
+                } else for (s[i..][0..g.len], i..) |b, k| ansiChar(&o, b, s[k + 1 ..]);
+                i += g.len;
             }
             o.push('\'');
         },
     }
     return o.items;
 }
-fn ansiChar(o: *u.Vec(u8), ch: u8) void {
+fn ansiChar(o: *u.Vec(u8), ch: u8, rest: []const u8) void {
     const names = "\x07a\x08b\tt\nn\x0bv\x0cf\rr\x1be";
     var k: usize = 0;
     o.push('\\');
@@ -1095,37 +1358,13 @@ fn ansiChar(o: *u.Vec(u8), ch: u8) void {
         if (ch == 0x1b) break;
         return o.push(names[k + 1]);
     };
+    if (ch == 0 and (rest.len == 0 or rest[0] < '0' or rest[0] > '7')) return o.push('0');
     u.putUint(o, ch, 8, 3, '0');
 }
 
 /// The words that the shell would see in a text.
 pub fn lexWords(a: Allocator, s: []const u8) []const []const u8 {
-    var o = u.Vec([]const u8).init(a);
-    var i: usize = 0;
-    while (i < s.len) {
-        const ch = s[i];
-        if (ch == ' ' or ch == '\t') {
-            i += 1;
-            continue;
-        }
-        const from = i;
-        if (ch == '\n') {
-            i += 1;
-            o.push(";");
-            continue;
-        }
-        const ops = [_][]const u8{ "&>>", "<<<", "<<-", "&&", "||", ";;", "|&", ">>", "<<", ">&", "<&", "&>", "&|", "&!", ">|", ">!", ";", "&", "|", "<", ">", "(", ")" };
-        for (ops) |op| {
-            if (std.mem.startsWith(u8, s[i..], op)) {
-                i += op.len;
-                break;
-            }
-        } else {
-            while (i < s.len and std.mem.indexOfScalar(u8, " \t\n;&|<>()", s[i]) == null) i = if (s[i] == '$' and i + 1 < s.len and s[i + 1] == '\'') S.skipDollarQuote(s, i) else S.skipQuotedRaw(s, i);
-        }
-        o.push(s[from..@min(i, s.len)]);
-    }
-    return o.items;
+    return Lex.words(a, s, .{});
 }
 
 fn unique(a: Allocator, list: []const []const u8) []const []const u8 {
@@ -1159,7 +1398,27 @@ fn sorted(a: Allocator, list0: []const []const u8, f: Flags) []const []const u8 
 }
 
 /// What follows the name: patterns, replacement, parts, modifiers.
-fn operator(a: Allocator, v: Val, rest: []const u8, f: Flags, dq: bool) ShErr!Val {
+/// In quotes a ' is a character of a pattern like any other, only $'...' is not.
+fn quotedPattern(a: Allocator, w: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, w, '\'') == null) return w;
+    var o = u.Vec(u8).init(a);
+    var i: usize = 0;
+    while (i < w.len) {
+        const next: u8 = if (i + 1 < w.len) w[i + 1] else 0;
+        var end = i + 1;
+        if (w[i] == '\\') end = @min(i + 2, w.len) else if (w[i] == '$' and next == '\'') {
+            end = i + 2;
+            while (end < w.len and w[end] != '\'') end += if (w[end] == '\\') 2 else 1;
+            end = @min(end + 1, w.len);
+        } else if (w[i] == '$' and (next == '{' or next == '(') or w[i] == '"' or w[i] == '`') end = S.skipQuotedRawIn(w, i, w[i] == '$') else if (w[i] == '\'') o.push('\\');
+        o.pushSlice(w[i..end]);
+        i = end;
+    }
+    return o.items;
+}
+
+fn operator(a: Allocator, v: Val, rest0: []const u8, f: Flags, dq: bool) ShErr!Val {
+    const rest = if (dq) quotedPattern(a, rest0) else rest0;
     switch (rest[0]) {
         '#', '%' => |ch| {
             const long = rest.len > 1 and rest[1] == ch;
@@ -1173,11 +1432,20 @@ fn operator(a: Allocator, v: Val, rest: []const u8, f: Flags, dq: bool) ShErr!Va
     const w = rest[1..];
     if (w.len == 0) return S.badSubst();
     if (w[0] == '#') {
-        // ${a:#pattern}
-        var p = G.Pattern.init(a, try S.patternFrom(a, w[1..], false));
-        if (!v.arr) return if (p.matches(v.s) == f.match) v else .str("");
+        // ${a:#pattern}, and ${a:##pattern} is the same
+        var p = G.Pattern.init(a, try S.patternFrom(a, w[if (w.len > 1 and w[1] == '#') 2 else 1..], false));
+        const tells = p.whole or p.backrefs;
+        if (!v.arr) {
+            const yes = p.matches(v.s);
+            if (yes and tells) p.report(a, v.s, 0, v.s.len);
+            return if (yes == f.match) v else .str("");
+        }
         var o = u.Vec([]const u8).init(a);
-        for (v.list) |x| if (p.matches(x) == f.match) o.push(x);
+        for (v.list) |x| {
+            const yes = p.matches(x);
+            if (yes and tells) p.report(a, x, 0, x.len);
+            if (yes == f.match) o.push(x);
+        }
         var r = v;
         r.list = o.items;
         return r;
@@ -1495,9 +1763,210 @@ fn tail(s: []const u8, n: usize) []const u8 {
     return t;
 }
 
+/// The parameters that zsh itself defines, and what ${(t)...} says about them.
+pub const special_types = [_][2][]const u8{
+    .{ "ARGC", "integer-readonly-special" },
+    .{ "CDPATH", "scalar-tied-special" },
+    .{ "COLUMNS", "integer-special" },
+    .{ "EGID", "integer-special" },
+    .{ "EUID", "integer-special" },
+    .{ "FIGNORE", "scalar-tied-special" },
+    .{ "FPATH", "scalar-tied-special" },
+    .{ "FUNCNEST", "integer-special" },
+    .{ "GID", "integer-special" },
+    .{ "HISTCHARS", "scalar-special" },
+    .{ "HISTCMD", "integer-readonly-special" },
+    .{ "HISTSIZE", "integer-special" },
+    .{ "HOME", "scalar-special" },
+    .{ "IFS", "scalar-special" },
+    .{ "KEYBOARD_HACK", "scalar-special" },
+    .{ "LANG", "scalar-special" },
+    .{ "LC_ALL", "scalar-special" },
+    .{ "LC_COLLATE", "scalar-special" },
+    .{ "LC_CTYPE", "scalar-special" },
+    .{ "LC_MESSAGES", "scalar-special" },
+    .{ "LC_NUMERIC", "scalar-special" },
+    .{ "LC_TIME", "scalar-special" },
+    .{ "LINENO", "integer-readonly-special" },
+    .{ "LINES", "integer-special" },
+    .{ "MAILPATH", "scalar-tied-special" },
+    .{ "MANPATH", "scalar-tied-special" },
+    .{ "MODULE_PATH", "scalar-tied-special" },
+    .{ "NULLCMD", "scalar-special" },
+    .{ "OPTARG", "scalar-special" },
+    .{ "OPTIND", "integer-special" },
+    .{ "PATH", "scalar-tied-special" },
+    .{ "PPID", "integer-readonly-special" },
+    .{ "PROMPT", "scalar-special" },
+    .{ "PROMPT2", "scalar-special" },
+    .{ "PROMPT3", "scalar-special" },
+    .{ "PROMPT4", "scalar-special" },
+    .{ "PS1", "scalar-special" },
+    .{ "PS2", "scalar-special" },
+    .{ "PS3", "scalar-special" },
+    .{ "PS4", "scalar-special" },
+    .{ "PSVAR", "scalar-tied-special" },
+    .{ "RANDOM", "integer-special" },
+    .{ "READNULLCMD", "scalar-special" },
+    .{ "SAVEHIST", "integer-special" },
+    .{ "SECONDS", "integer-special" },
+    .{ "SHLVL", "integer-special" },
+    .{ "SPROMPT", "scalar-special" },
+    .{ "TERM", "scalar-special" },
+    .{ "TRY_BLOCK_ERROR", "integer-special" },
+    .{ "TRY_BLOCK_INTERRUPT", "integer-special" },
+    .{ "TTY", "scalar" },
+    .{ "TTYIDLE", "integer-readonly-special" },
+    .{ "UID", "integer-special" },
+    .{ "USERNAME", "scalar-special" },
+    .{ "ZSH_NAME", "scalar" },
+    .{ "WATCH", "scalar-special" },
+    .{ "WORDCHARS", "scalar-special" },
+    .{ "ZSH_EVAL_CONTEXT", "scalar-readonly-tied-special" },
+    .{ "ZSH_SUBSHELL", "integer-readonly-special" },
+    .{ "aliases", "association-hide-hideval-special" },
+    .{ "argv", "array-special" },
+    .{ "builtins", "association-readonly-hide-hideval-special" },
+    .{ "cdpath", "array-tied-special" },
+    .{ "commands", "association-hide-hideval-special" },
+    .{ "dirstack", "array-hide-hideval-special" },
+    .{ "dis_aliases", "association-hide-hideval-special" },
+    .{ "dis_builtins", "association-readonly-hide-hideval-special" },
+    .{ "dis_functions", "association-hide-hideval-special" },
+    .{ "dis_functions_source", "association-readonly-hide-hideval-special" },
+    .{ "dis_galiases", "association-hide-hideval-special" },
+    .{ "dis_patchars", "array-readonly-hide-hideval-special" },
+    .{ "dis_reswords", "array-readonly-hide-hideval-special" },
+    .{ "dis_saliases", "association-hide-hideval-special" },
+    .{ "fignore", "array-tied-special" },
+    .{ "fpath", "array-tied-special" },
+    .{ "funcfiletrace", "array-readonly-hide-hideval-special" },
+    .{ "funcsourcetrace", "array-readonly-hide-hideval-special" },
+    .{ "funcstack", "array-readonly-hide-hideval-special" },
+    .{ "functions", "association-hide-hideval-special" },
+    .{ "functions_source", "association-readonly-hide-hideval-special" },
+    .{ "functrace", "array-readonly-hide-hideval-special" },
+    .{ "galiases", "association-hide-hideval-special" },
+    .{ "histchars", "scalar-special" },
+    .{ "history", "association-readonly-hide-hideval-special" },
+    .{ "historywords", "array-readonly-hide-hideval-special" },
+    .{ "jobdirs", "association-readonly-hide-hideval-special" },
+    .{ "jobstates", "association-readonly-hide-hideval-special" },
+    .{ "jobtexts", "association-readonly-hide-hideval-special" },
+    .{ "keymaps", "array-readonly-hide-hideval-special" },
+    .{ "mailpath", "array-tied-special" },
+    .{ "manpath", "array-tied-special" },
+    .{ "module_path", "array-tied-special" },
+    .{ "modules", "association-readonly-hide-hideval-special" },
+    .{ "nameddirs", "association-hide-hideval-special" },
+    .{ "options", "association-hide-hideval-special" },
+    .{ "parameters", "association-readonly-hide-hideval-special" },
+    .{ "patchars", "array-readonly-hide-hideval-special" },
+    .{ "path", "array-tied-special" },
+    .{ "pipestatus", "array-special" },
+    .{ "prompt", "scalar-special" },
+    .{ "psvar", "array-tied-special" },
+    .{ "reswords", "array-readonly-hide-hideval-special" },
+    .{ "saliases", "association-hide-hideval-special" },
+    .{ "signals", "array" },
+    .{ "status", "integer-readonly-special" },
+    .{ "termcap", "association-readonly-hide-hideval-special" },
+    .{ "terminfo", "association-readonly-hide-hideval-special" },
+    .{ "userdirs", "association-readonly-hide-hideval-special" },
+    .{ "usergroups", "association-readonly-hide-hideval-special" },
+    .{ "watch", "array-special" },
+    .{ "widgets", "association-readonly-hide-hideval-special" },
+    .{ "zsh_eval_context", "array-readonly-tied-special" },
+    .{ "zsh_scheduled_events", "array-readonly-hide-hideval-special" },
+};
+/// Those that are there while a completion function or a widget runs.
+pub const local_types = [_][2][]const u8{
+    .{ "CURRENT", "integer-local-special" },
+    .{ "IPREFIX", "scalar-local-special" },
+    .{ "ISUFFIX", "scalar-local-special" },
+    .{ "PREFIX", "scalar-local-special" },
+    .{ "QIPREFIX", "scalar-local-readonly-special" },
+    .{ "QISUFFIX", "scalar-local-readonly-special" },
+    .{ "SUFFIX", "scalar-local-special" },
+    .{ "compstate", "association-local-special" },
+    .{ "redirections", "array-local-special" },
+    .{ "words", "array-local-special" },
+    .{ "BUFFER", "scalar-local-special" },
+    .{ "BUFFERLINES", "integer-local-readonly-special" },
+    .{ "CONTEXT", "scalar-local-readonly-special" },
+    .{ "CURSOR", "integer-local-special" },
+    .{ "CUTBUFFER", "scalar-local-special" },
+    .{ "HISTNO", "integer-local-readonly-special" },
+    .{ "ISEARCHMATCH_ACTIVE", "integer-local-readonly-special" },
+    .{ "ISEARCHMATCH_END", "integer-local-readonly-special" },
+    .{ "ISEARCHMATCH_START", "integer-local-readonly-special" },
+    .{ "KEYMAP", "scalar-local-readonly-special" },
+    .{ "KEYS", "scalar-local-readonly-special" },
+    .{ "KEYS_QUEUED_COUNT", "integer-local-readonly-special" },
+    .{ "LASTABORTEDSEARCH", "scalar-local-readonly-special" },
+    .{ "LASTSEARCH", "scalar-local-readonly-special" },
+    .{ "LASTWIDGET", "scalar-local-readonly-special" },
+    .{ "LBUFFER", "scalar-local-special" },
+    .{ "MARK", "integer-local-special" },
+    .{ "PENDING", "integer-local-readonly-special" },
+    .{ "POSTDISPLAY", "scalar-local-special" },
+    .{ "PREBUFFER", "scalar-local-readonly-special" },
+    .{ "PREDISPLAY", "scalar-local-special" },
+    .{ "RBUFFER", "scalar-local-special" },
+    .{ "REGION_ACTIVE", "integer-local-special" },
+    .{ "SUFFIX_ACTIVE", "integer-local-readonly-special" },
+    .{ "SUFFIX_END", "integer-local-readonly-special" },
+    .{ "SUFFIX_START", "integer-local-readonly-special" },
+    .{ "UNDO_CHANGE_NO", "integer-local-readonly-special" },
+    .{ "UNDO_LIMIT_NO", "integer-local-special" },
+    .{ "WIDGET", "scalar-local-readonly-special" },
+    .{ "WIDGETFUNC", "scalar-local-readonly-special" },
+    .{ "WIDGETSTYLE", "scalar-local-readonly-special" },
+    .{ "YANK_ACTIVE", "integer-local-readonly-special" },
+    .{ "YANK_END", "integer-local-readonly-special" },
+    .{ "YANK_START", "integer-local-readonly-special" },
+    .{ "ZLE_RECURSIVE", "integer-local-readonly-special" },
+    .{ "ZLE_STATE", "scalar-local-readonly-special" },
+    .{ "killring", "array-local-special" },
+    .{ "region_highlight", "array-local-special" },
+    .{ "registers", "association-local-special" },
+};
+pub fn localType(name: []const u8) ?[]const u8 {
+    for (local_types, 0..) |t, i| if (same(t[0], name)) {
+        if (i < 10) return if (X.active) t[1] else null;
+        if (!L.owns(name)) return null;
+        if (!X.active or std.mem.indexOf(u8, t[1], "-readonly") != null) return t[1];
+        const k = std.mem.indexOf(u8, t[1], "-special").?;
+        return if (k == "scalar-local".len) "scalar-local-readonly-special" else if (t[1][1] == 's') t[1] else if (t[1][0] == 'i') "integer-local-readonly-special" else "array-local-readonly-special";
+    };
+    return null;
+}
+fn specialType(name: []const u8) ?[]const u8 {
+    if (name.len == 1) switch (name[0]) {
+        '*', '@' => return "array-readonly-special",
+        '-' => return "scalar-readonly-special",
+        '0', '_' => return "scalar-special",
+        '!', '#', '$', '?' => return "integer-readonly-special",
+        else => {},
+    };
+    for (special_types) |t| if (same(t[0], name)) return t[1];
+    return null;
+}
+
 /// ${(t)name}
 pub fn typeOf(a: Allocator, name: []const u8) []const u8 {
-    const v = S.vars.get(S.resolveRef(name)) orelse return if (fetch(a, name).set) (if (fetch(a, name).arr) (if (fetch(a, name).keys != null) "association-hide-hideval-special" else "array-special") else "scalar-readonly-special") else "";
+    if (localType(name)) |t| return t;
+    if (name.len == 1 and name[0] != '_') if (specialType(name)) |t| return t;
+    const known = S.vars.get(S.resolveRef(name));
+    if (specialType(name)) |t| if (known == null or !known.?.local or !std.mem.startsWith(u8, t, "assoc")) {
+        if (known == null and std.mem.indexOf(u8, t, "-hide") == null and !fetch(a, name).set) return "";
+        const v = known orelse return if (same(name, "SECONDS")) (if (S.seconds.float != 0) (if (S.seconds.inner) "float-local-special" else "float-special") else if (S.seconds.inner) "integer-local-special" else t) else t;
+        if (name[0] == '_') return t;
+        const kind = std.mem.indexOfScalar(u8, t, '-') orelse return t;
+        const rest = std.mem.indexOf(u8, t, "-hide") orelse std.mem.indexOf(u8, t, "-special").?;
+        return std.mem.concat(a, u8, &.{ t[0..kind], if (v.local) "-local" else "", t[kind..rest], if (v.exported) "-export" else "", if (v.unique) "-unique" else "", t[rest..] }) catch t;
+    };
+    const v = known orelse return if (fetch(a, name).set) (if (fetch(a, name).arr) (if (fetch(a, name).keys != null) "association-hide-hideval-special" else "array-special") else "scalar-readonly-special") else "";
     var o = u.Vec(u8).init(a);
     o.pushSlice(if (v.arr) |ar| (if (ar.assoc) "association" else "array") else if (v.integer) "integer" else if (v.float != 0) "float" else "scalar");
     if (v.local) o.pushSlice("-local");
@@ -1510,7 +1979,8 @@ pub fn typeOf(a: Allocator, name: []const u8) []const u8 {
     if (tieOf(name) != null) o.pushSlice("-tied");
     if (v.exported) o.pushSlice("-export");
     if (v.unique) o.pushSlice("-unique");
-    for ([_][]const u8{ "PATH", "path", "HOME", "IFS", "PS1", "PROMPT", "TERM", "LANG", "fpath", "FPATH", "cdpath", "CDPATH", "HISTSIZE", "SHLVL" }) |x| if (same(x, name)) o.pushSlice("-special");
+    if (v.hide) o.pushSlice("-hide");
+    if (v.hideval) o.pushSlice("-hideval");
     return o.items;
 }
 
@@ -1524,6 +1994,7 @@ pub fn dollar(e: *S.Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
         const outer = S.brace_text;
         S.brace_text = raw[i + 1 .. @max(i + 1, end - 1)];
         defer S.brace_text = outer;
+        one_word = !e.split;
         const r = try braceValue(a, S.brace_text, dq);
         try emit(e, r, raw[end..], dq, dq_added, saw_none);
         return end;
@@ -1568,12 +2039,22 @@ pub fn dollar(e: *S.Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
     }
     const name = raw[i..end];
     i = end;
-    var v = fetch(a, name);
-    while (i < raw.len and raw[i] == '[' and !(opt(.ksharrays) and !length)) {
-        const e2 = subEnd(raw, i) orelse break;
+    // one element does not need the whole list
+    const one: ?struct { v: Val, end: usize } = if (i + 1 < raw.len and raw[i] == '[' and std.mem.indexOfScalar(u8, "(@*]", raw[i + 1]) == null and C.single(name)) (if (subEnd(raw, i)) |close| .{
+        .v = if (C.element(a, name, try keyText(a, raw[i + 1 .. close - 1]))) |x| .str(x) else unset,
+        .end = close,
+    } else null) else null;
+    var v = if (one != null) unset else fetch(a, name);
+    if (v.keys != null) v = inOrder(a, name, v, raw[i..]);
+    if (one) |x| {
+        v = x.v;
+        i = x.end;
+    }
+    // only one subscript without braces
+    if (one == null and i < raw.len and raw[i] == '[' and !(opt(.ksharrays) and !length)) if (subEnd(raw, i)) |e2| {
         v = try subscript(a, v, raw[i + 1 .. e2 - 1]);
         i = e2;
-    }
+    };
     if (opt(.ksharrays) and v.arr and v.keys == null and !same(name, "@") and !same(name, "*")) v = if (v.list.len > 0) .str(v.list[0]) else .str("");
     if (plus) {
         r.v = .str(if (v.set) "1" else "0");
@@ -1598,18 +2079,36 @@ pub fn dollar(e: *S.Exp, raw: []const u8, start: usize, dq: bool, dq_added: *boo
             i = k;
         }
         if (i > mods) v = try map(a, v, .{ .mods = raw[mods..i] });
-        if (words) v = asList(v.each, splitBlank(a, joined(a, v)));
+        if (words) v = splitValue(splitQuoted(a, joined(a, v), dq), v.each, dq);
         r.v = v;
     }
     try emit(e, r, raw[i..], dq, dq_added, saw_none);
     return i;
 }
 
+/// Adds a value to the word. With ${~x} or globsubst a ~ or = at its beginning counts.
+fn put(e: *S.Exp, s: []const u8, rest: []const u8, q: bool) ShErr!void {
+    if (q or s.len == 0 or e.cur.items.len > 0 or e.have or s[0] != '~' and s[0] != '=') return e.addQ(s, q);
+    if (s[0] == '=') {
+        if (s.len > 1 and opt(.equals) and rest.len == 0 and S.isNameChar(s[1])) if (S.findCmd(e.a, s[1..], S.getVar("PATH") orelse "")) |p| return e.addQ(p, true);
+        return e.addQ(s, q);
+    }
+    const slash = std.mem.indexOfScalar(u8, s, '/');
+    if (slash == null and rest.len > 0 and rest[0] != '/') return e.addQ(s, q);
+    const end = slash orelse s.len;
+    const user = s[1..end];
+    if (S.homeOf(user)) |h| {
+        e.addQ(h, true);
+        return e.addQ(s[end..], q);
+    }
+    if (opt(.nomatch) and S.validName(user)) return S.fatal(1, "no such user or named directory: {s}", .{user});
+    e.addQ(s, q);
+}
 fn emit(e: *S.Exp, r: Result, rest: []const u8, dq: bool, dq_added: *bool, saw_none: *bool) ShErr!void {
     const q = !r.glob;
     if (!r.v.arr) {
         if (r.v.s.len == 0) return;
-        e.addQ(r.v.s, q);
+        try put(e, r.v.s, rest, q);
         dq_added.* = true;
         return;
     }
@@ -1618,22 +2117,33 @@ fn emit(e: *S.Exp, r: Result, rest: []const u8, dq: bool, dq_added: *bool, saw_n
         if (!r.v.each) {
             const s = joined(e.a, r.v);
             if (s.len > 0) dq_added.* = true;
-            return e.addQ(s, q);
+            return put(e, s, rest, q);
+        }
+        if (r.v.soft and e.split and !r.cross) {
+            // "${(s:/:)x}": the quotes hold on to the first and the last part only
+            for (list, 0..) |x, k| {
+                if (x.len == 0 and k > 0 and k + 1 < list.len) continue;
+                if (k > 0) e.nextWord();
+                try put(e, x, rest, q);
+            }
+            dq_added.* = true;
+            return;
         }
         if (list.len == 0) {
+            if (r.cross and e.split and (e.have or rest.len > 0)) e.fan(list, q); // no word at all
             saw_none.* = true;
             return;
         }
-        for (list, 0..) |x, k| {
+        if (r.cross and e.split) e.fan(list, q) else for (list, 0..) |x, k| {
             if (k > 0) e.nextWord();
-            e.addQ(x, q);
+            try put(e, x, rest, q);
         }
         dq_added.* = true;
         return;
     }
     if (!e.split) {
         // one word is wanted: a scalar assignment and the like
-        if (list.len > 0) e.addQ(joined(e.a, r.v), q);
+        if (list.len > 0) try put(e, joined(e.a, r.v), rest, q);
         return;
     }
     if (r.cross and (e.have or rest.len > 0)) {
@@ -1645,7 +2155,7 @@ fn emit(e: *S.Exp, r: Result, rest: []const u8, dq: bool, dq_added: *bool, saw_n
         for (list) |x| {
             e.cur.pushSlice(before[0].items);
             e.curq.pushSlice(before[1].items);
-            e.addQ(x, q);
+            try put(e, x, rest, q);
             try S.expandInto(e, rest, false, false);
             e.finish();
         }
@@ -1656,7 +2166,7 @@ fn emit(e: *S.Exp, r: Result, rest: []const u8, dq: bool, dq_added: *bool, saw_n
     for (list) |x| if (x.len > 0) {
         if (!first) e.nextWord();
         first = false;
-        e.addQ(x, q);
+        try put(e, x, rest, q);
     };
 }
 
@@ -1837,9 +2347,10 @@ pub fn setScalar(a: Allocator, name: []const u8, val: []const u8, append: bool) 
     if (std.ascii.isDigit(name[0])) {
         const n = std.fmt.parseInt(usize, name, 10) catch return false;
         if (n > 0) return setPart(a, "argv", name, .str(val), append);
-        if (S.frames.items.len > 0) S.frames.items[S.frames.items.len - 1].zero = S.own(val) else S.arg0 = S.own(val);
+        if (S.topFrame()) |f| f.zero = S.own(val) else S.arg0 = S.own(val);
         return true;
     }
+    if (append and !S.vars.contains(name)) if (C.variable(a, name)) |old| return S.setVar(name, try std.mem.concat(a, u8, &.{ old, val }));
     if (S.vars.get(name)) |v| {
         if (v.arr != null and append) {
             if (v.arr.?.assoc) return S.fatal(1, "{s}: attempt to set slice of associative array", .{name});
@@ -1850,6 +2361,7 @@ pub fn setScalar(a: Allocator, name: []const u8, val: []const u8, append: bool) 
             const y = try calc(a, val);
             return S.setVar(name, format(a, if (x == .i and y == .i) .{ .i = x.i +% y.i } else .{ .f = x.float() + y.float() }));
         }
+        if (!append) if (tieOf(name)) |t| if (same(t.array, name)) return setList(a, name, &.{val});
     } else if (same(name, "argv")) return setList(a, name, &.{val});
     return S.setVar(name, if (append) std.mem.concat(a, u8, &.{ S.getVar(name) orelse "", val }) catch return error.OutOfMemory else val);
 }
@@ -1879,8 +2391,15 @@ pub fn setPart(a: Allocator, name: []const u8, sub: []const u8, val: Val, append
         const new = std.mem.concat(a, u8, &.{ cur.s[0..lo], if (append) cur.s[lo..hi] else "", joined(a, val), cur.s[hi..] }) catch return error.OutOfMemory;
         return S.setVar(name, new);
     }
-    if (r.lo < 1) return S.fatal(1, "{s}: assignment to invalid subscript range", .{name});
+    if (r.lo < 1 and !r.before) return S.fatal(1, "{s}: assignment to invalid subscript range", .{name});
     var o = u.Vec([]const u8).init(a);
+    if (r.lo < 1) {
+        // before the first one: it goes in front of the others
+        if (val.arr) o.pushSlice(val.list) else o.push(val.s);
+        o.pushSlice(cur.list);
+        for (o.items) |*x| x.* = a.dupe(u8, x.*) catch return error.OutOfMemory;
+        return setList(a, name, o.items);
+    }
     const n = cur.list.len;
     const lo: usize = @intCast(r.lo - 1);
     const hi: usize = @max(lo, @as(usize, @intCast(@max(r.hi, 0))));
@@ -2005,10 +2524,21 @@ pub fn arithResult(a: Allocator, text0: []const u8) ShErr![]const u8 {
 
 var calc_depth: u32 = 0;
 /// Evaluate an expression whose parameters are already expanded.
+/// The value of an expression; 0 if it has none.
+pub fn arithInt(text: []const u8) i64 {
+    var arena = u.Arena.init(u.alloc);
+    defer arena.deinit();
+    const v = arithResult(arena.allocator(), text) catch return 0;
+    return S.parseInt(v) orelse 0;
+}
+var last_math: Num = .{ .i = 0 }; // what a function for $(( )) gives
 pub fn calc(a: Allocator, text: []const u8) ShErr!Num {
     // most of them are plain numbers
     if (text.len > 0 and text.len < 18) if (std.fmt.parseInt(i64, text, 10)) |v| {
-        if (text[0] != '+' and (text[0] != '0' or text.len == 1) and std.mem.indexOfScalar(u8, text, '_') == null) return .{ .i = v };
+        if (text[0] != '+' and (text[0] != '0' or text.len == 1) and std.mem.indexOfScalar(u8, text, '_') == null) {
+            last_math = .{ .i = v };
+            return .{ .i = v };
+        }
     } else |_| {};
     if (calc_depth > 200) return S.fatal(1, "math recursion limit exceeded", .{});
     calc_depth += 1;
@@ -2019,6 +2549,7 @@ pub fn calc(a: Allocator, text: []const u8) ShErr!Num {
     const v = try m.expr(0);
     m.skip();
     if (m.i < m.s.len) return m.bad();
+    last_math = v;
     return v;
 }
 
@@ -2177,6 +2708,7 @@ const Math = struct {
             return x;
         }
         const v = S.vars.getPtr(S.resolveRef(r.name));
+        if (v == null and L.owns(r.name)) return if (L.set(r.name, text)) x else error.Abort;
         if (v == null) {
             // a new one gets the type of the value
             const new = S.getOrCreateVar(r.name) orelse return error.OutOfMemory;
@@ -2322,7 +2854,20 @@ const Math = struct {
         m.i += 1;
         var args: [8]Num = undefined;
         var n: usize = 0;
-        while (true) {
+        const user = C.mathFunction(name);
+        const inner = m.i;
+        var string: []const u8 = "";
+        if (user != null and user.?.str) {
+            // functions -Ms: it gets the text as it is
+            var depth: usize = 0;
+            while (m.i < m.s.len and !(m.s[m.i] == ')' and depth == 0)) : (m.i += 1) {
+                if (m.s[m.i] == '(') depth += 1;
+                if (m.s[m.i] == ')') depth -= 1;
+            }
+            string = m.s[inner..m.i];
+            n = 1;
+            if (!m.at(")")) return m.bad();
+        } else while (true) {
             m.skip();
             if (m.at(")")) break;
             if (n == args.len) return m.bad();
@@ -2333,14 +2878,15 @@ const Math = struct {
         }
         m.i += 1;
         if (m.dead > 0) return .{ .i = 0 };
-        if (C.math_functions.get(name)) |f| {
+        if (user) |f| {
+            if (n < f.min or f.max >= 0 and n > f.max) return S.fatal(1, "wrong number of arguments: {s}", .{m.s[from..m.i]});
             var argv = u.Vec([]const u8).init(m.a);
-            argv.push(f);
-            for (args[0..n]) |x| argv.push(format(m.a, x));
-            const body = S.funcs.get(f) orelse return S.fatal(1, "unknown function: {s}", .{name});
-            C.math_result = "0";
+            argv.push(f.name);
+            if (f.str) argv.push(string) else for (args[0..n]) |x| argv.push(format(m.a, x));
+            const body = S.funcs.get(f.func) orelse return S.fatal(1, "no such function: {s}", .{f.func});
+            last_math = .{ .i = 0 };
             _ = S.callFunction(body, argv.items);
-            return calc(m.a, m.a.dupe(u8, C.math_result) catch "0");
+            return last_math;
         }
         if (!C.mathfunc) return S.fatal(1, "unknown function: {s}", .{name});
         const x = if (n > 0) args[0].float() else 0;

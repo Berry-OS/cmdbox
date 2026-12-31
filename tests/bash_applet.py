@@ -28,7 +28,7 @@ def run(program, script, links):
     with tempfile.TemporaryDirectory() as d:
         env = {'PATH': (links + ':' if links else '') + os.environ['PATH'], 'HOME': d, 'LC_ALL': 'C.UTF-8'}
         try:
-            r = subprocess.run(['bash', '-c', script], executable=program, capture_output=True, timeout=20, input=b'l1\nl2\n', cwd=d, env=env)
+            r = subprocess.run(['bash', '-c', script], executable=program, capture_output=True, start_new_session=True, timeout=20, input=b'l1\nl2\n', cwd=d, env=env)
         except subprocess.TimeoutExpired:
             return ('TIMEOUT', None, b'')
         return (r.stdout.replace(d.encode(), b'@D'), r.returncode, r.stderr)

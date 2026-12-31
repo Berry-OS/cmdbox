@@ -93,7 +93,21 @@ cmdbox bash -c 'echo "${BASH_VERSINFO[@]:0:2}"'
 ln -s "$(command -v cmdbox)" ~/bin/bash  # "#!/usr/bin/env bash" で始まるスクリプト用
 ```
 
-`bash`アプレットは`sh`と同じエンジンに、bashの機能を加えたものです。起動ファイルとオプション、配列と`[[ ]]`、coproc、`trap … DEBUG`、プログラム可能な補完、`\u@\h:\w\$`形式のプロンプト、`history`と`!!`が使えます。動作は本物のbashと比較して確認しています。未対応の機能（制限付きシェル、viのキー操作、`bind`など）は[COMPATIBILITY.md](COMPATIBILITY.md)にあります。RPMは`/bin/bash`を置き換えません。リンクは`/usr/libexec/cmdbox/`にだけ作られます。
+`bash`アプレットは`sh`と同じエンジンに、bashの機能を加えたものです。起動ファイルとオプション、配列と`[[ ]]`、coproc、`trap … DEBUG`、プログラム可能な補完、`\u@\h:\w\$`形式のプロンプト、`history`と`!!`が使えます。動作は本物のbashと比較して確認しています。未対応の機能（制限付きシェル、viのキー操作、`bind`など）は[COMPATIBILITY.md](COMPATIBILITY.md)にあります。RPMでは`/bin/bash`もcmdboxになります。
+
+### 🐚 zsh: 同じエンジンで動くzsh
+
+```sh
+cmdbox zsh                               # ~/.zshrc・プロンプト・ウィジェット・右プロンプト・履歴
+cmdbox zsh -c 'a=(b c); echo ${(U)a[1]} **/*.zig(.om[1])'
+usermod -s /bin/zsh "$USER"              # RPMを入れた後、ログインシェルにする
+```
+
+zsh 5.9の展開フラグ、グロブ修飾子、`zstyle`、`zparseopts`、`autoload`、フック、オプション、`emulate`が使え、動作は本物のzshと比較しています。行編集はEmacsとviのキーに対応し、補完はzsh 5.9付属の関数（`compinit`）をそのまま動かします（別パッケージ`cmdbox-zsh-functions`。入れなくても動きます）。Oh My Zsh、powerlevel10k、pure、zsh-autosuggestions、zsh-syntax-highlightingも、本物と同じ画面になることを確認しています。
+
+RPMは`bash`と`zsh`のパッケージを置き換え、`/bin/sh`・`/bin/bash`・`/bin/zsh`はcmdboxになります。新しいアカウントのシェルはzshです。既存のアカウントは、変更するまで今のシェルのままです。
+
+同じように、`bzip2`・`cpio`・`curl`・`findutils`・`gawk`・`grep`・`gzip`・`jq`・`netcat`・`patch`・`ripgrep`・`sed`・`tar`・`telnet`・`time`・`tree`・`unrar`・`unzip`・`which`・`xxd`・`xz`・`zip`・`zstd`のパッケージも置き換えます。失われるコマンドと機能の差は[COMPATIBILITY.md](COMPATIBILITY.md)の「置き換えるパッケージ」にまとめています。
 
 ### 🔎 rg: ディレクトリをまとめて検索
 
@@ -172,7 +186,7 @@ Zig 0.16.x、rpmbuild、Python 3、binutils、bzip2、gzipと比較用GNUコマ�
 Zig実装のHTTP/HTTPSにより`Provides: wget`も提供します。外部のダウンロードコマンドには依存しません。
 **IPv6:** `ping`・`traceroute`・`nslookup`・`telnet`・`whois`・`rdate`・`ntpd`・`ftpput`・`wget`・`curl`はIPv4とIPv6の両方で動きます（`ping`・`traceroute`・`telnet`・`wget`・`curl`は`-4`／`-6`で指定可能。`ping6`・`traceroute6`もあります）。リンクローカルアドレスは`ping fe80::1%eth0`または`ping -I eth0 fe80::1`のように指定します。`route -6`でIPv6経路の表示・追加・削除ができます。`arping`とDHCP系はIPv4専用です。
 HTTPSの検証にはシステムのPEM CA bundleまたは`--ca-certificate`を使用します。
-対応済み68コマンドは旧BusyBoxの所有パスに配置し、既存コマンドを置き換えます。
+146コマンドは旧BusyBoxの所有パスに配置し、既存コマンドを置き換えます。
 旧BusyBoxに加えてGNU等も同じパスを所有している環境では、RPMのファイル置換指定が必要です。
 事前検査は`rpm -Uvh --test --replacefiles rpmbuild/RPMS/x86_64/cmdbox-0.4.0-b1.x86_64.rpm`で行えます。
 `make rpm`はパッケージ作成だけを行い、インストールはしません。
@@ -187,11 +201,9 @@ HTTPSの検証にはシステムのPEM CA bundleまたは`--ca-certificate`を�
 旧BusyBoxが所有していなかったコマンドも、このディレクトリと`cmdbox <command>`で呼び出せます。
 `/usr`の統合・分離の両方でリンクを検証し、本体へのsetuidは設定しません。
 
-**旧BusyBoxの完全な置き換えには未到達です。** 旧パッケージの146コマンド中68パスに対応し、
-78コマンドが未実装です。BusyBoxの削除後、別パッケージが提供しない未実装コマンドは使えなくなります。
-`awk`・DHCP・ファイルシステム管理などが残っています（`vi` は最小実装を追加済み、詳細は [COMPATIBILITY.md](COMPATIBILITY.md)）。
-アップグレード前に[BUSYBOX-MIGRATION.md](BUSYBOX-MIGRATION.md)を確認してください。
-同じ一覧をRPMにも同梱します。オプションはBusyBox独自仕様ではなく、GNU・util-linux・procps等を基準にします。
+旧パッケージの146コマンドすべてに対応するコマンドがあります。ただし、全オプションを実装しているわけではありません（`vi`は最小実装です）。
+アップグレード前に[COMPATIBILITY.md](COMPATIBILITY.md)の残る差分を確認してください。
+オプションはBusyBox独自仕様ではなく、GNU・util-linux・procps等を基準にします。
 
 ## 🧪 サイズだけでなく、動作も検証
 

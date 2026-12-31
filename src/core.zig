@@ -31,7 +31,9 @@ pub fn echo(args: []const []const u8) u8 {
         break;
     }
     const first = i;
-    var arena = std.heap.ArenaAllocator.init(u.alloc);
+    const was = u.collect(); // one write(2), not one per word
+    defer u.endBuffer(was);
+    var arena = u.Arena.init(u.alloc);
     defer arena.deinit();
     for (args[first..], first..) |arg, ai| {
         if (ai > first) out(" ");

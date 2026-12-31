@@ -5,6 +5,7 @@
 // mke2fs / mkfs.ext2 / mkfs.ext4 - ext2 and ext4 creation (e2fsprogs style options)
 const std = @import("std");
 const linux = std.os.linux;
+const arc = @import("arcutil.zig");
 const u = @import("util.zig");
 const g = @import("getopt.zig");
 
@@ -19,23 +20,12 @@ fn le32(b: []u8, off: usize, v: u32) void {
     std.mem.writeInt(u32, b[off..][0..4], v, .little);
 }
 
-fn pwriteAll(fd: i32, data: []const u8, off: u64) bool {
-    var done: usize = 0;
-    while (done < data.len) {
-        const r = linux.pwrite(fd, data.ptr + done, data.len - done, @intCast(off + done));
-        if (u.errno(r) == .INTR) continue;
-        if (!u.ok(r) or r == 0) return false;
-        done += r;
-    }
-    return true;
-}
-
 fn zeroRange(fd: i32, off: u64, len: u64) bool {
     const buf = &u.zeros;
     var done: u64 = 0;
     while (done < len) {
         const n: usize = @intCast(@min(buf.len, len - done));
-        if (!pwriteAll(fd, buf[0..n], off + done)) return false;
+        if (!arc.pwriteAll(fd, buf[0..n], off + done)) return false;
         done += n;
     }
     return true;
@@ -349,7 +339,7 @@ pub fn mkfsVfat(args: []const []const u8) u8 {
         u.errf("mkfs.fat: write error: {s}\n", .{u.strerr(.IO)});
         return 1;
     }
-    if (!pwriteAll(fd, boot, 0)) return 1;
+    if (!arc.pwriteAll(fd, boot, 0)) return 1;
     if (is32) {
         var fi: [4096]u8 = @splat(0);
         const f = fi[0..ss];
@@ -359,9 +349,9 @@ pub fn mkfsVfat(args: []const []const u8) u8 {
         le32(f, 492, 2);
         f[510] = 0x55;
         f[511] = 0xaa;
-        _ = pwriteAll(fd, f, ss);
-        _ = pwriteAll(fd, boot, 6 * @as(u64, ss));
-        _ = pwriteAll(fd, f, 7 * @as(u64, ss));
+        _ = arc.pwriteAll(fd, f, ss);
+        _ = arc.pwriteAll(fd, boot, 6 * @as(u64, ss));
+        _ = arc.pwriteAll(fd, f, 7 * @as(u64, ss));
     }
     // FATs
     var first: [16]u8 = @splat(0);
@@ -394,7 +384,7 @@ pub fn mkfsVfat(args: []const []const u8) u8 {
         },
     }
     var k: u32 = 0;
-    while (k < nfats) : (k += 1) _ = pwriteAll(fd, first[0..flen], fat_start + @as(u64, k) * fatsz * ss);
+    while (k < nfats) : (k += 1) _ = arc.pwriteAll(fd, first[0..flen], fat_start + @as(u64, k) * fatsz * ss);
     // volume label entry in the root directory
     const root_off: u64 = if (is32) fat_start + @as(u64, nfats) * fatsz * ss else fat_start + @as(u64, nfats) * fatsz * ss;
     if (label.len > 0) {
@@ -404,7 +394,7 @@ pub fn mkfsVfat(args: []const []const u8) u8 {
         const dt = dosTime();
         le16(&de, 22, dt.time);
         le16(&de, 24, dt.date);
-        _ = pwriteAll(fd, &de, root_off);
+        _ = arc.pwriteAll(fd, &de, root_off);
     }
     _ = linux.fsync(fd);
     return 0;

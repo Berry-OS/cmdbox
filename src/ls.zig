@@ -63,7 +63,7 @@ var color_started = false;
 var exit_status: u8 = 0;
 var out_buf = u.Vec(u8).init(u.alloc);
 /// column texts of the entry being measured or printed; recycled for every entry
-var scratch = std.heap.ArenaAllocator.init(u.alloc);
+var scratch = u.Arena.init(u.alloc);
 
 const Ent = struct {
     name: []const u8, // as displayed
@@ -761,6 +761,12 @@ fn statEnt(e: *Ent, follow: bool) bool {
     return true;
 }
 
+/// Names and the file type from the directory listing are all that is shown or sorted by.
+fn typeEnough() bool {
+    return opts.format != .long and !opts.inode and !opts.size and !opts.context and opts.indicator == .none and
+        !opts.color_on and opts.deref != .always and !opts.group_dirs and opts.sort != .size and opts.sort != .time;
+}
+
 var visited = u.Vec(struct { dev: u64, ino: u64 }).init(u.alloc);
 
 fn listDir(path: []const u8, header: bool, first: *bool) void {
@@ -806,7 +812,11 @@ fn listDir(path: []const u8, header: bool, first: *bool) void {
         if (!opts.all and !opts.almost and hide_pats.items.len > 0 and matchAny(hide_pats.items, name)) continue;
         if (ignore_pats.items.len > 0 and matchAny(ignore_pats.items, name)) continue;
         var e = Ent{ .name = name, .path = u.joinPath(path, name) };
-        if (!statEnt(&e, opts.deref == .always)) {
+        if (dn.typ != 0 and typeEnough()) {
+            // DT_* is the S_IFMT field shifted down
+            e.st = .{ .mode = @as(u32, dn.typ) << 12, .uid = 0, .gid = 0, .size = 0, .blocks = 0, .mtime = 0, .mtime_nsec = 0, .atime = 0, .atime_nsec = 0, .dev = 0, .nlink = 0, .rdev = 0, .ino = 0 };
+            e.is_dir = dn.typ == 4;
+        } else if (!statEnt(&e, opts.deref == .always)) {
             flush();
             u.errf("ls: cannot access '{s}': No such file or directory\n", .{e.path});
             exit_status = 2;

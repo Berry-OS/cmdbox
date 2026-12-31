@@ -591,13 +591,35 @@ const Rotations = struct {
     }
 };
 
-/// Burrows-Wheeler transform: writes the last column to `out`, returns the row of `s` itself.
-fn transform(s: []const u8, out: []u8) Error!u32 {
+/// The large buffers of a block, kept from one block to the next: new ones would have all their
+/// pages faulted in again. compressStream gives them back.
+const Spare = struct {
+    var I: []u32 = &.{};
+    var V: []u32 = &.{};
+
+    fn take(comptime T: type, buf: *[]T, n: usize) Error![]T {
+        if (buf.len < n) {
+            u.alloc.free(buf.*);
+            buf.* = &.{};
+            buf.* = u.alloc.alloc(T, n) catch return error.NoMem;
+        }
+        return buf.*[0..n];
+    }
+    fn release() void {
+        inline for (.{ &I, &V }) |buf| {
+            u.alloc.free(buf.*);
+            buf.* = &.{};
+        }
+    }
+};
+
+/// Burrows-Wheeler transform: returns the row of `s` itself. The last column is left in the
+/// first n bytes of Spare.I, whose room after it serves the next stage (see encodeBlock).
+fn transform(s: []const u8) Error!u32 {
     const n = s.len;
-    const I = u.alloc.alloc(u32, n) catch return error.NoMem;
-    defer u.alloc.free(I);
-    const V = u.alloc.alloc(u32, n) catch return error.NoMem;
-    defer u.alloc.free(V);
+    // two more entries: room for the last column and the MTF output side by side
+    const I = (try Spare.take(u32, &Spare.I, n + 2))[0..n];
+    const V = try Spare.take(u32, &Spare.V, n);
     var r = Rotations{ .I = I, .V = V, .h = Rotations.text_depth };
     {
         // counting sort by two bytes, then each bucket on its own
@@ -645,16 +667,23 @@ fn transform(s: []const u8, out: []u8) Error!u32 {
         }
     }
     // V now ranks every rotation; the members of a remaining group are identical (periodic
-    // input) and take its rows from the last one down: I counts how many are used
-    @memset(I, 0);
-    var origin: u32 = 0;
+    // input), so every row of a group gets the same last byte: it is written at the group's
+    // last row (V's value), then copied down to the rows above that no rotation named
+    const bytes: [*]u8 = @ptrCast(I.ptr);
+    const out = bytes[0..n];
+    const ends = bytes[n..][0 .. (n + 7) / 8];
+    @memset(ends, 0);
     for (V, 0..) |g, k| {
-        const row = g - I[g];
-        I[g] += 1;
-        if (k == 0) origin = row;
-        out[row] = s[if (k == 0) n - 1 else k - 1];
+        out[g] = s[if (k == 0) n - 1 else k - 1];
+        ends[g >> 3] |= @as(u8, 1) << @intCast(g & 7);
     }
-    return origin;
+    var row = n;
+    var cur: u8 = 0;
+    while (row > 0) {
+        row -= 1;
+        if (ends[row >> 3] & (@as(u8, 1) << @intCast(row & 7)) != 0) cur = out[row] else out[row] = cur;
+    }
+    return V[0];
 }
 
 /// Huffman code lengths limited to max_len (same scaling trick as the reference implementation).
@@ -716,9 +745,13 @@ fn makeCodeLengths(len: []u8, freq: []const u32, max_len: u8) void {
 
 fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
     const n = blk.len;
-    const last_col = u.alloc.alloc(u8, n) catch return error.NoMem;
-    defer u.alloc.free(last_col);
-    const orig_ptr = try transform(blk, last_col);
+    const orig_ptr = try transform(blk);
+    // the last column, then the MTF symbols (at most one per byte, and the end): both fit in
+    // the rotation array, which is done with
+    const room: [*]u8 = @ptrCast(Spare.I.ptr);
+    const last_col = room[0..n];
+    const mtf: []u16 = @as([*]u16, @ptrCast(@alignCast(room + std.mem.alignForward(usize, n, 2))))[0 .. n + 1];
+    var nmtf: usize = 0;
     var in_use = [_]bool{false} ** 256;
     for (blk) |b| in_use[b] = true;
     var unseq_to_seq: [256]u8 = undefined;
@@ -729,25 +762,19 @@ fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
     };
     const alpha = n_in_use + 2;
     // MTF + RLE2
-    var mtfv = u.Vec(u16).init(u.alloc);
-    defer mtfv.deinit();
-    mtfv.reserveExact(n + 1);
     var yy: [256]u8 = undefined;
     for (0..n_in_use) |i| yy[i] = @intCast(i);
     var freq = [_]u32{0} ** 258;
     var zpend: u32 = 0;
     const flushRun = struct {
-        fn f(z: *u32, v: *u.Vec(u16), fr: *[258]u32) void {
+        fn f(z: *u32, v: []u16, len: *usize, fr: *[258]u32) void {
             if (z.* == 0) return;
             z.* -= 1;
             while (true) {
-                if (z.* & 1 != 0) {
-                    v.push(1);
-                    fr[1] += 1;
-                } else {
-                    v.push(0);
-                    fr[0] += 1;
-                }
+                const b: u16 = @intCast(z.* & 1);
+                v[len.*] = b;
+                len.* += 1;
+                fr[b] += 1;
                 if (z.* < 2) break;
                 z.* = (z.* - 2) / 2;
             }
@@ -759,7 +786,7 @@ fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
         if (yy[0] == sq) {
             zpend += 1;
         } else {
-            flushRun(&zpend, &mtfv, &freq);
+            flushRun(&zpend, mtf, &nmtf, &freq);
             // find the symbol while moving everything before it back by one
             var j: usize = 0;
             var held = sq;
@@ -769,15 +796,16 @@ fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
                 held = next;
                 if (held == sq) break;
             }
-            mtfv.push(@intCast(j + 1));
+            mtf[nmtf] = @intCast(j + 1);
+            nmtf += 1;
             freq[j + 1] += 1;
         }
     }
-    flushRun(&zpend, &mtfv, &freq);
+    flushRun(&zpend, mtf, &nmtf, &freq);
     const eob: u16 = @intCast(n_in_use + 1);
-    mtfv.push(eob);
+    mtf[nmtf] = eob;
+    nmtf += 1;
     freq[eob] += 1;
-    const nmtf = mtfv.items.len;
     // Huffman table selection
     const n_groups: usize = if (nmtf < 200) 2 else if (nmtf < 600) 3 else if (nmtf < 1200) 4 else if (nmtf < 2400) 5 else 6;
     var lens: [6][258]u8 = undefined;
@@ -823,7 +851,7 @@ fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
             var best: usize = 0;
             var best_cost: u32 = std.math.maxInt(u32);
             var costs: u64 = 0;
-            for (mtfv.items[gi..ge]) |sym| costs += packed_lens[sym];
+            for (mtf[gi..ge]) |sym| costs += packed_lens[sym];
             for (0..n_groups) |t| {
                 const cost: u32 = @intCast((costs >> @intCast(10 * t)) & 1023);
                 if (cost < best_cost) {
@@ -832,7 +860,7 @@ fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
                 }
             }
             selectors[sel_i] = @intCast(best);
-            for (mtfv.items[gi..ge]) |sym| rfreq[best][sym] += 1;
+            for (mtf[gi..ge]) |sym| rfreq[best][sym] += 1;
             gi = ge;
         }
         for (0..n_groups) |t| makeCodeLengths(lens[t][0..alpha], rfreq[t][0..alpha], 17);
@@ -910,13 +938,14 @@ fn encodeBlock(bw: *BitWriter, blk: []const u8, crc: u32) Error!void {
     while (gi < nmtf) : (si += 1) {
         const ge = @min(gi + 50, nmtf);
         const t = selectors[si];
-        for (mtfv.items[gi..ge]) |sym| bw.put(@intCast(lens[t][sym]), codes[t][sym]);
+        for (mtf[gi..ge]) |sym| bw.put(@intCast(lens[t][sym]), codes[t][sym]);
         gi = ge;
     }
 }
 
 /// Returns how many bytes went to `out_fd`.
 fn compressStream(in_fd: i32, out_fd: i32, level: u32, in_total: *u64) Error!u64 {
+    defer Spare.release();
     const block_max: usize = 100000 * level - 19;
     var out = u.Vec(u8).init(u.alloc);
     defer out.deinit();
@@ -1093,6 +1122,19 @@ fn report(cfg: *const Cfg, disp: []const u8, out_name: []const u8, e: Error, is_
     }
 }
 
+/// -dcf: a file that is not compressed passes unchanged.
+fn copyPlain(fd: i32) bool {
+    var head: [3]u8 = undefined;
+    const n = linux.pread(fd, &head, 3, 0);
+    if (!u.ok(n) or n == 3 and std.mem.eql(u8, &head, "BZh")) return false;
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const got = (u.File{ .fd = fd }).read(&buf);
+        if (got == 0) return true;
+        u.out(buf[0..got]);
+    }
+}
+
 fn processOne(cfg: *const Cfg, name: []const u8) void {
     const is_stdin = std.mem.eql(u8, name, "-");
     const disp: []const u8 = if (is_stdin) "(stdin)" else name;
@@ -1218,6 +1260,7 @@ fn processOne(cfg: *const Cfg, name: []const u8) void {
         fail(1);
         return;
     };
+    if (cfg.force and to_stdout and !cfg.test_ and copyPlain(in_fd)) return;
     var out_fd: i32 = 1;
     var created = false;
     if (dest) |d| {
@@ -1344,4 +1387,87 @@ pub fn bunzip2(args: []const []const u8) u8 {
 }
 pub fn bzcat(args: []const []const u8) u8 {
     return runAs(args, "bzcat");
+}
+
+/// bzip2recover: every block of a damaged file as a file of its own.
+pub fn recover(args: []const []const u8) u8 {
+    if (args.len != 1) {
+        u.err("bzip2recover: usage is `bzip2recover damaged_file_name'.\n\trestrictions on size of recovered file: None\n");
+        return 1;
+    }
+    const name = args[0];
+    const in = @import("input.zig").read(name, false) orelse {
+        u.errf("bzip2recover: can't read `{s}'\n", .{name});
+        return 1;
+    };
+    u.err("bzip2recover: searching for block boundaries ...\n");
+    const Block = struct { start: usize, end: usize };
+    var blocks = u.Vec(Block).init(u.alloc);
+    const nbits = in.len * 8;
+    var window: u64 = 0;
+    var start: ?usize = null;
+    const mask = (1 << 48) - 1;
+    for (in, 0..) |byte, k| {
+        for (0..8) |b| {
+            window = window << 1 | (byte >> @intCast(7 - b) & 1);
+            const at = k * 8 + b + 1; // bits seen
+            if (at < 48 or (window & mask != BLOCK_MAGIC and window & mask != END_MAGIC)) continue;
+            const edge = at - 48;
+            if (start) |s0| if (edge > s0 + 80) {
+                blocks.push(.{ .start = s0, .end = edge });
+                u.errf("   block {d} runs from {d} to {d}\n", .{ blocks.items.len, s0, edge - 1 });
+            };
+            start = if (window & mask == BLOCK_MAGIC) edge else null;
+        }
+    }
+    if (start) |s0| if (nbits > s0 + 80) {
+        blocks.push(.{ .start = s0, .end = nbits });
+        u.errf("   block {d} runs from {d} to {d} (incomplete)\n", .{ blocks.items.len, s0, nbits });
+    };
+    if (blocks.items.len == 0) {
+        u.err("bzip2recover: sorry, I couldn't find any block boundaries.\n");
+        return 1;
+    }
+    u.err("bzip2recover: splitting into blocks\n");
+    const dir = if (std.mem.lastIndexOfScalar(u8, name, '/')) |i| name[0 .. i + 1] else "";
+    for (blocks.items, 1..) |b, i| {
+        const Bits = struct {
+            out: u.Vec(u8),
+            acc: u8 = 0,
+            n: u4 = 0,
+            fn put(self: *@This(), v: u64, count: usize) void {
+                for (0..count) |j| {
+                    self.acc = self.acc << 1 | @as(u8, @intCast(v >> @intCast(count - 1 - j) & 1));
+                    self.n += 1;
+                    if (self.n == 8) {
+                        self.out.push(self.acc);
+                        self.n = 0;
+                    }
+                }
+            }
+        };
+        var w = Bits{ .out = u.Vec(u8).init(u.alloc) };
+        w.out.pushSlice("BZh9");
+        var crc: u64 = 0;
+        for (b.start..b.end) |at| {
+            const bit: u64 = in[at / 8] >> @intCast(7 - at % 8) & 1;
+            if (at >= b.start + 48 and at < b.start + 80) crc = crc << 1 | bit;
+            w.put(bit, 1);
+        }
+        w.put(END_MAGIC, 48);
+        w.put(crc, 32);
+        while (w.n != 0) w.put(0, 1);
+        const base = name[dir.len..];
+        const out = u.allocPrint(u.alloc, "{s}rec{d:0>5}{s}{s}", .{ dir, i, base, if (std.mem.endsWith(u8, base, ".bz2")) "" else ".bz2" }) catch return 1;
+        u.errf("   writing block {d} to `{s}' ...\n", .{ i, out });
+        const f = u.File.open(out, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666) orelse {
+            u.errf("bzip2recover: can't write `{s}'\n", .{out});
+            return 1;
+        };
+        defer f.close();
+        if (!f.write(w.out.items)) return 1;
+        w.out.deinit();
+    }
+    u.err("bzip2recover: finished\n");
+    return 0;
 }

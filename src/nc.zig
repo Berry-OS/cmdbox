@@ -8,28 +8,6 @@ const g = @import("getopt.zig");
 const inet = @import("inet.zig");
 const linux = std.os.linux;
 
-const usage =
-    \\Usage: nc [options] host port
-    \\       nc -l [options] [address] port
-    \\       nc -U [-l] [options] path
-    \\Copy standard input to a connection and what arrives to standard output.
-    \\
-    \\  -4, -6     IPv4 or IPv6 only
-    \\  -l         wait for a connection
-    \\  -k         with -l: wait for the next one afterwards
-    \\  -p port    source port (with -l: port to listen on)
-    \\  -s addr    source address
-    \\  -u         UDP
-    \\  -U         unix socket
-    \\  -z         only see whether ports are open (port or first-last)
-    \\  -w secs    give up after so many seconds without a connection or data
-    \\  -q secs    stop so many seconds after the end of the input
-    \\  -N         tell the other side when the input ends
-    \\  -d         do not read standard input
-    \\  -n         no name lookup
-    \\  -v         say what happens
-    \\
-;
 const Options = struct { family: inet.Family = .any, listen: bool = false, keep: bool = false, udp: bool = false, unix: bool = false, scan: bool = false, verbose: bool = false, quiet_in: bool = false, half_close: bool = false, numeric: bool = false, wait: i32 = -1, linger: i32 = -1, port: ?u16 = null, source: ?[]const u8 = null };
 var o = Options{};
 
@@ -63,7 +41,7 @@ pub fn run(args: []const []const u8) u8 {
         'w' => o.wait = seconds(it.val.?) orelse return fail("timeout invalid: {s}", .{it.val.?}),
         'q' => o.linger = seconds(it.val.?) orelse -1,
         'h' => {
-            u.out(usage);
+            u.out(u.helpText("nc"));
             return 0;
         },
         else => {},
@@ -116,7 +94,7 @@ pub fn run(args: []const []const u8) u8 {
     return rc;
 }
 fn bad() u8 {
-    u.err(usage);
+    u.err(u.helpText("nc"));
     return 1;
 }
 fn port(s: []const u8) ?u16 {

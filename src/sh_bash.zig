@@ -8,6 +8,7 @@ const u = @import("util.zig");
 const S = @import("sh.zig");
 const E = @import("sh_edit.zig");
 const C = @import("sh_zcmd.zig");
+const L = @import("sh_zle.zig");
 const Z = @import("sh_zsh.zig");
 const c = @cImport({
     @cInclude("time.h");
@@ -146,7 +147,7 @@ pub fn promptText(a: Allocator, text: []const u8) []const u8 {
 /// $PROMPT_COMMAND: one command, or an array of them.
 pub fn promptCommand() void {
     if (!S.vars.contains("PROMPT_COMMAND")) return;
-    var arena = std.heap.ArenaAllocator.init(u.alloc);
+    var arena = u.Arena.init(u.alloc);
     defer arena.deinit();
     const saved = S.last_status;
     for (S.arrayValues(arena.allocator(), "PROMPT_COMMAND")) |cmd| {
@@ -161,19 +162,23 @@ pub var no_editing = false;
 
 /// Is there a terminal that a line can be edited on?
 pub fn editing() bool {
-    if (no_editing or !u.isTty(0) or !u.isTty(2)) return false;
+    if (no_editing or !u.isTty(0) or !S.zsh_mode and !u.isTty(2)) return false;
     const t = S.getVar("TERM") orelse "dumb";
     return t.len > 0 and !same(t, "dumb");
 }
 
 const Command = union(enum) { line: []const u8, interrupt, eof };
-var line_arena = std.heap.ArenaAllocator.init(u.alloc);
+var line_arena = u.Arena.init(u.alloc);
 var eof_count: i64 = 0;
 
-fn historyText(i: usize) []const u8 {
+pub fn historyText(i: usize) []const u8 {
     return hist.items[i].text;
 }
-fn historyLen() usize {
+/// Was the last command not put into the history?
+pub fn lastSkipped() bool {
+    return skipped;
+}
+pub fn historyLen() usize {
     return hist.items.len;
 }
 
@@ -181,6 +186,7 @@ fn historyLen() usize {
 pub fn readCommand(first: bool) Command {
     _ = line_arena.reset(.{ .retain_with_limit = 65536 });
     const a = line_arena.allocator();
+    if (first) commandDone();
     while (true) {
         if (S.zsh_mode or S.shoptGet("checkwinsize")) if (@import("term.zig").size()) |sz| {
             _ = S.setVar("COLUMNS", u.allocPrint(a, "{d}", .{sz.col}) catch "80");
@@ -191,7 +197,12 @@ pub fn readCommand(first: bool) Command {
         const right = if (S.zsh_mode and first) C.promptMarked(a, S.getVar("RPROMPT") orelse "") else "";
         const initial = if (S.zsh_mode and first) C.pushed_line else "";
         C.pushed_line = "";
-        switch (E.read(a, prompt, initial, .{ .complete = completeLine, .historyCount = historyLen, .history = historyText, .right = right, .keys = if (S.zsh_mode) C.onKeys else null, .call = C.callWidget, .prompts = if (S.zsh_mode) C.newPrompts else null, .idle = if (S.zsh_mode) S.jobsIdle else null, .report = S.jobsReport, .watched = if (S.zsh_mode) C.watchedFiles else null, .ready = C.fileReady, .kill_all = S.zsh_mode })) {
+        const got: E.Result = if (S.zsh_mode) switch (L.read(.{ .prompt = prompt, .right = right, .initial = initial, .first = first, .before = S.pending_text })) {
+            .line => |x| .{ .line = x },
+            .interrupt => .interrupt,
+            .eof => .eof,
+        } else E.read(a, prompt, initial, .{ .complete = completeLine, .historyCount = historyLen, .history = historyText });
+        switch (got) {
             .interrupt => {
                 if (!first) return .interrupt;
                 S.last_status = 130;
@@ -240,7 +251,7 @@ pub fn readEdited(a: Allocator, prompt: []const u8, initial: []const u8) ?[]cons
 }
 
 // ===================== history =====================
-const Entry = struct { text: []const u8, time: i64 };
+const Entry = struct { text: []const u8, time: i64, took: i64 = 0 };
 var hist = u.Vec(Entry).init(u.alloc);
 var hist_first: usize = 1; // the number of the oldest one
 var hist_new: usize = 0; // how many are not in the file yet
@@ -422,6 +433,15 @@ fn zshHistory(line0: []const u8) void {
     }
     append(line, u.nowSecs());
     hist_new += 1;
+    hist_running = true;
+}
+/// Before the next prompt: how long the last command took.
+pub fn commandDone() void {
+    if (hist_running and hist.items.len > 0) {
+        const e = &hist.items[hist.items.len - 1];
+        e.took = u.nowSecs() - e.time;
+    }
+    hist_running = false;
 }
 pub fn historyNext() usize {
     return hist_first - @intFromBool(!S.interactive) + hist.items.len;
@@ -443,9 +463,11 @@ pub fn historyNumbers(a: Allocator) []const []const u8 {
 fn hidden(ch: u8) bool {
     return ch == 0 or ch >= 0x83 and ch <= 0xa2;
 }
-fn readZshFile(path: []const u8) void {
-    const text = S.readWhole(path) orelse return;
-    defer u.alloc.free(text);
+fn readZshFile(path: []const u8, from: usize) void {
+    const all = S.readWhole(path) orelse return;
+    defer u.alloc.free(all);
+    const text = all[@min(from, all.len)..];
+    defer hist_read = all.len;
     var line = u.Vec(u8).init(u.alloc);
     defer line.deinit();
     var i: usize = 0;
@@ -466,29 +488,35 @@ fn readZshFile(path: []const u8) void {
         }
         var cmd: []const u8 = t;
         var time: i64 = 0;
+        var took: i64 = 0;
         if (std.mem.startsWith(u8, t, ": ")) if (std.mem.indexOfScalar(u8, t, ';')) |k| if (std.mem.indexOfScalar(u8, t[0..k], ':') != null) {
             const s = std.mem.trimStart(u8, t[2..k], " ");
             if (std.fmt.parseInt(i64, s[0..(std.mem.indexOfScalar(u8, s, ':') orelse s.len)], 10)) |v| {
                 time = v;
+                took = S.parseInt(s[std.mem.indexOfScalar(u8, s, ':').? + 1 ..]) orelse 0;
                 cmd = t[k + 1 ..];
             } else |_| {}
         };
-        if (cmd.len > 0) append(cmd, time);
+        if (cmd.len > 0) {
+            append(cmd, time);
+            if (hist.items.len > 0) hist.items[hist.items.len - 1].took = took;
+        }
         line.items.len = 0;
     }
 }
-fn writeZshFile(path: []const u8) void {
+fn writeZshFile(path: []const u8, first: usize, add: bool) void {
     const max = limit("SAVEHIST") orelse return;
     if (max == 0) return;
     var o = u.Vec(u8).init(u.alloc);
     defer o.deinit();
-    const n = hist.items.len;
     const long = Z.opt(.extendedhistory) or Z.opt(.sharehistory) or Z.opt(.incappendhistorytime);
-    for (hist.items[n - @min(hist_new, n) ..]) |e| {
+    for (hist.items[first..]) |e| {
         if (long) {
             o.pushSlice(": ");
             u.putUint(&o, @intCast(@max(e.time, 0)), 10, 0, '0');
-            o.pushSlice(":0;");
+            o.push(':');
+            u.putUint(&o, @intCast(@max(e.took, 0)), 10, 0, '0');
+            o.push(';');
         }
         for (e.text) |ch| {
             if (ch == '\n') o.push('\\');
@@ -499,10 +527,11 @@ fn writeZshFile(path: []const u8) void {
         }
         o.push('\n');
     }
-    const old = S.readWhole(path) orelse "";
-    const f = u.File.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600) orelse return;
+    const old = if (add) S.readWhole(path) orelse "" else "";
+    const f = u.File.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = add, .TRUNC = !add }, 0o600) orelse return;
     defer f.close();
     _ = f.write(o.items);
+    if (hist_read >= old.len) hist_read = old.len + o.items.len;
     // well above the limit: keep only the newest
     const all = std.mem.concat(u.alloc, u8, &.{ old, o.items }) catch return;
     defer u.alloc.free(all);
@@ -516,11 +545,12 @@ fn writeZshFile(path: []const u8) void {
     const g = u.File.open(path, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0o600) orelse return;
     defer g.close();
     _ = g.write(all[from..]);
+    hist_read = all.len - from;
 }
 
 pub fn loadHistory() void {
     if (S.zsh_mode) {
-        if (historyFile()) |f| readZshFile(f);
+        if (historyFile()) |f| readZshFile(f, 0);
         hist_new = 0;
         return;
     }
@@ -531,7 +561,7 @@ pub fn saveHistory() void {
     const f = historyFile() orelse return;
     if (hist_new == 0) return;
     if (S.zsh_mode) {
-        writeZshFile(f);
+        writeZshFile(f, hist.items.len - @min(hist_new, hist.items.len), true);
         hist_new = 0;
         return;
     }
@@ -634,6 +664,225 @@ fn findEntry(spec: []const u8) ?usize {
     return null;
 }
 
+// ----- fc of zsh
+/// Histories that `fc -p` has put aside.
+const Aside = struct { hist: u.Vec(Entry), first: usize, new: usize, read: usize, skipped: bool, file: ?[]const u8, size: ?[]const u8, save: ?[]const u8, level: ?usize };
+var aside = u.Vec(Aside).init(u.alloc);
+var hist_running = false; // the command of the last entry runs
+
+fn pushHistory(file: []const u8, size: []const u8, save: []const u8, level: ?usize) void {
+    const keep = struct {
+        fn f(name: []const u8) ?[]const u8 {
+            return if (S.getVar(name)) |v| S.own(v) else null;
+        }
+    }.f;
+    aside.push(.{ .hist = hist, .first = hist_first, .new = hist_new, .read = hist_read, .skipped = skipped, .file = keep("HISTFILE"), .size = keep("HISTSIZE"), .save = keep("SAVEHIST"), .level = level });
+    hist = u.Vec(Entry).init(u.alloc);
+    hist_first = 1;
+    hist_new = 0;
+    hist_read = 0;
+    skipped = true;
+    hist_running = false;
+    if (file.len > 0) _ = S.setVar("HISTFILE", file) else _ = S.unsetVar("HISTFILE");
+    _ = S.setVar("HISTSIZE", size);
+    _ = S.setVar("SAVEHIST", save);
+}
+fn popHistory() bool {
+    if (aside.items.len == 0) return false;
+    saveHistory();
+    for (hist.items) |e| u.alloc.free(e.text);
+    hist.deinit();
+    const o = aside.items[aside.items.len - 1];
+    aside.items.len -= 1;
+    hist = o.hist;
+    hist_first = o.first;
+    hist_new = o.new;
+    hist_read = o.read;
+    skipped = o.skipped;
+    for ([_][]const u8{ "HISTFILE", "HISTSIZE", "SAVEHIST" }, [_]?[]const u8{ o.file, o.size, o.save }) |name, value| {
+        if (value) |v| {
+            _ = S.setVar(name, v);
+            u.alloc.free(v);
+        } else _ = S.unsetVar(name);
+    }
+    return true;
+}
+/// The end of a function: `fc -a -p` was for it only.
+pub fn leaveFunction(depth: usize) void {
+    while (aside.items.len > 0) {
+        const level = aside.items[aside.items.len - 1].level orelse return;
+        if (level < depth or !popHistory()) return;
+    }
+}
+
+pub fn zshFc(a: Allocator, name: []const u8, args: []const []const u8) u8 {
+    const no = struct {
+        fn f(comptime fmt: []const u8, values: anytype) u8 {
+            S.warnFrom("fc", fmt, values);
+            return 1;
+        }
+    }.f;
+    var on: std.StaticBitSet(128) = .initEmpty();
+    var editor: ?[]const u8 = null;
+    var stamp_format: ?[]const u8 = null;
+    var i: usize = 0;
+    const known = if (same(name, "r")) "IlLnr" else if (same(name, "history")) "adDEfiLmnpPrt" else "aAdDeEfiIlLmnpPrRstW";
+    while (i < args.len and args[i].len > 1 and args[i][0] == '-' and !std.ascii.isDigit(args[i][1])) : (i += 1) {
+        if (same(args[i], "--")) {
+            i += 1;
+            break;
+        }
+        for (args[i][1..], 2..) |ch, k| {
+            if (std.mem.indexOfScalar(u8, known, ch) == null) {
+                S.warnFrom(name, "bad option: -{c}", .{ch});
+                return 1;
+            }
+            on.set(ch);
+            if (ch != 'e' and ch != 't') continue;
+            const word = if (k < args[i].len) args[i][k..] else blk: {
+                i += 1;
+                if (i < args.len) break :blk args[i];
+                S.warnFrom(name, "argument expected: -{c}", .{ch});
+                return 1;
+            };
+            if (ch == 'e') editor = word else stamp_format = word;
+            break;
+        }
+    }
+    var rest = args[i..];
+    const listing = on.isSet('l') or same(name, "history");
+    if (on.isSet('p')) {
+        const level: ?usize = if (on.isSet('a')) S.func_depth else null;
+        if (rest.len == 0) {
+            pushHistory("", "30", "0", level);
+            return 0;
+        }
+        for (rest[1..], 0..) |x, k| {
+            if (k > 1) return no("too many arguments", .{});
+            if (S.parseInt(x) == null) return no("{s} must be an integer", .{if (k == 0) "HISTSIZE" else "SAVEHIST"});
+        }
+        const size = if (rest.len > 1) rest[1] else a.dupe(u8, S.getVar("HISTSIZE") orelse "30") catch return 1;
+        const save = if (rest.len > 2) rest[2] else if (rest.len > 1) rest[1] else a.dupe(u8, S.getVar("SAVEHIST") orelse "0") catch return 1;
+        pushHistory(rest[0], size, save, level);
+        if (rest[0].len > 0) readZshFile(rest[0], 0);
+        hist_new = 0;
+        return 0;
+    }
+    if (on.isSet('P')) {
+        if (rest.len > 0) return no("too many arguments", .{});
+        return @intFromBool(!popHistory());
+    }
+    var pattern: ?[]const u8 = null;
+    if (on.isSet('m') and rest.len > 0) {
+        pattern = rest[0];
+        rest = rest[1..];
+    }
+    if (on.isSet('R') or on.isSet('W') or on.isSet('A')) {
+        const path = if (rest.len > 0) rest[0] else historyFile() orelse return 0;
+        const n = hist.items.len;
+        if (on.isSet('R')) {
+            const new = hist_new;
+            // the command that runs stays the last one
+            const own = if (S.interactive and !skipped and n > 0) hist.items[n - 1] else null;
+            if (own != null) hist.items.len -= 1;
+            readZshFile(path, if (on.isSet('I')) hist_read else 0);
+            if (own) |e| hist.push(e);
+            hist_new = new;
+        } else {
+            writeZshFile(path, if (on.isSet('I')) n - @min(hist_new, n) else 0, on.isSet('A') or on.isSet('I'));
+            if (on.isSet('I')) hist_new = 0;
+        }
+        return 0;
+    }
+    // old=new ...
+    var changes = u.Vec([2][]const u8).init(a);
+    while (rest.len > 0) : (rest = rest[1..]) {
+        const eq = std.mem.indexOfScalar(u8, rest[0], '=') orelse break;
+        if (eq == 0) return no("invalid replacement pattern: {s}", .{rest[0]});
+        changes.push(.{ rest[0][0..eq], rest[0][eq + 1 ..] });
+    }
+    if (rest.len > 2) return no("too many arguments", .{});
+    const oldest: i64 = @intCast(hist_first);
+    const next: i64 = oldest + @as(i64, @intCast(hist.items.len));
+    // the number of this command
+    const own = S.interactive and !skipped and hist.items.len > 0;
+    const cur = if (S.interactive and !own) next else next - 1;
+    const newest = if (S.interactive) cur - 1 else cur;
+    var ends = [2]?i64{ null, null };
+    for (rest, 0..) |x, k| {
+        const digits = @intFromBool(x.len > 0 and x[0] == '-');
+        if (x.len > digits and std.ascii.isDigit(x[digits])) {
+            var e: usize = digits;
+            while (e < x.len and std.ascii.isDigit(x[e])) e += 1;
+            const v = S.parseInt(x[0..e]) orelse 0;
+            ends[k] = if (v < 0) @max(cur + v, oldest - 1, 0) else v;
+        } else {
+            var at = newest;
+            while (at >= oldest) : (at -= 1) if (std.mem.startsWith(u8, historyEntry(at).?, x)) break;
+            if (at < oldest) return no("event not found: {s}", .{x});
+            ends[k] = at;
+        }
+    }
+    var last = ends[1] orelse if (listing and (ends[0] orelse -1) < cur) @max(newest, oldest) else ends[0] orelse -1;
+    const first = ends[0] orelse blk: {
+        const f = @max(if (listing) @max(cur - 16, oldest - 1) else newest, 1);
+        last = @max(last, f);
+        break :blk f;
+    };
+    if (listing) return zshList(a, &on, stamp_format, first, last, changes.items, pattern, null);
+    if (last >= cur and own) {
+        last = cur - 1;
+        if (first > last) return no("current history line would recurse endlessly, aborted", .{});
+    }
+    on.set('n');
+    var text = u.Vec(u8).init(a);
+    if (zshList(a, &on, null, first, last, changes.items, pattern, &text) != 0) return 1;
+    const ed = if (same(name, "r") or on.isSet('s')) "-" else editor orelse S.getVar("FCEDIT") orelse S.getVar("EDITOR") orelse "vi";
+    return runEdited(a, ed, text.items, same(ed, "-"));
+}
+fn zshList(a: Allocator, on: *const std.StaticBitSet(128), format0: ?[]const u8, from: i64, to: i64, changes: []const [2][]const u8, pattern: ?[]const u8, into: ?*u.Vec(u8)) u8 {
+    const back = on.isSet('r');
+    const first = if (back) to else from;
+    const last = if (back) from else to;
+    if (into != null and first > last) {
+        S.warnFrom("fc", "history events can't be executed backwards, aborted", .{});
+        return 1;
+    }
+    const oldest: i64 = @intCast(hist_first);
+    const newest = oldest + @as(i64, @intCast(hist.items.len)) - 1;
+    const up = first < last;
+    var at = if (up) @max(first, oldest) else @min(first, newest);
+    if (newest < oldest or at < oldest or at > newest or (if (up) at > last else at < last)) {
+        if (first == last) S.warnFrom("fc", "no such event: {d}", .{first}) else S.warnFrom("fc", "no events in that range", .{});
+        return 1;
+    }
+    const format: ?[]const u8 = format0 orelse if (on.isSet('i')) "%Y-%m-%d %H:%M" else if (on.isSet('E')) "%f.%-m.%Y %H:%M" else if (on.isSet('f')) "%-m/%f/%Y %H:%M" else if (on.isSet('d')) "%H:%M" else null;
+    var done = false;
+    while (at >= oldest and at <= newest and (if (up) at <= last else at >= last)) : (at += if (up) 1 else -1) {
+        const e = hist.items[@intCast(at - oldest)];
+        var text = e.text;
+        if (pattern) |p| if (!S.fnm(p, text)) continue;
+        for (changes) |x| {
+            if (std.mem.indexOf(u8, text, x[0]) == null) continue;
+            done = true;
+            text = std.mem.replaceOwned(u8, a, text, x[0], x[1]) catch text;
+        }
+        if (changes.len == 0) done = true;
+        if (into) |o| {
+            o.pushSlice(text);
+            o.push('\n');
+            continue;
+        }
+        if (!on.isSet('n')) u.outf("{d: >5}  ", .{@as(u64, @intCast(at))});
+        if (format) |f| u.outf("{s}  ", .{@import("sh_zcmd.zig").strftime(a, f, e.time)});
+        if (on.isSet('D')) u.outf("{d}:{d:0>2}  ", .{ @divTrunc(@max(e.took, 0), 60), @as(u64, @intCast(@mod(@max(e.took, 0), 60))) });
+        u.outf("{s}\n", .{Z.nice(a, text, false)});
+    }
+    if (done) return 0;
+    if (changes.len > 0) S.warnFrom("fc", "no substitutions performed", .{}) else if (pattern != null) S.warnFrom("fc", "no matching events found", .{});
+    return 1;
+}
+
 pub fn builtinFc(a: Allocator, args: []const []const u8) u8 {
     var list = false;
     var plain = false;
@@ -699,19 +948,25 @@ pub fn builtinFc(a: Allocator, args: []const []const u8) u8 {
         return 0;
     }
     // edit and run
-    var name: [40]u8 = undefined;
-    @memcpy(name[0..18], "/tmp/bash-fc.XXXXX");
-    const path = u.bufPrint(&name, "/tmp/bash-fc.{d}.{d}", .{ c.getpid(), u.nowMonoNanos() }) catch return 1;
-    const f = u.File.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600) orelse return 1;
+    var all = u.Vec(u8).init(a);
     for (hist.items[lo .. hi + 1]) |e| {
-        _ = f.write(e.text);
-        _ = f.write("\n");
+        all.pushSlice(e.text);
+        all.push('\n');
     }
-    f.close();
-    defer _ = linux.unlink(u.zstr(path));
-    const ed = editor orelse S.getVar("FCEDIT") orelse S.getVar("EDITOR") orelse "vi";
-    if (S.evalString(u.allocPrint(a, "{s} {s}", .{ ed, path }) catch return 1) != 0) return 1;
-    const text = S.readWhole(path) orelse return 1;
+    return runEdited(a, editor orelse S.getVar("FCEDIT") orelse S.getVar("EDITOR") orelse "vi", all.items, false);
+}
+fn runEdited(a: Allocator, editor: []const u8, before: []const u8, as_is: bool) u8 {
+    var text = before;
+    if (!as_is) {
+        var name: [40]u8 = undefined;
+        const path = u.bufPrint(&name, "/tmp/{s}.{d}.{d}", .{ if (S.zsh_mode) "zsh" else "bash-fc", c.getpid(), u.nowMonoNanos() }) catch return 1;
+        const f = u.File.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600) orelse return 1;
+        _ = f.write(before);
+        f.close();
+        defer _ = linux.unlink(u.zstr(path));
+        if (S.evalString(u.allocPrint(a, "{s} {s}", .{ editor, path }) catch return 1) != 0) return 1;
+        text = S.readWhole(path) orelse return 1;
+    }
     u.err(text);
     addHistory(std.mem.trimEnd(u8, text, "\n"), true);
     return S.evalString(text);
@@ -725,6 +980,14 @@ fn eventMissing(what: []const u8) Expanded {
 }
 
 /// !event:words:modifiers and ^old^new^
+/// The line with its history references expanded, if there are any.
+pub fn expandLine(a: Allocator, text: []const u8) ?[]const u8 {
+    if (text.len == 0) return null;
+    return switch (expandHistory(a, text)) {
+        .changed, .shown => |t| t,
+        else => null,
+    };
+}
 fn expandHistory(a: Allocator, text: []const u8) Expanded {
     if (std.mem.indexOfAny(u8, text, "!^") == null) return .same;
     if (text[0] == '^') {
@@ -1395,7 +1658,7 @@ fn programmed(a: Allocator, line: []const u8, spec: *Spec, name: []const u8, sta
     return .{ .list = list, .start = w.start };
 }
 
-fn completeLine(a: Allocator, full: []const u8, pos: usize) E.Completion {
+pub fn completeLine(a: Allocator, full: []const u8, pos: usize) E.Completion {
     const line = full[0..pos];
     var w = around(a, line, "");
     const raw = w.words[w.words.len - 1];

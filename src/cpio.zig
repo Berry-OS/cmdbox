@@ -4,6 +4,7 @@
 // cpio - GNU cpio compatible: -o -i -p -t, formats newc crc odc bin, -d -m -u -v -V -0 -L -R -F -I -O -H -c -f -n -B -C --quiet ...
 const std = @import("std");
 const linux = std.os.linux;
+const own = @import("ownership.zig");
 const u = @import("util.zig");
 const g = @import("getopt.zig");
 const dt = @import("datetime.zig");
@@ -57,6 +58,15 @@ const Cfg = struct {
     block_size: usize = 512,
     patterns: []const []const u8 = &.{},
     pat_file: ?[]const u8 = null,
+    append: bool = false,
+    rename: bool = false,
+    swap_bytes: bool = false,
+    swap_halves: bool = false,
+    to_stdout: bool = false,
+    verify: bool = false,
+    no_dev: bool = false,
+    renumber: bool = false,
+    dir_links: bool = false, // always two
 };
 
 // ---------------------------------------------------------------- IO helpers
@@ -322,7 +332,9 @@ fn emitEntry(w: *Writer, fmt: Format, h: *Hdr, path: []const u8, with_data: bool
 
 fn copyOut(cfg: *const Cfg, fmt: Format, out_fd: i32) u8 {
     var w = Writer{ .fd = out_fd, .buf = u.Vec(u8).init(u.alloc) };
+    if (cfg.append) w.total = u.seek(out_fd, 0, linux.SEEK.CUR) orelse 0;
     const names = readNames(cfg);
+    var numbers = std.AutoHashMap([2]u64, u32).init(u.alloc);
     var rc: u8 = 0;
     var groups = u.Vec(Group).init(u.alloc);
     for (names) |name| {
@@ -344,6 +356,16 @@ fn copyOut(cfg: *const Cfg, fmt: Format, out_fd: i32) u8 {
             .name = stripDot(name),
         };
         const t = st.mode & linux.S.IFMT;
+        if (cfg.no_dev) {
+            h.dev_maj = 0;
+            h.dev_min = 0;
+        }
+        if (cfg.renumber) {
+            const got = numbers.getOrPut(.{ st.dev, st.ino }) catch @panic("oom");
+            if (!got.found_existing) got.value_ptr.* = numbers.count() - 1;
+            h.ino = got.value_ptr.*;
+        }
+        if (cfg.dir_links and t == linux.S.IFDIR) h.nlink = 2;
         if (t == linux.S.IFCHR or t == linux.S.IFBLK) {
             h.rdev_maj = devMajor(st.rdev);
             h.rdev_min = devMinor(st.rdev);
@@ -600,13 +622,11 @@ fn selected(cfg: *const Cfg, name: []const u8) bool {
 
 // ---------------------------------------------------------------- listing
 fn userName(uid: u32, numeric: bool) []const u8 {
-    if (!numeric) if (c.getpwuid(uid)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
-    return u.allocPrint(u.alloc, "{d}", .{uid}) catch "?";
+    return if (numeric) u.allocPrint(u.alloc, "{d}", .{uid}) catch "?" else own.nameOfUser(uid);
 }
 
 fn groupName(gid: u32, numeric: bool) []const u8 {
-    if (!numeric) if (c.getgrgid(gid)) |p| return std.mem.sliceTo(p.*.gr_name, 0);
-    return u.allocPrint(u.alloc, "{d}", .{gid}) catch "?";
+    return if (numeric) u.allocPrint(u.alloc, "{d}", .{gid}) catch "?" else own.nameOfGroup(gid);
 }
 
 fn modeString(mode: u32) [10]u8 {
@@ -695,6 +715,16 @@ fn makeDev(maj: u32, min: u32) u64 {
     return (@as(u64, maj & 0xfff) << 8) | (min & 0xff) | (@as(u64, min & 0xffffff00) << 12) | (@as(u64, maj & 0xfffff000) << 32);
 }
 
+/// -s -S -b: other byte orders.
+fn swap(cfg: *const Cfg, data: []u8) void {
+    var i: usize = 0;
+    if (cfg.swap_bytes) while (i + 1 < data.len) : (i += 2) std.mem.swap(u8, &data[i], &data[i + 1]);
+    i = 0;
+    if (cfg.swap_halves) while (i + 3 < data.len) : (i += 4) {
+        std.mem.swap(u8, &data[i], &data[i + 2]);
+        std.mem.swap(u8, &data[i + 1], &data[i + 3]);
+    };
+}
 fn copyIn(cfg: *const Cfg, fmt0: Format, in_fd: i32) u8 {
     var r = Reader{ .fd = in_fd };
     var fmt = fmt0;
@@ -780,7 +810,53 @@ fn copyIn(cfg: *const Cfg, fmt0: Format, in_fd: i32) u8 {
             while (name.len > 0 and name[0] == '/') name = name[1..];
             if (name.len == 0) name = ".";
         }
+        if (cfg.rename) {
+            u.flush();
+            u.errf("rename {s} -> ", .{name});
+            var answer: [4096]u8 = undefined;
+            const tty = u.File.open("/dev/tty", .{ .ACCMODE = .RDONLY }, 0) orelse {
+                u.err("\ncpio: /dev/tty: Cannot open\n");
+                return 2;
+            };
+            const n = tty.read(&answer);
+            tty.close();
+            name = u.alloc.dupe(u8, std.mem.trimEnd(u8, answer[0..n], "\n")) catch return 2;
+            if (name.len == 0) {
+                if (link_target == null and !r.skip(data_size + dpad)) break;
+                continue;
+            }
+        }
         h.name = name;
+        if (cfg.verify or cfg.to_stdout) {
+            if (link_target != null) continue;
+            if (t != linux.S.IFREG) {
+                if (!r.skip(data_size + dpad)) break;
+                continue;
+            }
+            var sum: u32 = 0;
+            var left = data_size;
+            var buf: [65536]u8 = undefined;
+            u.flush();
+            while (left > 0) {
+                const n: usize = @intCast(@min(left, buf.len));
+                if (!r.readExact(buf[0..n])) {
+                    u.err("cpio: premature end of file\n");
+                    return 2;
+                }
+                for (buf[0..n]) |b| sum +%= b;
+                if (cfg.to_stdout) {
+                    swap(cfg, buf[0..n]);
+                    if (!(u.File{ .fd = 1 }).write(buf[0..n])) return 2;
+                }
+                left -= n;
+            }
+            if (!r.skip(dpad)) break;
+            if (fmt == .crc and sum != h.check) {
+                u.errf("cpio: {s}: checksum error (0x{x}, should be 0x{x})\n", .{ name, sum, h.check });
+            }
+            announce(cfg, name, false);
+            continue;
+        }
         const dest = if (redirect) |rd| rd.name else if (cfg.dir) |d| (u.allocPrint(u.alloc, "{s}/{s}", .{ d, name }) catch name) else name;
         // newer-or-same-age check
         if (!cfg.unconditional and t != linux.S.IFDIR) {
@@ -840,12 +916,17 @@ fn copyIn(cfg: *const Cfg, fmt0: Format, in_fd: i32) u8 {
                 var left = data_size;
                 var buf: [65536]u8 = undefined;
                 var ok_data = true;
+                var sum: u32 = 0;
                 while (left > 0) {
                     const n: usize = @intCast(@min(left, buf.len));
                     if (!r.readExact(buf[0..n])) {
                         ok_data = false;
                         break;
                     }
+                    if (fmt == .crc) for (buf[0..n]) |b| {
+                        sum +%= b;
+                    };
+                    swap(cfg, buf[0..n]);
                     var off: usize = 0;
                     while (off < n) {
                         const wr = linux.write(@intCast(ofd), buf[off..].ptr, n - off);
@@ -861,6 +942,7 @@ fn copyIn(cfg: *const Cfg, fmt0: Format, in_fd: i32) u8 {
                     return 2;
                 }
                 if (!r.skip(dpad)) break;
+                if (fmt == .crc and sum != h.check) u.errf("cpio: {s}: checksum error (0x{x}, should be 0x{x})\n", .{ name, sum, h.check });
                 setMeta(cfg, &h, dest, false);
                 // links that were waiting for this data
                 var i: usize = 0;
@@ -1107,12 +1189,23 @@ pub fn run(args: []const []const u8) u8 {
         .{ .key = 'c' },
         .{ .key = 'I', .arg = .req },
         .{ .key = 'O', .arg = .req },
-        .{ .key = 'A' },
-        .{ .key = 'r' },
-        .{ .key = 'b' },
-        .{ .key = 's' },
-        .{ .key = 'S' },
-        .{ .key = 'e' },
+        .{ .name = "append", .key = 'A' },
+        .{ .name = "rename", .key = 'r' },
+        .{ .name = "swap", .key = 'b' },
+        .{ .name = "swap-bytes", .key = 's' },
+        .{ .name = "swap-halfwords", .key = 'S' },
+        .{ .name = "warning", .key = 'W', .arg = .req },
+        .{ .name = "message", .key = 'M', .arg = .req },
+        .{ .name = "rsh-command", .key = 208, .arg = .req },
+        .{ .name = "sparse", .key = 206 },
+        .{ .name = "to-stdout", .key = 209 },
+        .{ .name = "only-verify-crc", .key = 210 },
+        .{ .name = "device-independent", .key = 211 },
+        .{ .name = "reproducible", .key = 211 },
+        .{ .name = "ignore-devno", .key = 212 },
+        .{ .name = "renumber-inodes", .key = 213 },
+        .{ .name = "ignore-dirnlink", .key = 214 },
+        .{ .name = "usage", .key = 'h' },
     };
     var p = g.Parser.init("cpio", args, &opts);
     var cfg = Cfg{};
@@ -1159,6 +1252,24 @@ pub fn run(args: []const []const u8) u8 {
             205 => cfg.block_size = (std.fmt.parseInt(usize, it.val.?, 10) catch 1) * 512,
             'C' => cfg.block_size = std.fmt.parseInt(usize, it.val.?, 10) catch 512,
             'E' => cfg.pat_file = it.val,
+            'A' => cfg.append = true,
+            'r' => cfg.rename = true,
+            's' => cfg.swap_bytes = true,
+            'S' => cfg.swap_halves = true,
+            'b' => {
+                cfg.swap_bytes = true;
+                cfg.swap_halves = true;
+            },
+            209 => cfg.to_stdout = true,
+            210 => cfg.verify = true,
+            211 => {
+                cfg.no_dev = true;
+                cfg.renumber = true;
+                cfg.dir_links = true;
+            },
+            212 => cfg.no_dev = true,
+            213 => cfg.renumber = true,
+            214 => cfg.dir_links = true,
             'h' => {
                 u.out("Usage: cpio [OPTION...] [destination-directory]\nGNU `cpio' copies files to and from archives\n");
                 return 0;
@@ -1201,13 +1312,40 @@ pub fn run(args: []const []const u8) u8 {
         'o' => {
             var out_fd: i32 = 1;
             if (cfg.out_archive orelse cfg.archive) |a| {
-                const rc = u.open(u.zstr(a), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666);
+                const rc = u.open(u.zstr(a), if (cfg.append) .{ .ACCMODE = .RDWR } else .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o666);
                 if (!u.ok(rc)) {
                     u.errf("cpio: Cannot open {s}: {s}\n", .{ a, u.strerr(u.errno(rc)) });
                     return 2;
                 }
                 out_fd = @intCast(rc);
+                if (cfg.append) {
+                    // on from where the trailer is
+                    var rd = Reader{ .fd = out_fd };
+                    var fmt = cfg.format;
+                    while (true) {
+                        const at = rd.total;
+                        var err: []const u8 = "";
+                        const h = readHeader(&rd, &fmt, &err) orelse {
+                            u.errf("cpio: {s}\n", .{err});
+                            return 2;
+                        };
+                        if (std.mem.eql(u8, h.name, "TRAILER!!!")) {
+                            _ = u.seek(out_fd, @intCast(at), linux.SEEK.SET);
+                            _ = linux.ftruncate(out_fd, @intCast(at));
+                            break;
+                        }
+                        if (!rd.skip(h.size + dataPad(fmt, h.size))) {
+                            u.err("cpio: premature end of file\n");
+                            return 2;
+                        }
+                    }
+                    cfg.format = fmt;
+                }
             } else {
+                if (cfg.append) {
+                    u.err("cpio: --append requires an archive file name (-O or -F)\nTry 'cpio --help' or 'cpio --usage' for more information.\n");
+                    return 2;
+                }
                 if (u.isTty(1)) {
                     u.err("cpio: Refusing to write archive contents to terminal (missing -F -O or redirection)\n");
                     return 2;

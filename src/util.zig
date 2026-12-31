@@ -10,9 +10,11 @@ const linux = std.os.linux;
 const formatting = @import("fmt.zig");
 pub const bufPrint = formatting.bufPrint;
 pub const allocPrint = formatting.allocPrint;
+pub const helpText = @import("texts.zig").text;
 pub const print = formatting.print;
 
-pub const alloc = std.heap.c_allocator; // musl malloc packs small command allocations
+pub const alloc = @import("heap.zig").allocator; // size classes for small blocks, mappings for large ones
+pub const Arena = @import("heap.zig").Arena;
 pub const PATH_MAX = 4096;
 /// To be written where zeros are needed; it takes no room in the binary.
 pub var zeros: [64 * 1024]u8 = @splat(0);
@@ -69,6 +71,13 @@ pub fn beginBuffer() bool {
         var tio: linux.termios = undefined;
         buffered = !ok(linux.tcgetattr(1, &tio));
     }
+    return was;
+}
+/// Buffer the output of one short command, a terminal or not, so that it goes out in one
+/// write(2) when it ends (an error message still comes after what was written before it).
+pub fn collect() bool {
+    const was = buffered;
+    buffered = true;
     return was;
 }
 pub fn endBuffer(was: bool) void {
@@ -192,42 +201,61 @@ pub const PathZ = struct {
 
 /// Stable merge sort. std.mem.sort's block sort costs ~7 KiB of code per element type; this is
 /// a few hundred bytes, needs scratch space for half the items and is linear on sorted input.
+/// Merge sort: stable. Pointers are sorted, by code that all types share, and then the items put in order.
 pub fn sort(comptime T: type, items: []T, ctx: anytype, comptime less: fn (@TypeOf(ctx), T, T) bool) void {
-    const S = struct {
-        fn go(a: []T, tmp: []T, cx: @TypeOf(ctx)) void {
-            if (a.len < 2) return;
-            if (a.len <= 8) {
-                for (1..a.len) |i| {
-                    const x = a[i];
-                    var j = i;
-                    while (j > 0 and less(cx, x, a[j - 1])) : (j -= 1) a[j] = a[j - 1];
-                    a[j] = x;
-                }
-                return;
-            }
-            const mid = a.len / 2;
-            go(a[0..mid], tmp, cx);
-            go(a[mid..], tmp, cx);
-            if (!less(cx, a[mid], a[mid - 1])) return;
-            @memcpy(tmp[0..mid], a[0..mid]);
-            var i: usize = 0;
-            var j = mid;
-            var k: usize = 0;
-            while (i < mid) : (k += 1) {
-                if (j < a.len and less(cx, a[j], tmp[i])) {
-                    a[k] = a[j];
-                    j += 1;
-                } else {
-                    a[k] = tmp[i];
-                    i += 1;
-                }
-            }
+    const C = @TypeOf(ctx);
+    const W = struct {
+        fn before(cx: *const anyopaque, x: *const anyopaque, y: *const anyopaque) bool {
+            const c: C = if (@sizeOf(C) == 0) undefined else @as(*const C, @ptrCast(@alignCast(cx))).*;
+            return less(c, @as(*const T, @ptrCast(@alignCast(x))).*, @as(*const T, @ptrCast(@alignCast(y))).*);
         }
     };
-    if (items.len < 2) return;
-    const tmp = alloc.alloc(T, items.len / 2) catch @panic("oom");
-    defer alloc.free(tmp);
-    S.go(items, tmp, ctx);
+    sortRaw(@ptrCast(items.ptr), items.len, @sizeOf(T), @ptrCast(&ctx), W.before);
+}
+const Order = struct {
+    ctx: *const anyopaque,
+    less: *const fn (*const anyopaque, *const anyopaque, *const anyopaque) bool,
+
+    fn go(o: *const Order, a: [][*]u8, tmp: [][*]u8) void {
+        if (a.len <= 8) {
+            for (1..a.len) |i| {
+                const x = a[i];
+                var j = i;
+                while (j > 0 and o.less(o.ctx, x, a[j - 1])) : (j -= 1) a[j] = a[j - 1];
+                a[j] = x;
+            }
+            return;
+        }
+        const mid = a.len / 2;
+        o.go(a[0..mid], tmp);
+        o.go(a[mid..], tmp);
+        if (!o.less(o.ctx, a[mid], a[mid - 1])) return;
+        @memcpy(tmp[0..mid], a[0..mid]);
+        var i: usize = 0;
+        var j = mid;
+        var k: usize = 0;
+        while (i < mid) : (k += 1) {
+            if (j < a.len and o.less(o.ctx, a[j], tmp[i])) {
+                a[k] = a[j];
+                j += 1;
+            } else {
+                a[k] = tmp[i];
+                i += 1;
+            }
+        }
+    }
+};
+fn sortRaw(items: [*]u8, n: usize, size: usize, ctx: *const anyopaque, less: *const fn (*const anyopaque, *const anyopaque, *const anyopaque) bool) void {
+    if (n < 2) return;
+    const list = alloc.alloc([*]u8, n + n / 2) catch @panic("oom");
+    defer alloc.free(list);
+    for (list[0..n], 0..) |*p, i| p.* = items + i * size;
+    const o = Order{ .ctx = ctx, .less = less };
+    o.go(list[0..n], list[n..]);
+    const sorted = alloc.alloc(u8, n * size) catch @panic("oom");
+    defer alloc.free(sorted);
+    for (list[0..n], 0..) |p, i| @memcpy(sorted[i * size ..][0..size], p);
+    @memcpy(items, sorted);
 }
 
 /// byte-wise order, for sort()
@@ -235,8 +263,9 @@ pub fn lessText(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-// tiny growable vector. Growing leaves the old block alone (callers may still hold slices of
-// it); long-lived or large users should reserve, reuse the vector, or call deinit().
+// tiny growable vector. Growing frees the old block (or resizes it in place), so slices of the
+// items do not outlive a push; long-lived or large users should reserve, reuse the vector, or
+// call deinit().
 pub fn Vec(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -256,40 +285,25 @@ pub fn Vec(comptime T: type) type {
         pub fn reserve(self: *Self, extra: usize) void {
             if (self.items.len + extra > self.cap) self.grow(extra);
         }
-        fn grow(self: *Self, extra: usize) void {
-            const old = self.move(extra);
-            if (old.len > 0) self.a.free(old);
+        /// The code that grows is the same for all types.
+        inline fn raw(self: *Self) *Raw {
+            comptime for (.{ "items", "cap", "a" }) |f| std.debug.assert(@offsetOf(Self, f) == @offsetOf(Raw, f));
+            return @ptrCast(self);
         }
-        /// Switch to a bigger buffer; returns the old one, which the caller frees.
-        noinline fn move(self: *Self, extra: usize) []T {
-            @branchHint(.cold);
-            const need = self.items.len +| extra;
-            var nc = if (self.cap == 0) 16 else self.cap *| 2;
-            while (nc < need) nc *|= 2;
-            const nb = self.a.alloc(T, nc) catch @panic("oom");
-            @memcpy(nb[0..self.items.len], self.items);
-            const old = self.items.ptr[0..self.cap];
-            self.items = nb[0..self.items.len];
-            self.cap = nc;
-            return old;
+        fn grow(self: *Self, extra: usize) void {
+            growRaw(self.raw(), extra, @sizeOf(T), .of(T));
         }
         /// grow to exactly `extra` more elements (no power-of-two rounding)
         pub fn reserveExact(self: *Self, extra: usize) void {
             const need = self.items.len +| extra;
-            if (need <= self.cap) return;
-            const nb = self.a.alloc(T, need) catch @panic("oom");
-            @memcpy(nb[0..self.items.len], self.items);
-            if (self.cap > 0) self.a.free(self.items.ptr[0..self.cap]);
-            self.items = nb[0..self.items.len];
-            self.cap = need;
+            if (need > self.cap) freeRaw(self.raw(), moveRaw(self.raw(), need, @sizeOf(T), .of(T)), @sizeOf(T), .of(T));
         }
         pub fn pushSlice(self: *Self, src: []const T) void {
+            if (T != u8) return pushRaw(self.raw(), @ptrCast(src.ptr), src.len, @sizeOf(T), .of(T));
             const n = self.items.len;
-            // `src` may be a part of this Vec
-            const old: []T = if (n + src.len > self.cap) self.move(src.len) else &.{};
+            if (n + src.len > self.cap) return pushRaw(self.raw(), @ptrCast(src.ptr), src.len, @sizeOf(T), .of(T));
             self.items = self.items.ptr[0 .. n + src.len];
             @memcpy(self.items[n..], src);
-            if (old.len > 0) self.a.free(old);
         }
         pub fn pushN(self: *Self, x: T, k: usize) void {
             self.reserve(k);
@@ -309,6 +323,48 @@ pub fn Vec(comptime T: type) type {
             return self.items;
         }
     };
+}
+
+/// A Vec of any type: `items` and `cap` count elements of `size` bytes.
+const Raw = Vec(u8);
+const Old = struct { ptr: [*]u8, cap: usize };
+fn doubled(v: *const Raw, extra: usize) usize {
+    const need = v.items.len +| extra;
+    var nc = if (v.cap == 0) 16 else v.cap *| 2;
+    while (nc < need) nc *|= 2;
+    return nc;
+}
+/// Switch to a bigger buffer; returns the old one, for freeRaw().
+fn moveRaw(v: *Raw, cap: usize, size: usize, alignment: std.mem.Alignment) Old {
+    @branchHint(.cold);
+    const nb = v.a.rawAlloc(cap *| size, alignment, @returnAddress()) orelse @panic("oom");
+    @memcpy(nb[0 .. v.items.len * size], v.items.ptr);
+    const old = Old{ .ptr = v.items.ptr, .cap = v.cap };
+    v.items.ptr = nb;
+    v.cap = cap;
+    return old;
+}
+fn freeRaw(v: *Raw, old: Old, size: usize, alignment: std.mem.Alignment) void {
+    if (old.cap > 0) v.a.rawFree(old.ptr[0 .. old.cap * size], alignment, @returnAddress());
+}
+/// The buffer may grow in place or be moved by the system (large ones are mappings).
+noinline fn growRaw(v: *Raw, extra: usize, size: usize, alignment: std.mem.Alignment) void {
+    @branchHint(.cold);
+    const cap = doubled(v, extra);
+    if (v.cap > 0) if (v.a.rawRemap(v.items.ptr[0 .. v.cap * size], alignment, cap *| size, @returnAddress())) |nb| {
+        v.items.ptr = nb;
+        v.cap = cap;
+        return;
+    };
+    freeRaw(v, moveRaw(v, cap, size, alignment), size, alignment);
+}
+/// `src` may be a part of this Vec.
+noinline fn pushRaw(v: *Raw, src: [*]const u8, count: usize, size: usize, alignment: std.mem.Alignment) void {
+    const n = v.items.len;
+    const old = if (n + count > v.cap) moveRaw(v, doubled(v, count), size, alignment) else Old{ .ptr = undefined, .cap = 0 };
+    v.items.len = n + count;
+    @memcpy(v.items.ptr[n * size ..][0 .. count * size], src);
+    freeRaw(v, old, size, alignment);
 }
 
 // ---------- number formatting ----------
@@ -806,9 +862,10 @@ pub fn getEnv(name: []const u8) ?[]const u8 {
     }
     for (raw_env) |kv| {
         const p = kv orelse continue;
-        const s = std.mem.sliceTo(p, 0);
-        if (s.len > name.len and s[name.len] == '=' and std.mem.eql(u8, s[0..name.len], name))
-            return s[name.len + 1 ..];
+        // compare the name first: measuring every entry would read the whole environment
+        var k: usize = 0;
+        while (k < name.len and p[k] == name[k]) k += 1;
+        if (k == name.len and p[k] == '=') return std.mem.sliceTo(p + k + 1, 0);
     }
     return null;
 }

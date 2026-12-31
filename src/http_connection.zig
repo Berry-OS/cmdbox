@@ -34,6 +34,41 @@ pub const Connection = struct {
 
     /// AF_UNSPEC, or the one asked for with -4 / -6
     pub var family: c_int = c.AF_UNSPEC;
+    /// the device or the address of this side (curl --interface)
+    pub var local: ?[]const u8 = null;
+
+    fn bindLocal(fd: c_int, wanted: c_int) bool {
+        const name = local orelse return true;
+        const plain = if (std.mem.startsWith(u8, name, "if!")) name[3..] else if (std.mem.startsWith(u8, name, "host!")) name[5..] else name;
+        if (plain.len < linux.IFNAMESIZE and u.stat(u.joinPath("/sys/class/net", plain), true) != null) return c.setsockopt(fd, c.SOL_SOCKET, c.SO_BINDTODEVICE, plain.ptr, @intCast(plain.len)) == 0;
+        var addresses: [*c]c.struct_addrinfo = null;
+        const hints = std.mem.zeroInit(c.struct_addrinfo, .{ .ai_family = wanted, .ai_socktype = c.SOCK_STREAM });
+        if (c.getaddrinfo(u.zstr(plain), null, &hints, &addresses) != 0) return false;
+        defer c.freeaddrinfo(addresses);
+        return c.bind(fd, addresses.*.ai_addr, addresses.*.ai_addrlen) == 0;
+    }
+    fn made(result: *Connection, fd: c_int, read_timeout: c_int) *Connection {
+        result.* = .{ .fd = fd, .timeout = read_timeout, .input = undefined, .output = undefined, .reader = undefined, .writer = undefined };
+        result.input = Input.init(fd, read_timeout, &result.encrypted_read);
+        result.output = Output.init(fd, read_timeout, &result.encrypted_write);
+        result.reader = &result.input.reader;
+        result.writer = &result.output.writer;
+        return result;
+    }
+    /// A server on this machine that listens on a socket in the file system, or on an abstract one.
+    pub fn openUnix(path: []const u8, abstract: bool, read_timeout: c_int) !*Connection {
+        var address = std.mem.zeroes(linux.sockaddr.un);
+        address.family = linux.AF.UNIX;
+        const skip: usize = @intFromBool(abstract);
+        if (path.len + skip >= address.path.len) return error.ConnectionFailed;
+        @memcpy(address.path[skip..][0..path.len], path);
+        const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0);
+        if (fd < 0) return error.ConnectionFailed;
+        errdefer _ = c.close(fd);
+        const size: usize = @offsetOf(linux.sockaddr.un, "path") + path.len + 1;
+        if (!u.ok(linux.connect(fd, @ptrCast(&address), @intCast(size)))) return error.ConnectionFailed;
+        return made(try u.alloc.create(Connection), fd, read_timeout);
+    }
 
     pub fn open(host: []const u8, port: u16, connect_timeout: c_int, read_timeout: c_int) !*Connection {
         const result = try u.alloc.create(Connection);
@@ -48,6 +83,10 @@ pub const Connection = struct {
         while (address != null) : (address = address.*.ai_next) {
             const fd = c.socket(address.*.ai_family, c.SOCK_STREAM | c.SOCK_NONBLOCK | c.SOCK_CLOEXEC, 0);
             if (fd < 0) continue;
+            if (!bindLocal(fd, address.*.ai_family)) {
+                _ = c.close(fd);
+                continue;
+            }
             var connected = c.connect(fd, address.*.ai_addr, address.*.ai_addrlen) == 0;
             if (!connected and c.__errno_location().* == c.EINPROGRESS) {
                 wait(fd, c.POLLOUT, connect_timeout) catch {
@@ -62,12 +101,7 @@ pub const Connection = struct {
                 _ = c.close(fd);
                 continue;
             }
-            result.* = .{ .fd = fd, .timeout = read_timeout, .input = undefined, .output = undefined, .reader = undefined, .writer = undefined };
-            result.input = Input.init(fd, read_timeout, &result.encrypted_read);
-            result.output = Output.init(fd, read_timeout, &result.encrypted_write);
-            result.reader = &result.input.reader;
-            result.writer = &result.output.writer;
-            return result;
+            return made(result, fd, read_timeout);
         }
         return error.ConnectionFailed;
     }

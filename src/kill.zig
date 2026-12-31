@@ -120,7 +120,7 @@ fn printAll(to_err: bool, pretty: bool) void {
 }
 
 fn usageText() []const u8 {
-    return "\nUsage:\n kill [options] <pid>|<name>...\n\nForcibly terminate a process.\n\nOptions:\n -a, --all              do not restrict the name-to-pid conversion to processes\n                          with the same uid as the present process\n -s, --signal <signal>  send this <signal> instead of SIGTERM\n -q, --queue <value>    use sigqueue(2), not kill(2), and pass <value> as data\n     --timeout <milliseconds> <follow-up signal>\n                        wait up to timeout and send follow-up signal\n -p, --pid              print pids without signaling them\n -l, --list[=<signal>|=0x<sigmask>]\n                        list signal names, convert a signal number to a name,\n                         or convert a signal mask to names\n -L, --table            list signal names and numbers\n -r, --require-handler  do not send signal if signal handler is not present\n -d, --show-process-state <pid>\n                        show signal related fields in /proc/<pid>/status\n     --verbose          print pids that will be signaled\n\n -h, --help             display this help\n -V, --version          display version\n\nFor more details see kill(1).\n";
+    return u.helpText("kill");
 }
 
 fn maskNames(mask: u64, o: *u.Vec(u8)) void {

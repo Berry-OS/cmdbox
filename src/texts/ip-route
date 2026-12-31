@@ -1,0 +1,30 @@
+Usage: ip route { list | flush } SELECTOR
+       ip route get [ to ] ADDRESS [ from ADDRESS iif STRING ]
+                            [ oif STRING ] [ tos TOS ] [ mark NUMBER ]
+                            [ vrf NAME ] [ uid NUMBER ] [ ipproto PROTOCOL ]
+                            [ sport NUMBER ] [ dport NUMBER ] [ fibmatch ]
+       ip route { add | del | change | append | replace } ROUTE
+SELECTOR := [ root PREFIX ] [ match PREFIX ] [ exact PREFIX ]
+            [ table TABLE_ID ] [ vrf NAME ] [ proto RTPROTO ]
+            [ type TYPE ] [ scope SCOPE ] [ dev STRING ] [ via ADDRESS ]
+            [ src ADDRESS ] [ metric METRIC ]
+ROUTE := [ TYPE ] PREFIX [ tos TOS ]
+             [ table TABLE_ID ] [ proto RTPROTO ]
+             [ scope SCOPE ] [ metric METRIC ]
+             NH OPTIONS [ nexthop NH ]...
+NH := [ via [ FAMILY ] ADDRESS ] [ dev STRING ] [ weight NUMBER ] NHFLAGS
+FAMILY := [ inet | inet6 ]
+OPTIONS := [ mtu NUMBER ] [ advmss NUMBER ] [ rtt TIME ] [ rttvar TIME ]
+           [ reordering NUMBER ] [ window NUMBER ] [ cwnd NUMBER ]
+           [ initcwnd NUMBER ] [ ssthresh NUMBER ] [ realms REALM ]
+           [ src ADDRESS ] [ rto_min TIME ] [ hoplimit NUMBER ]
+           [ initrwnd NUMBER ] [ quickack BOOL ] [ congctl NAME ]
+           [ pref PREF ] [ expires TIME ]
+TYPE := { unicast | local | broadcast | multicast | throw |
+          unreachable | prohibit | blackhole }
+TABLE_ID := [ local | main | default | all | NUMBER ]
+SCOPE := [ host | link | global | NUMBER ]
+NHFLAGS := [ onlink | pervasive ]
+RTPROTO := [ kernel | boot | static | NUMBER ]
+PREF := [ low | medium | high ]
+TIME := NUMBER[s|ms]

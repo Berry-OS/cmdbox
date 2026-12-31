@@ -46,7 +46,7 @@ pub fn renice(args: []const []const u8) u8 {
     var cur: i32 = 0;
     while (p.next() catch return 1) |it| {
         if (it.key == HELP or it.key == 'h') {
-            u.out("\nUsage:\n renice [-n|--priority|--relative] <priority> [-p|--pid] <pid>...\n renice [-n|--priority|--relative] <priority>  -g|--pgrp <pgid>...\n renice [-n|--priority|--relative] <priority>  -u|--user <user>...\n\nAlter the priority of running processes.\n\nOptions:\n -n <num>               specify the nice value;\n                          if POSIXLY_CORRECT flag is set in environment,\n                          then the priority is 'relative' to current\n                          process priority; otherwise it is 'absolute'\n --priority <num>       specify the 'absolute' nice value\n --relative <num>       specify the 'relative' nice value\n -p, --pid              interpret arguments as process ID (default)\n -g, --pgrp             interpret arguments as process group ID\n -u, --user             interpret arguments as username or user ID\n\n -h, --help             display this help\n -V, --version          display version\n\nFor more details see renice(1).\n");
+            u.out(u.helpText("renice"));
             return 0;
         }
         if (it.key == VERSION or it.key == 'V') {
@@ -134,6 +134,10 @@ pub fn time(args: []const []const u8) u8 {
     } ++ hv;
     var p = g.Parser.init("time", args, &opts);
     p.stop_at_operand = true;
+    if (args.len > 0 and std.mem.eql(u8, args[0], "-V")) {
+        u.out("time (cmdbox) 1.9\n");
+        return 0;
+    }
     var posix = false;
     var verbose = false;
     var fmt: ?[]const u8 = null;
@@ -266,7 +270,6 @@ pub fn reset(args: []const []const u8) u8 {
 // ===================== logger =====================
 const Sockaddr_un = extern struct { family: u16 = 1, path: [108]u8 = [_]u8{0} ** 108 };
 
-const logger_help = @embedFile("logger_help.txt");
 
 pub fn logger(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
@@ -315,7 +318,7 @@ pub fn logger(args: []const []const u8) u8 {
     while (p.next() catch return 1) |it| {
         switch (it.key) {
             'h' => {
-                u.out(logger_help);
+                u.out(u.helpText("logger"));
                 return 0;
             },
             'V' => {
@@ -537,9 +540,6 @@ fn sysctlListDir(path: []const u8, rel: []const u8, show_names: bool, quiet: boo
     }
 }
 
-const sysctl_usage =
-    "\nUsage:\n sysctl [options] [variable[=value] ...]\n\nOptions:\n  -a, --all            display all variables\n  -A                   alias of -a\n  -X                   alias of -a\n      --deprecated     include deprecated parameters to listing\n      --dry-run        Print the key and values but do not write\n  -b, --binary         print value without new line\n  -e, --ignore         ignore unknown variables errors\n  -N, --names          print variable names without values\n  -n, --values         print only values of the given variable(s)\n  -p, --load[=<file>]  read values from file\n  -f                   alias of -p\n      --system         read values from all system directories\n  -r, --pattern <expression>\n                       select setting that match expression\n  -q, --quiet          do not echo variable set\n  -w, --write          enable writing a value to variable\n  -o                   does nothing\n  -x                   does nothing\n  -d                   alias of -h\n\n -h, --help     display this help and exit\n -V, --version  output version information and exit\n\nFor more details see sysctl(8).\n";
-
 pub fn sysctl(args: []const []const u8) u8 {
     const opts = [_]g.Opt{
         .{ .name = "all", .key = 'a' },
@@ -568,7 +568,7 @@ pub fn sysctl(args: []const []const u8) u8 {
     var load: ?[]const u8 = null;
     var load_set = false;
     while (p.next() catch return 255) |it| {
-        if (common("sysctl", it.key, sysctl_usage)) |r| return r;
+        if (g.commonText("sysctl", it.key)) |r| return r;
         switch (it.key) {
             'a', 'A', 'X' => all = true,
             'N' => names_only = true,
@@ -639,7 +639,7 @@ pub fn sysctl(args: []const []const u8) u8 {
         return 0;
     }
     if (p.operands.items.len == 0) {
-        u.err(sysctl_usage);
+        u.err(u.helpText("sysctl"));
         return 1;
     }
     for (p.operands.items) |arg| {
@@ -1080,7 +1080,6 @@ fn sizeHuman(bytes: u64, o: *u.Vec(u8)) void {
     }
 }
 
-const mkswap_help = @embedFile("mkswap_help.txt");
 
 fn detectSignature(fd: i32) ?[]const u8 {
     var buf: [2048]u8 = undefined;
@@ -1137,7 +1136,7 @@ pub fn mkswap(args: []const []const u8) u8 {
     while (p.next() catch return 1) |it| {
         switch (it.key) {
             'h' => {
-                u.out(mkswap_help);
+                u.out(u.helpText("mkswap"));
                 return 0;
             },
             'V' => {

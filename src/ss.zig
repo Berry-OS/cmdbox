@@ -17,62 +17,6 @@ const c = @cImport({
     @cInclude("fnmatch.h");
 });
 
-const usage =
-    \\Usage: ss [ OPTIONS ]
-    \\       ss [ OPTIONS ] [ FILTER ]
-    \\   -h, --help          this message
-    \\   -V, --version       output version information
-    \\   -n, --numeric       don't resolve service names
-    \\   -r, --resolve       resolve host names
-    \\   -a, --all           display all sockets
-    \\   -l, --listening     display listening sockets
-    \\   -B, --bound-inactive display TCP bound but inactive sockets
-    \\   -o, --options       show timer information
-    \\   -e, --extended      show detailed socket information
-    \\   -m, --memory        show socket memory usage
-    \\   -p, --processes     show process using socket
-    \\   -T, --threads       show thread using socket
-    \\   -i, --info          show internal TCP information
-    \\   -s, --summary       show socket usage summary
-    \\       --tos           show tos and priority information
-    \\       --cgroup        show cgroup information
-    \\   -N, --net           switch to the specified network namespace name
-    \\
-    \\   -4, --ipv4          display only IP version 4 sockets
-    \\   -6, --ipv6          display only IP version 6 sockets
-    \\   -0, --packet        display PACKET sockets
-    \\   -t, --tcp           display only TCP sockets
-    \\   -M, --mptcp         display only MPTCP sockets
-    \\   -S, --sctp          display only SCTP sockets
-    \\   -u, --udp           display only UDP sockets
-    \\   -d, --dccp          display only DCCP sockets
-    \\   -w, --raw           display only RAW sockets
-    \\   -x, --unix          display only Unix domain sockets
-    \\   -f, --family=FAMILY display sockets of type FAMILY
-    \\       FAMILY := {inet|inet6|link|unix|netlink|help}
-    \\
-    \\   -K, --kill          forcibly close sockets, display what was closed
-    \\   -H, --no-header     Suppress header line
-    \\   -Q, --no-queues     Suppress sending and receiving queue columns
-    \\   -O, --oneline       socket's data printed on a single line
-    \\       --inet-sockopt  show various inet socket options
-    \\
-    \\   -A, --query=QUERY, --socket=QUERY
-    \\       QUERY := {all|inet|tcp|mptcp|udp|raw|unix|unix_dgram|unix_stream|unix_seqpacket|packet|packet_raw|packet_dgram|netlink|dccp|sctp}
-    \\
-    \\   -F, --filter=FILE   read filter information from FILE
-    \\       FILTER := [ state STATE-FILTER ] [ EXPRESSION ]
-    \\       STATE-FILTER := {all|connected|synchronized|bucket|big|TCP-STATES}
-    \\         TCP-STATES := {established|syn-sent|syn-recv|fin-wait-{1,2}|time-wait|closed|close-wait|last-ack|listening|closing}
-    \\          connected := {established|syn-sent|syn-recv|fin-wait-{1,2}|time-wait|close-wait|last-ack|closing}
-    \\       synchronized := {established|syn-recv|fin-wait-{1,2}|time-wait|close-wait|last-ack|closing}
-    \\             bucket := {syn-recv|time-wait}
-    \\                big := {established|syn-sent|fin-wait-{1,2}|closed|close-wait|last-ack|listening|closing}
-    \\       EXPRESSION := dst HOST[/BITS][:PORT] | src ... | dport OP PORT | sport OP PORT | dev NAME | fwmark MARK[/MASK]
-    \\                     | cgroup PATH | autobound, combined by "and", "or", "not" and parentheses
-    \\
-;
-
 // ---------------------------------------------------------------- states and kinds
 const Kind = enum(u5) { netlink, packet_raw, packet_dgram, unix_stream, unix_dgram, unix_seqpacket, raw, udp, sctp, dccp, tcp, mptcp };
 const kind_names = [_][]const u8{ "nl", "p_raw", "p_dgr", "u_str", "u_dgr", "u_seq", "raw", "udp", "sctp", "dccp", "tcp", "mptcp" };
@@ -148,7 +92,7 @@ fn wrong(comptime fmt: []const u8, args: anytype) error{Stop}!noreturn {
 }
 fn wrongUse(comptime fmt: []const u8, args: anytype) error{Stop}!noreturn {
     u.errf(fmt ++ "\n", args);
-    u.err(usage);
+    u.err(u.helpText("ss"));
     status = 255;
     return error.Stop;
 }
@@ -233,7 +177,7 @@ fn option(o: u8, value: []const u8) Stop!void {
         '6' => chooseFamily(.inet6),
         'f' => {
             if (same(value, "help")) {
-                u.out(usage);
+                u.out(u.helpText("ss"));
                 return error.Stop;
             }
             const names = [_]struct { []const u8, Family }{ .{ "inet", .inet }, .{ "inet6", .inet6 }, .{ "unix", .unix }, .{ "link", .link }, .{ "netlink", .netlink } };
@@ -273,7 +217,7 @@ fn option(o: u8, value: []const u8) Stop!void {
             return error.Stop;
         },
         'h' => {
-            u.out(usage);
+            u.out(u.helpText("ss"));
             return error.Stop;
         },
         'Z', 'z' => try wrong("ss: SELinux is not enabled.", .{}),

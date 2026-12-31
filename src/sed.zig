@@ -1605,6 +1605,7 @@ fn runInner(args: []const []const u8) Fail!u8 {
                 'n' => quiet = true,
                 'E', 'r' => extended = true,
                 's' => separate = true,
+                'c' => {}, // --copy: files are written anew anyway
                 'z' => delim = 0,
                 'u' => unbuffered = true,
                 'b' => {},

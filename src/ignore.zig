@@ -456,7 +456,7 @@ pub const Walker = struct {
             return self.visit(arg, true);
         }
         if (self.max_depth == 0) return true;
-        var arena = std.heap.ArenaAllocator.init(u.alloc);
+        var arena = u.Arena.init(u.alloc);
         defer arena.deinit();
         const abs = std.fs.path.resolvePosix(u.alloc, &.{ self.cwd, arg }) catch @panic("oom");
         self.abs.items.len = 0;
@@ -478,7 +478,7 @@ pub const Walker = struct {
             reportErrno(self.shownDir(), u.errno(u.open(u.zstr(here), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0)));
             return true;
         }
-        var arena = std.heap.ArenaAllocator.init(u.alloc);
+        var arena = u.Arena.init(u.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         var dir = Dir{ .parent = parent, .dev = dev, .ino = ino };

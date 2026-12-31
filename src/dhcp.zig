@@ -4,6 +4,7 @@
 // udhcpc udhcpd dumpleases dhcprelay - busybox-style DHCP suite
 const std = @import("std");
 const linux = std.os.linux;
+const datetime = @import("datetime.zig");
 const u = @import("util.zig");
 const g = @import("getopt.zig");
 const mnt = @import("mount.zig");
@@ -331,7 +332,7 @@ pub fn udhcpc(args: []const []const u8) u8 {
     var me = SockLl{ .protocol = htons(0x0800), .ifindex = ifindex };
     _ = linux.bind(rfd, @ptrCast(&me), @sizeOf(SockLl));
     u.errf("udhcpc: started, {s}\n", .{VERSION});
-    var arena = std.heap.ArenaAllocator.init(u.alloc);
+    var arena = u.Arena.init(u.alloc);
     defer arena.deinit();
     runScript(script, "deconfig", iface, null);
     var cur: ?Lease = null;
@@ -468,7 +469,7 @@ pub fn udhcpc(args: []const []const u8) u8 {
     }
     _ = renewedDummy;
     if (release) if (cur) |l| {
-        var a2 = std.heap.ArenaAllocator.init(u.alloc);
+        var a2 = u.Arena.init(u.alloc);
         defer a2.deinit();
         const a = a2.allocator();
         var m = Msg{ .xid = rand32() };
@@ -789,7 +790,7 @@ pub fn udhcpd(args: []const []const u8) u8 {
         var fl: linux.socklen_t = @sizeOf(linux.sockaddr.in);
         const r = linux.recvfrom(fd, &buf, buf.len, 0, @ptrCast(&from), &fl);
         if (!u.ok(r)) continue;
-        var arena = std.heap.ArenaAllocator.init(u.alloc);
+        var arena = u.Arena.init(u.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         const m = parseMsg(a, buf[0..r]) orelse continue;
@@ -973,7 +974,7 @@ pub fn dumpleases(args: []const []const u8) u8 {
         line.pushSlice(u.allocPrint(u.alloc, "{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2} {s: <15} {s: <20} ", .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], fmt4(ip), host }) catch "");
         if (absolute) {
             const when = written + rem;
-            line.pushSlice(ctimeStr(when));
+            line.pushSlice(datetime.ctime(when));
         } else {
             const left = rem - (u.nowSecs() - written);
             if (left <= 0) line.pushSlice("expired") else {
@@ -988,18 +989,6 @@ pub fn dumpleases(args: []const []const u8) u8 {
     return 0;
 }
 
-const ct = @cImport({
-    @cInclude("time.h");
-});
-
-fn ctimeStr(t: i64) []const u8 {
-    var tt: ct.time_t = @intCast(t);
-    var tmv: ct.struct_tm = undefined;
-    _ = ct.localtime_r(&tt, &tmv);
-    var buf: [64]u8 = undefined;
-    const n = ct.strftime(&buf, buf.len, "%a %b %e %H:%M:%S %Y", &tmv);
-    return u.alloc.dupe(u8, buf[0..n]) catch "";
-}
 
 // ---------------------------------------------------------------- dhcprelay
 pub fn dhcprelay(args: []const []const u8) u8 {

@@ -1,0 +1,21 @@
+Usage: zstd [options] [file...]
+Compress or decompress .zst files. The original file is kept.
+
+  -1 ... -19         compression level (3); --ultra: up to -22
+  --fast[=N]         the fastest level
+  -d, --decompress   decompress
+  -t, --test         check compressed files
+  -l, --list         sizes of the files inside
+  -c, --stdout       write to standard output
+  -o FILE            write to FILE
+  -f, --force        overwrite; with -dc pass on what is not compressed
+  -k, --keep         keep the original (default)
+      --rm           remove the original
+  -r                 files in directories
+  -q, --quiet        no messages
+  -v, --verbose      more messages
+      --[no-]check   checksum of the contents (yes)
+      --long[=N]     window of 2^N bytes (27)
+  -D FILE            use FILE as a dictionary
+      --patch-from=FILE  store the differences from FILE
+  -T, -B, --adapt    accepted, no effect

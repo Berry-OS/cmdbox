@@ -1101,7 +1101,7 @@ pub const Regex = struct {
     opts: Options,
     slots: []usize,
     stack: u.Vec(Entry),
-    arena: std.heap.ArenaAllocator,
+    arena: u.Arena,
     start_only: bool = false, // begins with \A
     lit: []const u8 = "", // part of every match
     first: ?[256]bool = null,
@@ -1565,7 +1565,7 @@ pub const Regex = struct {
             self.frame = null;
             self.began = i;
             const r = self.run(0, i, 0);
-            if (self.arena.state.used_list != null) _ = self.arena.reset(.retain_capacity);
+            if (self.arena.chunks != null) _ = self.arena.reset(.retain_capacity);
             switch (r) {
                 .yes => {
                     const k = self.slots[self.slots.len - 1];

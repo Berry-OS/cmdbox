@@ -11,6 +11,8 @@ const B = @import("sh_bash.zig");
 const Z = @import("sh_zsh.zig");
 const G = @import("sh_glob.zig");
 const C = @import("sh_zcmd.zig");
+const X = @import("sh_zcomp.zig");
+const L = @import("sh_zle.zig");
 const test_applet = @import("test.zig");
 const regex = @import("regex.zig");
 const lc = @cImport(@cInclude("locale.h"));
@@ -53,6 +55,8 @@ pub const Var = struct {
     width: u16 = 0,
     unique: bool = false,
     local: bool = false,
+    hide: bool = false,
+    hideval: bool = false,
 
     fn shaped(v: Var) bool {
         return v.integer or v.upper or v.lower or v.float != 0 or v.width != 0;
@@ -101,8 +105,27 @@ pub var script_name: []const u8 = "zsh"; // for messages and %N
 pub var posix = true;
 
 /// A function call or a sourced file, or the script itself at the bottom.
-const Frame = struct { name: []const u8, source: []const u8, line: u32, first: u32 = 0, zero: ?[]const u8 = null }; // first: the line where it begins
+/// first: the line where it begins, file_line: the same in the file (zsh)
+const Frame = struct { name: []const u8, source: []const u8, line: u32, first: u32 = 0, file_line: u32 = 0, eval: bool = false, zero: ?[]const u8 = null };
 pub var frames = u.Vec(Frame).init(A);
+var func_line: std.StringHashMapUnmanaged(u32) = .{};
+/// The function or file that runs, without the eval that is in it (zsh).
+pub fn topFrame() ?*Frame {
+    var k = frames.items.len;
+    while (k > 0) : (k -= 1) if (!frames.items[k - 1].eval) return &frames.items[k - 1];
+    return null;
+}
+/// Lines are counted from the start of the function or of the text of eval.
+pub fn lineNow() u32 {
+    return if (frames.items.len > 0) cur_line -| frames.items[frames.items.len - 1].first else cur_line;
+}
+/// The line in the file for one of the innermost frame.
+pub fn fileLine(line: u32) u32 {
+    if (frames.items.len == 0) return line;
+    const f = frames.items[frames.items.len - 1];
+    if (u.same(f.name, "source") or u.same(f.name, "main")) return line;
+    return (f.file_line + line) -| @intFromBool(f.eval);
+}
 pub var cur_source: []const u8 = "";
 var run_depth: u32 = 0; // nested runText(): eval, traps, command substitutions
 var last_arg: []const u8 = "";
@@ -133,8 +156,10 @@ fn zshPrefix(buf: []u8, builtin: []const u8) []const u8 {
     const top = interactive and frames.items.len == 0;
     var w = u.Vec(u8).init(A);
     defer w.deinit();
-    w.pushSlice(name[0..@min(name.len, 400)]);
-    w.push(':');
+    if (!top or builtin.len == 0) {
+        w.pushSlice(name[0..@min(name.len, 400)]);
+        w.push(':');
+    }
     if (builtin.len > 0) {
         w.pushSlice(builtin[0..@min(builtin.len, 60)]);
         w.push(':');
@@ -165,7 +190,9 @@ pub fn lowerErr(e: linux.E) []const u8 {
 }
 
 /// A message of the shell itself on stderr.
+pub var hush = false; // errors are not shown
 pub fn serr(comptime fmt: []const u8, args: anytype) void {
+    if (hush) return;
     if (zsh_mode) return warnFrom("", fmt, args);
     u.errf("{s}" ++ fmt ++ "\n", .{messagePrefix()} ++ args);
 }
@@ -177,7 +204,7 @@ var shell_pid: i32 = 0;
 var last_bg: i32 = 0;
 pub var cur_line: u32 = 0;
 pub var interactive = false;
-var in_subshell = false;
+pub var in_subshell = false;
 pub var func_depth: u32 = 0;
 var loop_depth: u32 = 0;
 var noerr: u32 = 0;
@@ -247,6 +274,32 @@ pub const set_opts = [_]SetOpt{
 pub var pipestatus: [64]u8 = @splat(0);
 pub var pipestatus_n: usize = 1;
 pub var start_time: i64 = 0;
+/// $SECONDS of zsh: it may be a float, and local to a function.
+pub const Seconds = struct {
+    inner: bool = false, // a local one, also in the functions called from there
+    start: i128 = 0, // ns
+    float: u8 = 0,
+    digits: u8 = 0,
+    local: bool = false,
+
+    pub fn now() i128 {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.REALTIME, &ts);
+        return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    }
+    pub fn set(s: *Seconds, value: []const u8) void {
+        const x = std.fmt.parseFloat(f64, value) catch 0;
+        if (@abs(x) > 1e15) return;
+        s.start = now() - @as(i128, @intFromFloat((if (s.float == 0) @trunc(x) else x) * std.time.ns_per_s));
+    }
+    fn get(s: Seconds, a: std.mem.Allocator) []const u8 {
+        const d = now() - s.start;
+        if (s.float == 0) return fmtU(a, @as(i64, @intCast(@divFloor(d, std.time.ns_per_s))));
+        const text = std.fmt.allocPrint(a, "{d}", .{@as(f64, @floatFromInt(d)) / std.time.ns_per_s}) catch return "0";
+        return Z.shaped(a, .{ .val = "", .float = s.float, .digits = s.digits }, text);
+    }
+};
+pub var seconds = Seconds{};
 
 const Flow = enum { none, break_, continue_, return_, exit_, discard }; // discard: see fatal()
 pub var flow: Flow = .none;
@@ -258,7 +311,7 @@ var trap_ign: [65]bool = @splat(false);
 var trap_exit: ?[]const u8 = null;
 var trap_err: ?[]const u8 = null;
 var trap_debug: ?[]const u8 = null;
-var trap_debug_depth: usize = 0; // frames.items.len where it was set
+var trap_debug_depth: usize = 0; // functions and files around the place where it was set
 var pending_sigs: u64 = 0;
 var running_trap = false;
 
@@ -282,12 +335,7 @@ fn sigHandler(sig: linux.SIG) callconv(.c) void {
 }
 
 // ===================== variables =====================
-fn validName(s: []const u8) bool {
-    if (s.len == 0) return false;
-    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
-    for (s) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
-    return true;
-}
+pub const validName = P.Parser.validName;
 
 fn copyVar(v: ?Var) ?Var {
     var c0 = v orelse return null;
@@ -335,6 +383,19 @@ pub fn dropVar(name: []const u8) void {
     }
 }
 /// Put back what copyVar() saved.
+pub const Named = struct { name: []const u8, v: Var };
+/// Takes a variable out of the table, for `putVar` to put back.
+pub fn takeVar(name: []const u8) ?Named {
+    const e = vars.fetchRemove(name) orelse return null;
+    return .{ .name = e.key, .v = e.value };
+}
+pub fn putVar(x: Named) void {
+    if (vars.fetchRemove(x.name)) |e| {
+        freeVar(e.value);
+        A.free(e.key);
+    }
+    vars.put(A, x.name, x.v) catch @panic("oom");
+}
 fn restoreVar(name: []const u8, old: ?Var) void {
     defer if (zsh_mode and old != null) {
         var arena = takeArena();
@@ -739,6 +800,10 @@ fn appended(a: std.mem.Allocator, name: []const u8, val: []const u8) []const u8 
 }
 
 pub fn getVar(name0: []const u8) ?[]const u8 {
+    if (!zsh_mode) { // one lookup for a variable that is no nameref
+        const v = vars.get(name0) orelse return null;
+        if (!v.nameref or v.val.len == 0) return v.val;
+    }
     const name = resolveRef(name0);
     if (vars.get(name)) |v| return v.val;
     return null;
@@ -746,13 +811,14 @@ pub fn getVar(name0: []const u8) ?[]const u8 {
 
 /// Variables that do something when they are assigned to.
 fn assigned(name: []const u8, value: []const u8) bool {
+    if (zsh_mode and L.owns(name)) return L.set(name, value);
     if (std.mem.eql(u8, name, "RANDOM")) {
         rand_state = @truncate(@as(u64, @bitCast(parseInt(value) orelse 0)));
         rand_last = 0;
         return true;
     }
     if (std.mem.eql(u8, name, "SECONDS")) {
-        start_time = u.nowSecs() - (parseInt(value) orelse 0);
+        if (zsh_mode) seconds.set(value) else start_time = u.nowSecs() - (parseInt(value) orelse 0);
         return true;
     }
     if (std.mem.eql(u8, name, "PATH")) hashed.clearRetainingCapacity();
@@ -779,11 +845,13 @@ pub fn setVar(name0: []const u8, value0: []const u8) bool {
     var value = value0;
     var arena = takeArena();
     defer giveArena(&arena);
-    if (vars.get(name)) |ev| if (ev.shaped()) {
-        value = caseAttr(arena.allocator(), ev, value0);
+    var have = vars.getPtr(name);
+    if (have) |ev| if (ev.shaped()) {
+        value = caseAttr(arena.allocator(), ev.*, value0);
+        have = vars.getPtr(name); // evaluating it may have added variables
     };
     const val = A.dupe(u8, value) catch return false;
-    if (vars.getPtr(name)) |p| {
+    if (have) |p| {
         if (p.readonly) {
             A.free(val);
             if (zsh_mode) return readonlyError(name) == 0;
@@ -885,7 +953,7 @@ pub fn lookup(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
         if (i == 0) return zeroName();
         return if (i - 1 < pos_args.items.len) pos_args.items[i - 1] else null;
     }
-    if (std.mem.eql(u8, name, "LINENO")) return fmtU(a, if (zsh_mode and frames.items.len > 0) cur_line -| frames.items[frames.items.len - 1].first else cur_line);
+    if (std.mem.eql(u8, name, "LINENO")) return fmtU(a, if (zsh_mode) lineNow() else cur_line);
     if (std.mem.eql(u8, name, "RANDOM")) return fmtU(a, nextRandom());
     if (std.mem.eql(u8, name, "PPID")) return fmtU(a, c.getppid());
     if (name.len == 1 and name[0] == '_') return last_arg;
@@ -897,7 +965,7 @@ pub fn lookup(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, name, "UID")) return fmtU(a, c.getuid());
         if (std.mem.eql(u8, name, "EUID")) return fmtU(a, c.geteuid());
         if (std.mem.eql(u8, name, "BASHPID")) return fmtU(a, c.getpid());
-        if (std.mem.eql(u8, name, "SECONDS")) return fmtU(a, u.nowSecs() - start_time);
+        if (std.mem.eql(u8, name, "SECONDS")) return if (zsh_mode) seconds.get(a) else fmtU(a, u.nowSecs() - start_time);
         if (std.mem.eql(u8, name, "EPOCHSECONDS")) return fmtU(a, u.nowSecs());
         if (std.mem.eql(u8, name, "OSTYPE")) return "linux-gnu";
     }
@@ -906,8 +974,7 @@ pub fn lookup(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
 
 /// $0; in functions and sourced files of zsh it is their name.
 pub fn zeroName() []const u8 {
-    if (zsh_mode and Z.opt(.functionargzero)) if (frames.items.len > 0) {
-        const f = frames.items[frames.items.len - 1];
+    if (zsh_mode and Z.opt(.functionargzero)) if (topFrame()) |f| {
         if (f.zero) |z| return z;
         if (std.mem.eql(u8, f.name, "source")) return f.source;
         if (!std.mem.eql(u8, f.name, "main")) return f.name;
@@ -997,12 +1064,14 @@ pub const Exp = struct {
     split: bool = true,
     ended_ws: bool = false,
     assign: bool = false, // the value of an assignment or a here-string
+    in_pattern: bool = false, // <( ) is not a command in the patterns of zsh
     in_brace: bool = false, // in the word of ${x:-word}, where quotes work inside quotes too
     lead_blank: bool = false, // nothing but blanks so far
     lead_empty: bool = false, // the first field is an empty one that such blanks and a separator made
     has_list: bool = false, // $* or $@ was in the word
     done: bool = false, // zsh: ${^a} has taken care of the rest of the word
     literal: bool = false, // zsh: what commands print is no pattern
+    fans: ?[]const Field = null, // zsh: the beginnings that "${(@)^a}" gave to what is in cur
 
     pub fn init(a: std.mem.Allocator, split: bool) Exp {
         return .{ .a = a, .fields = u.Vec(Field).init(a), .cur = u.Vec(u8).init(a), .curq = u.Vec(bool).init(a), .split = split, .literal = zsh_mode and !Z.opt(.globsubst) };
@@ -1014,10 +1083,33 @@ pub const Exp = struct {
 
     pub fn finish(self: *Exp) void {
         if (!self.have) return;
-        self.fields.push(.{ .buf = self.cur.items, .q = self.curq.items });
+        if (self.fans) |fans| {
+            self.fans = null;
+            const end = Field{ .buf = self.cur.items, .q = self.curq.items };
+            for (fans) |f| self.fields.push(self.fused(f, end));
+        } else self.fields.push(.{ .buf = self.cur.items, .q = self.curq.items });
         self.cur = u.Vec(u8).init(self.a);
         self.curq = u.Vec(bool).init(self.a);
         self.have = false;
+    }
+
+    fn fused(self: *Exp, x: Field, y: Field) Field {
+        if (y.buf.len == 0) return x;
+        return .{ .buf = std.mem.concat(self.a, u8, &.{ x.buf, y.buf }) catch @panic("oom"), .q = std.mem.concat(self.a, bool, &.{ x.q, y.q }) catch @panic("oom") };
+    }
+    /// Every element becomes a word of its own with the text before and after it.
+    pub fn fan(self: *Exp, list: []const []const u8, quoted: bool) void {
+        var o = u.Vec(Field).init(self.a);
+        const here = Field{ .buf = self.cur.items, .q = self.curq.items };
+        for (self.fans orelse &[_]Field{.{ .buf = &.{}, .q = &.{} }}) |f| for (list) |x| {
+            const q = self.a.alloc(bool, x.len) catch return;
+            @memset(q, quoted);
+            o.push(self.fused(self.fused(f, here), .{ .buf = self.a.dupe(u8, x) catch return, .q = q }));
+        };
+        self.fans = o.items;
+        self.cur = u.Vec(u8).init(self.a);
+        self.curq = u.Vec(bool).init(self.a);
+        self.have = true;
     }
 
     pub fn addQ(self: *Exp, text: []const u8, quoted: bool) void {
@@ -1151,10 +1243,20 @@ fn discard(comptime fmt: []const u8, args: anytype) ShErr {
     }
     return error.Abort;
 }
+/// The next giveUp() ends a script whatever is around it: ${x:?}.
+pub var failed_hard = false;
+/// An error of zsh ends what eval, source or a trap runs, and not more than that.
+fn contained(st: u8, then: u8) u8 {
+    if (!zsh_mode or flow != .discard or last_status == 130) return st;
+    flow = .none;
+    return then;
+}
 pub fn giveUp(status: u8) void {
     if (flow != .none) return;
     last_status = status;
-    flow = if (interactive and !in_subshell) .discard else .exit_;
+    // zsh: eval, source and traps keep an error to themselves, see contained()
+    flow = if (interactive and !in_subshell or zsh_mode and !failed_hard) .discard else .exit_;
+    failed_hard = false;
     flow_n = status;
 }
 
@@ -1210,7 +1312,7 @@ pub fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!voi
             i = end;
             continue;
         };
-        if ((ch == '<' or ch == '>') and !dq and i + 1 < raw.len and raw[i + 1] == '(') {
+        if ((ch == '<' or ch == '>') and !dq and !(zsh_mode and (e.in_brace or e.in_pattern)) and i + 1 < raw.len and raw[i + 1] == '(') {
             if (P.closing(e.a, raw, i + 1, false)) |end| {
                 const j = end - 1;
                 const path = try procSubst(e.a, raw[i + 2 .. j], ch == '<');
@@ -1569,6 +1671,7 @@ fn addParam(e: *Exp, name: []const u8, dq: bool, dq_added: *bool, saw_at_zero: *
 
 pub fn patternFrom(a: std.mem.Allocator, word: []const u8, dq: bool) ShErr![]const u8 {
     var tmp = Exp.init(a, false);
+    tmp.in_pattern = true;
     try expandInto(&tmp, word, dq, false);
     tmp.finish();
     var o = u.Vec(u8).init(a);
@@ -2629,7 +2732,15 @@ pub fn skipQuotedRaw(raw: []const u8, start: usize) usize {
         '"' => {
             i += 1;
             while (i < raw.len and raw[i] != '"') {
-                if (raw[i] == '\\') i += 1;
+                if (raw[i] == '\\') {
+                    i += 2;
+                    continue;
+                }
+                // "$(echo "a")" is one string
+                if (raw[i] == '$' and i + 1 < raw.len and (raw[i + 1] == '(' or raw[i + 1] == '{')) if (P.closing(A, raw, i + 1, true)) |end| {
+                    i = end;
+                    continue;
+                };
                 i += 1;
             }
             return @min(i + 1, raw.len);
@@ -2717,6 +2828,24 @@ fn seqItems(a: std.mem.Allocator, body: []const u8) ?[]const []const u8 {
             const txt = tb.items;
             out.push(txt);
             if (asc) v += step else v -= step;
+        }
+        // zsh: a negative step turns the list round
+        if (zsh_mode) if (st) |sv| if (sv.len > 0 and sv[0] == '-') std.mem.reverse([]const u8, out.items);
+        return out.items;
+    }
+    if (zsh_mode) {
+        // the characters between any two
+        if (st != null or f.len == 0 or t.len == 0) return null;
+        if (f.len != charLen(f, 0, isWide(f)) or t.len != charLen(t, 0, isWide(t))) return null;
+        var v: u21 = if (f.len == 1) f[0] else std.unicode.utf8Decode(f) catch return null;
+        const e: u21 = if (t.len == 1) t[0] else std.unicode.utf8Decode(t) catch return null;
+        while (true) {
+            var b: [5]u8 = undefined;
+            const n = std.unicode.utf8Encode(v, b[1..]) catch 0;
+            b[0] = '\\';
+            out.push(a.dupe(u8, if (n == 1 and !std.ascii.isAlphanumeric(b[1])) b[0..2] else b[1..][0..n]) catch return null);
+            if (v == e) break;
+            if (v < e) v += 1 else v -= 1;
         }
         return out.items;
     }
@@ -2842,9 +2971,25 @@ pub fn expandWords(a: std.mem.Allocator, words: []const []const u8, decl: bool) 
     }
     return expandWordsPlain(a, words, decl, &out);
 }
+/// A word that every expansion leaves as it is ("[", "-lt", "done"): no quotes, parameters,
+/// commands, tildes, patterns or braces.
+fn plainWord(w: []const u8) bool {
+    if (w.len == 0 or zsh_mode) return false;
+    var close = false;
+    for (w) |ch| switch (ch) {
+        '$', '`', '\\', '\'', '"', '*', '?', '~', '(', '{' => return false,
+        ']' => close = true,
+        else => {},
+    };
+    return !close or std.mem.indexOfScalar(u8, w, '[') == null;
+}
 fn expandWordsPlain(a: std.mem.Allocator, words: []const []const u8, decl: bool, out_ptr: *u.Vec([]const u8)) ShErr![][]const u8 {
     const out = out_ptr;
     for (words) |w1| {
+        if (plainWord(w1)) {
+            out.push(w1);
+            continue;
+        }
         const w0 = if (zsh_mode and opt_B and std.mem.indexOf(u8, w1, "..") != null and std.mem.indexOfScalar(u8, w1, '$') != null) try Z.rangeEnds(a, w1) else w1;
         var bw = u.Vec([]const u8).init(a);
         if (opt_B and std.mem.indexOfScalar(u8, w0, '{') != null) braceExpand(a, w0, &bw) else bw.push(w0);
@@ -2884,6 +3029,7 @@ fn expandWordsPlain(a: std.mem.Allocator, words: []const []const u8, decl: bool,
 }
 
 pub fn expandOne(a: std.mem.Allocator, word: []const u8, assign: bool) ShErr![]const u8 {
+    if (plainWord(word)) return word;
     var e = Exp.init(a, false);
     e.assign = assign;
     try expandInto(&e, word, false, assign);
@@ -3052,55 +3198,52 @@ const AP = struct {
         return cond;
     }
 
-    const levels = [_][]const []const u8{
-        &.{"||"},
-        &.{"&&"},
-        &.{"|"},
-        &.{"^"},
-        &.{"&"},
-        &.{ "==", "!=" },
-        &.{ "<=", ">=", "<", ">" },
-        &.{ "<<", ">>" },
-        &.{ "+", "-" },
-        &.{ "*", "/", "%" },
-    };
+    const BinOp = struct { text: []const u8, lvl: u8 };
 
-    fn binary(self: *AP, lvl: usize) ArithErr!i64 {
-        if (lvl >= levels.len) return self.unary();
-        var l = try self.binary(lvl + 1);
-        while (true) {
-            self.skip();
-            var found: ?[]const u8 = null;
-            for (levels[lvl]) |op| {
-                if (std.mem.startsWith(u8, self.s[self.i..], op)) {
-                    // don't confuse "|" with "||", "&" with "&&", "<" with "<<", "*" with "**" and assignment ops
-                    const after = self.i + op.len;
-                    if (after < self.s.len) {
-                        const nx = self.s[after];
-                        if (op.len == 1 and (op[0] == '|' or op[0] == '&') and nx == op[0]) continue;
-                        if (op.len == 1 and (op[0] == '<' or op[0] == '>') and nx == op[0]) continue;
-                        if (op.len == 1 and op[0] == '*' and nx == '*') continue;
-                        if (nx == '=' and (op.len == 1 and std.mem.indexOfScalar(u8, "+-*/%&^|", op[0]) != null)) continue;
-                        if (nx == '=' and (std.mem.eql(u8, op, "<<") or std.mem.eql(u8, op, ">>"))) continue;
-                    }
-                    found = op;
-                    break;
-                }
-            }
-            const op = found orelse return l;
-            self.i += op.len;
-            const both = std.mem.eql(u8, op, "&&");
-            if (both or std.mem.eql(u8, op, "||")) {
+    /// The binary operator at the cursor and its level, from 0 for || to 9 for * / %; null
+    /// where there is none (an assignment operator such as += is none).
+    fn binOp(self: *AP) ?BinOp {
+        self.skip();
+        const s = self.s[self.i..];
+        if (s.len == 0) return null;
+        const nx: u8 = if (s.len > 1) s[1] else 0;
+        const at: u8 = if (s.len > 2) s[2] else 0;
+        return switch (s[0]) {
+            '|' => if (nx == '|') .{ .text = "||", .lvl = 0 } else if (nx == '=') null else .{ .text = "|", .lvl = 2 },
+            '&' => if (nx == '&') .{ .text = "&&", .lvl = 1 } else if (nx == '=') null else .{ .text = "&", .lvl = 4 },
+            '^' => if (nx == '=') null else .{ .text = "^", .lvl = 3 },
+            '=' => if (nx == '=') .{ .text = "==", .lvl = 5 } else null,
+            '!' => if (nx == '=') .{ .text = "!=", .lvl = 5 } else null,
+            '<' => if (nx == '=') .{ .text = "<=", .lvl = 6 } else if (nx == '<') (if (at == '=') null else .{ .text = "<<", .lvl = 7 }) else .{ .text = "<", .lvl = 6 },
+            '>' => if (nx == '=') .{ .text = ">=", .lvl = 6 } else if (nx == '>') (if (at == '=') null else .{ .text = ">>", .lvl = 7 }) else .{ .text = ">", .lvl = 6 },
+            '+' => if (nx == '=') null else .{ .text = "+", .lvl = 8 },
+            '-' => if (nx == '=') null else .{ .text = "-", .lvl = 8 },
+            '*' => if (nx == '=' or nx == '*') null else .{ .text = "*", .lvl = 9 },
+            '/' => if (nx == '=') null else .{ .text = "/", .lvl = 9 },
+            '%' => if (nx == '=') null else .{ .text = "%", .lvl = 9 },
+            else => null,
+        };
+    }
+
+    /// Operators of level `lvl` and above, left to right (precedence climbing).
+    fn binary(self: *AP, lvl: u8) ArithErr!i64 {
+        var l = try self.unary();
+        while (self.binOp()) |op| {
+            if (op.lvl < lvl) break;
+            self.i += op.text.len;
+            if (op.lvl <= 1) {
+                const both = op.lvl == 1;
                 const decided = (l != 0) != both; // the right side does not matter any more
                 self.dead += @intFromBool(decided);
-                const r = try self.binary(lvl + 1);
+                const r = try self.binary(op.lvl + 1);
                 self.dead -= @intFromBool(decided);
                 l = @intFromBool(if (decided) !both else r != 0);
             } else {
-                const r = try self.binary(lvl + 1);
-                l = try self.apply(op, l, r);
+                const r = try self.binary(op.lvl + 1);
+                l = try self.apply(op.text, l, r);
             }
         }
+        return l;
     }
 
     fn unary(self: *AP) ArithErr!i64 {
@@ -3256,6 +3399,15 @@ fn waitStatus(status: u32) u8 {
     return @intCast((status >> 8) & 0xff);
 }
 
+pub fn upperOf(ch: u21) u21 {
+    return @intCast(wc.towupper(ch));
+}
+pub fn lowerOf(ch: u21) u21 {
+    return @intCast(wc.towlower(ch));
+}
+pub fn runTraps() void {
+    checkTraps();
+}
 fn checkTraps() void {
     if (pending_sigs == 0 or running_trap) return;
     if (interactive and (bash_mode or zsh_mode) and trap_cmd[2] == null and pending_sigs & 4 != 0) {
@@ -3275,7 +3427,7 @@ fn checkTraps() void {
             const sf = flow;
             const sfn = flow_n;
             flow = .none;
-            _ = evalString(cmd);
+            _ = contained(evalAs("trap", cmd), 1);
             if (flow == .none) {
                 flow = sf;
                 flow_n = sfn;
@@ -3825,14 +3977,20 @@ fn killArgs(a: std.mem.Allocator, argv: []const []const u8) []const []const u8 {
 
 /// Children of "&!", which are no jobs.
 var loose = u.Vec(i32).init(A);
+fn notePast(pid: i32, status: u8) void {
+    past[past_n % past.len] = .{ .pid = pid, .status = status };
+    past_n += 1;
+}
 fn reapBg() void {
     var k: usize = 0;
     while (k < loose.items.len) {
         var st: u32 = 0;
-        if (linux.waitpid(loose.items[k], &st, 1) == 0) {
+        const rc = linux.waitpid(loose.items[k], &st, 1);
+        if (rc == 0) {
             k += 1;
             continue;
         }
+        if (u.ok(rc)) notePast(loose.items[k], waitStatus(st));
         loose.items[k] = loose.items[loose.items.len - 1];
         loose.pop();
     }
@@ -3872,7 +4030,7 @@ var trap_touched = false;
 /// fork with all signals held back; the child takes them once childInit() has set up how it
 /// handles them. Otherwise a `kill` right after `cmd &` would meet what the shell itself does
 /// (an interactive one ignores SIGTERM) and get lost.
-fn forkShell() usize {
+pub fn forkShell() usize {
     const all = linux.sigfillset();
     var before: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.BLOCK, &all, &before);
@@ -3882,7 +4040,7 @@ fn forkShell() usize {
 }
 var child_mask: linux.sigset_t = undefined;
 
-fn childInit() void {
+pub fn childInit() void {
     if (!in_subshell) {
         parent_trap_cmd = trap_cmd;
         parent_trap_ign = trap_ign;
@@ -3918,7 +4076,7 @@ fn childInit() void {
     _ = linux.sigprocmask(linux.SIG.SETMASK, &child_mask, null);
 }
 
-fn exitChild(status: u8) noreturn {
+pub fn exitChild(status: u8) noreturn {
     var code: u8 = if (flow == .exit_) @intCast(flow_n & 0xff) else status;
     if (trap_exit != null) {
         last_status = code;
@@ -3959,7 +4117,7 @@ pub fn cmdSubst(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
         childInit();
         cmd_mode = false;
         if (!posix and !shoptGet("inherit_errexit")) opt_e = false;
-        const st = evalString(text);
+        const st = evalAs("cmdsubst", text);
         exitChild(st);
     }
     _ = linux.close(fds[1]);
@@ -4097,7 +4255,7 @@ fn execCoproc(n: *Node) u8 {
     return 0;
 }
 
-const PsEntry = struct { fd: i32, pid: i32 };
+const PsEntry = struct { fd: i32, pid: i32, in: bool };
 var ps_list = u.Vec(PsEntry).init(A);
 
 fn procSubst(a: std.mem.Allocator, text: []const u8, is_input: bool) ShErr![]const u8 {
@@ -4119,13 +4277,14 @@ fn procSubst(a: std.mem.Allocator, text: []const u8, is_input: bool) ShErr![]con
             _ = linux.close(fds[0]);
         }
         childInit();
-        const st = evalString(text);
+        const st = evalAs(if (is_input) "outsubst" else "insubst", text);
         exitChild(st);
     }
     const mine = if (is_input) fds[0] else fds[1];
     _ = linux.close(if (is_input) fds[1] else fds[0]);
     last_ps = @intCast(pid_raw);
-    ps_list.push(.{ .fd = mine, .pid = last_ps });
+    ps_list.push(.{ .fd = mine, .pid = last_ps, .in = is_input });
+    if (bash_mode) last_bg = last_ps;
     return u.allocPrint(a, "/dev/fd/{d}", .{mine}) catch return error.OutOfMemory;
 }
 
@@ -4146,7 +4305,7 @@ fn tempSubst(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
     if (pid == 0) {
         _ = linux.dup2(fd, 1);
         childInit();
-        exitChild(evalString(text));
+        exitChild(evalAs("equalsubst", text));
     }
     _ = linux.close(fd);
     if (u.ok(pid)) _ = waitFor(@intCast(pid));
@@ -4154,7 +4313,9 @@ fn tempSubst(a: std.mem.Allocator, text: []const u8) ShErr![]const u8 {
     return a.dupe(u8, z) catch return error.OutOfMemory;
 }
 
+var exec_redirects = false; // the redirections of this command stay
 fn psCleanup(mark: usize) void {
+    defer exec_redirects = false;
     if (temp_files.items.len > 0 and !in_subshell and func_depth == 0) {
         for (temp_files.items) |x| {
             _ = linux.unlink(u.zstr(x));
@@ -4166,8 +4327,13 @@ fn psCleanup(mark: usize) void {
         const pe = ps_list.items[ps_list.items.len - 1];
         ps_list.pop();
         if (pe.fd >= 0) _ = linux.close(pe.fd);
-        var status: u32 = 0;
-        _ = linux.wait4(pe.pid, &status, 0, null);
+        // what a command writes to is given the time to end; `exec > >(...)` goes on with it
+        if (pe.in or exec_redirects) {
+            loose.push(pe.pid);
+            continue;
+        }
+        const st = waitFor(pe.pid);
+        notePast(pe.pid, st);
     }
 }
 
@@ -4207,19 +4373,24 @@ fn moveFd(fd: i32, target: i32) bool {
 }
 
 /// zsh: `> a > b` writes to both, `< a < b` reads one after the other.
+var pipe_redirs: ?[*]const P.Redir = null; // of the command whose output is a pipe already
 fn sharesFd(redirs: []const P.Redir, k: usize) bool {
     const r = redirs[k];
     if (r.fdvar.len > 0 or !Z.opt(.multios)) return false;
     const input = r.op == .in;
     if (!input and r.op != .out and r.op != .append and r.op != .clobber) return false;
+    // `cmd > file | cat`: the pipe comes first
+    if (!input and r.fd == 1 and pipe_redirs == redirs.ptr) return for (redirs[0..k]) |x| {
+        if (x.fd == 1 and (x.op == .dup_out or x.op == .dup_in)) break false;
+    } else true;
     for (redirs[0..k]) |x| if (x.fd == r.fd and x.fdvar.len == 0) {
         if (if (input) x.op == .in else x.op == .out or x.op == .append or x.op == .clobber) return true;
     };
     return false;
 }
 fn hasShared(redirs: []const P.Redir) bool {
-    if (!zsh_mode or redirs.len < 2) return false;
-    for (1..redirs.len) |k| if (sharesFd(redirs, k)) return true;
+    if (!zsh_mode or redirs.len == 0) return false;
+    for (0..redirs.len) |k| if (sharesFd(redirs, k)) return true;
     return false;
 }
 /// Puts a process between `fd`, which has been opened already, and the file `second`.
@@ -4254,7 +4425,7 @@ fn shareFd(fd: i32, second: i32, input: bool) bool {
     _ = linux.close(fds[0]);
     _ = linux.close(fds[1]);
     if (!u.ok(pid)) return false;
-    ps_list.push(.{ .fd = -1, .pid = @intCast(pid) });
+    ps_list.push(.{ .fd = -1, .in = false, .pid = @intCast(pid) });
     return true;
 }
 fn openError(path: []const u8, en: linux.E) bool {
@@ -4266,7 +4437,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
         var r = r0;
         if (r.fdvar.len > 0) {
             if ((r.op == .dup_out or r.op == .dup_in) and std.mem.eql(u8, r.word, "-")) {
-                const fv = getVar(r.fdvar) orelse return redirErr("{s}: ambiguous redirect", .{r.fdvar});
+                const fv = lookup(a, r.fdvar) orelse return redirErr("{s}: ambiguous redirect", .{r.fdvar});
                 const nfd = std.fmt.parseInt(i32, fv, 10) catch return redirErr("{s}: bad fd number", .{fv});
                 _ = linux.close(nfd);
                 continue;
@@ -4276,7 +4447,7 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
             r.fd = @intCast(nf);
             if (!setVar(r.fdvar, fmtU(a, nf))) return false;
         }
-        saveFd(saves, r.fd);
+        if (r.fdvar.len == 0) saveFd(saves, r.fd); // {name}> stays open
         switch (r.op) {
             .in, .out, .append, .rdwr, .clobber => {
                 const path = expandOne(a, r.word, false) catch return false;
@@ -4314,7 +4485,12 @@ fn applyRedirs(a: std.mem.Allocator, redirs: []const P.Redir, saves: ?*u.Vec(Sav
                     _ = linux.close(r.fd);
                     continue;
                 }
-                const src = std.fmt.parseInt(i32, w, 10) catch return redirErr("{s}: bad fd number", .{w});
+                const src = if (zsh_mode and std.mem.eql(u8, w, "p")) blk: {
+                    // what the coprocess writes or reads
+                    const end = coproc_ends[@intFromBool(r.op == .dup_out)];
+                    if (end < 0) return redirErr("no coprocess", .{});
+                    break :blk end;
+                } else std.fmt.parseInt(i32, w, 10) catch return redirErr("{s}: bad fd number", .{w});
                 if (src == r.fd) continue;
                 if (!u.ok(linux.dup2(src, r.fd))) return if (zsh_mode) redirErr("{d}: bad file descriptor", .{src}) else redirErr("{d}: Bad file descriptor", .{src});
             },
@@ -4389,28 +4565,30 @@ fn beforeCommand(n: *Node) void {
     if (running_trap) return;
     cur_cmd = n;
     const cmd = trap_debug orelse return;
-    if (!opt_T and frames.items.len > trap_debug_depth) return;
+    if (!opt_T and !zsh_mode and func_depth + source_depth > trap_debug_depth) return;
     runTrap(cmd);
 }
 fn runTrap(cmd: []const u8) void {
     running_trap = true;
     const saved = last_status;
     const line = cur_line;
-    _ = evalString(cmd);
+    _ = contained(evalAs("trap", cmd), 1);
     cur_line = line;
     last_status = saved;
     running_trap = false;
 }
 
+var err_told = false; // zsh: the function has already run the trap for this
 fn errCheck(status: u8) void {
     if (status == 0 or noerr > 0 or flow == .exit_ or flow == .discard) return;
     if (trap_err) |cmd| {
         // functions do not inherit it without `set -E`
-        if (!running_trap and (opt_E or func_depth <= trap_err_depth)) {
+        if (!running_trap and (opt_E or zsh_mode or func_depth <= trap_err_depth) and !err_told) {
             const saved = last_status;
             last_status = status;
             runTrap(cmd);
             last_status = saved;
+            err_told = zsh_mode;
         }
     }
     if (opt_e) {
@@ -4438,14 +4616,24 @@ fn execNode(n: *Node) u8 {
                 break :blk 1;
             }
             // zsh: function name"$suffix"() { ... }
-            const name = if (zsh_mode and std.mem.indexOfAny(u8, n.name, "$\"'\\`") != null) A.dupe(u8, expandOne(u.alloc, n.name, false) catch break :blk 1) catch break :blk 1 else n.name;
-            if (funcs.getPtr(name)) |body| body.* = n.children[0] else funcs.put(A, own(name), n.children[0]) catch break :blk 1;
-            func_source.put(A, funcs.getKey(name).?, if (cur_source.len > 0) cur_source else if (zsh_mode) script_name else shellName()) catch {};
-            if (zsh_mode and std.mem.startsWith(u8, name, "TRAP")) trapFunction(name);
+            if (zsh_mode and std.mem.indexOfAny(u8, n.name, "$\"'\\`{") != null) {
+                // and function hook_${^list} { ... } makes several
+                var arena = takeArena();
+                defer giveArena(&arena);
+                for (expandWords(arena.allocator(), &.{n.name}, false) catch break :blk 1) |x| defineFunction(x, n.children[0]);
+                break :blk 0;
+            }
+            const name = n.name;
+            defineFunction(name, n.children[0]);
             break :blk 0;
         },
     };
     last_status = st;
+    // bash: what ran inside a compound command has set PIPESTATUS already
+    if (!zsh_mode) switch (n.kind) {
+        .group, .if_, .while_, .until_, .for_, .case_, .for_arith => return st,
+        else => {},
+    };
     switch (n.kind) {
         .simple, .subshell, .group, .if_, .while_, .until_, .for_, .case_, .for_arith, .dbracket, .arith, .repeat_, .anon, .always => {
             pipestatus[0] = st;
@@ -4460,6 +4648,7 @@ fn execList(n: *Node) u8 {
     var st: u8 = 0;
     for (n.children, 0..) |ch, i| {
         if (flow != .none) break;
+        err_told = false;
         if (n.ops[i] == '&' or n.ops[i] == '!') {
             quiet_job = n.ops[i] == '!';
             defer quiet_job = false;
@@ -4588,6 +4777,7 @@ fn execPipeline(n: *Node) u8 {
             }
             childInit();
             const ch = n.children[i];
+            pipe_redirs = if (fds[1] >= 0 and ch.redirs.len > 0) ch.redirs.ptr else null;
             const st = if (ch.kind == .simple) execSimple(ch, true) else execNode(ch);
             exitChild(st);
         }
@@ -4632,6 +4822,15 @@ fn staysHere(n: *Node) bool {
     return funcs.contains(n.words[0]) or C.isBuiltin(n.words[0]);
 }
 /// TRAPINT() { ... } is a trap.
+fn defineFunction(name: []const u8, body: *Node) void {
+    if (funcs.getPtr(name)) |old| old.* = body else funcs.put(A, own(name), body) catch return;
+    func_source.put(A, funcs.getKey(name).?, if (cur_source.len > 0) cur_source else if (zsh_mode) script_name else shellName()) catch {};
+    if (!zsh_mode) return;
+    const top = if (frames.items.len > 0) frames.items[frames.items.len - 1] else null;
+    const in_eval: u32 = @intFromBool(top != null and top.?.eval); // zsh counts one too many
+    func_line.put(A, funcs.getKey(name).?, fileLine(body.line -| if (top) |f| f.first else 0) + in_eval) catch {};
+    if (std.mem.startsWith(u8, name, "TRAP")) trapFunction(name);
+}
 fn trapFunction(name: []const u8) void {
     const sig = sigByName(if (std.mem.eql(u8, name[4..], "ZERR")) "ERR" else name[4..]) orelse return;
     var arena = takeArena();
@@ -4682,6 +4881,7 @@ fn execCompound(n: *Node) u8 {
         .repeat_ => execRepeat(n, a),
         .anon => blk: {
             var argv = u.Vec([]const u8).init(a);
+            cur_line = n.line;
             argv.push("(anon)");
             argv.pushSlice(expandWords(a, n.words, false) catch break :blk 1);
             break :blk callFunction(n.children[0], argv.items);
@@ -4707,14 +4907,12 @@ fn execRepeat(n: *Node, a: std.mem.Allocator) u8 {
     return st;
 }
 /// { ... } always { ... }: the second part runs whatever the first one did.
-pub var failed_hard = false;
 fn execAlways(n: *Node) u8 {
-    failed_hard = false;
     const st = execNode(n.children[0]);
     const f = flow;
     const k = flow_n;
     // the shell itself is about to end
-    if (f == .return_ and func_depth + source_depth == 0 or f == .exit_ and (func_depth == 0 or failed_hard)) return st;
+    if (f == .return_ and func_depth + source_depth == 0 or f == .exit_ and func_depth == 0) return st;
     _ = setVar("TRY_BLOCK_ERROR", if (f == .discard) "1" else "0");
     flow = .none;
     last_status = st;
@@ -4859,7 +5057,7 @@ fn execCase(n: *Node, a: std.mem.Allocator) u8 {
         const item = n.cases[i];
         var hit = forced;
         forced = false;
-        if (opt_x and zsh_mode and !hit) traceText(std.mem.concat(a, u8, &.{ "case ", word, " (", std.mem.join(a, " | ", item.patterns) catch "", ")" }) catch "");
+        if (opt_x and zsh_mode and !hit) traceText(std.mem.concat(a, u8, &.{ "case ", word, " (", std.mem.join(a, "|", item.patterns) catch "", ")" }) catch "");
         if (!hit) for (item.patterns) |p| {
             const pat = patternFrom(a, p, false) catch return last_status;
             if (if (zsh_mode) G.test_(a, pat, word) else fnm(pat, word)) {
@@ -4889,9 +5087,11 @@ fn arithText(a: std.mem.Allocator, expr: []const u8) ?i64 {
 }
 
 fn execArithCmd(n: *Node, a: std.mem.Allocator) u8 {
-    if (opt_x) traceText(std.mem.concat(a, u8, &.{ if (zsh_mode) "((  " else "((", if (zsh_mode) std.mem.trim(u8, n.words[0], " ") else n.words[0], if (zsh_mode) "  ))" else "))" }) catch "");
+    if (opt_x and !zsh_mode) traceText(std.mem.concat(a, u8, &.{ "((", n.words[0], "))" }) catch "");
     if (zsh_mode) {
-        const x = Z.calc(a, quotedOrFail(a, n.words[0]) catch return 1) catch {
+        const t = quotedOrFail(a, n.words[0]) catch return 1;
+        if (opt_x) traceText(std.mem.concat(a, u8, &.{ "((  ", std.mem.trim(u8, t, " "), "  ))" }) catch "");
+        const x = Z.calc(a, t) catch {
             // only this command fails
             if (flow == .exit_ or flow == .discard) flow = .none;
             return 2;
@@ -5079,7 +5279,7 @@ const DB = struct {
     fn isBinary(tok: []const u8) bool {
         const ops = [_][]const u8{ "==", "=", "!=", "=~", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef" };
         for (ops) |o| if (std.mem.eql(u8, o, tok)) return true;
-        return false;
+        return zsh_mode and tok.len > 3 and tok[0] == '-' and std.ascii.isAlphabetic(tok[1]); // of a module
     }
 
     fn isUnary(tok: []const u8) bool {
@@ -5152,6 +5352,28 @@ const DB = struct {
             self.bad = true;
             return false;
         }
+        if (zsh_mode and t.len > 5) for ([_][]const u8{ "-prefix", "-suffix", "-after", "-between" }, "PSNN") |w, kind| if (std.mem.eql(u8, t, w)) {
+            var args: [2][]const u8 = undefined;
+            var n: usize = 0;
+            self.i += 1;
+            while (n < 2 and self.i < self.t.len and !isOp(self.t[self.i])) : (n += 1) {
+                args[n] = self.t[self.i];
+                self.i += 1;
+            }
+            if (!live) return false;
+            if (n == 0) {
+                self.bad = true;
+                return false;
+            }
+            if (!X.active) {
+                serr("condition can only be used in completion function", .{});
+                self.code = 2;
+                return false;
+            }
+            const pat = patternFrom(self.a, args[if (kind == 'N') 0 else n - 1], false) catch return false;
+            if (kind == 'N') return X.compTest('N', 0, pat, 0, if (n > 1) patternFrom(self.a, args[1], false) catch null else null, false);
+            return X.compTest(kind, if (n > 1) parseInt(self.word(args[0])) orelse 0 else -1, pat, 0, null, false);
+        };
         if (isUnary(t) and self.i + 1 < self.t.len and !isOp(self.t[self.i + 1]) and !(self.i + 2 < self.t.len and isBinary(self.t[self.i + 1]))) {
             self.i += 1;
             const arg_raw = self.t[self.i];
@@ -5232,7 +5454,15 @@ const DB = struct {
             const m = if (zsh_mode) G.test_(self.a, pat, lhs) else fnmAlwaysExt(pat, lhs);
             return if (op[0] == '!') !m else m;
         }
-        if (std.mem.eql(u8, op, "=~")) return self.regexMatch(lhs, rhs_raw);
+        if (std.mem.eql(u8, op, "=~") or op.len > 3) {
+            if (op.len > 3 and !C.condition(op)) {
+                fatal(2, "unknown condition: {s}", .{op}) catch {};
+                self.code = 2;
+                return false;
+            }
+            if (zsh_mode and op[0] == '=') C.bring("zsh/regex");
+            return self.regexMatch(lhs, rhs_raw, op[1] == 'p' or op[0] == '=' and zsh_mode and Z.opt(.rematchpcre));
+        }
         if (std.mem.eql(u8, op, "<")) return std.mem.order(u8, lhs, self.word(rhs_raw)) == .lt;
         if (std.mem.eql(u8, op, ">")) return std.mem.order(u8, lhs, self.word(rhs_raw)) == .gt;
         const rhs = self.word(rhs_raw);
@@ -5279,7 +5509,7 @@ const DB = struct {
         return li >= ri;
     }
 
-    fn regexMatch(self: *DB, text: []const u8, rhs_raw: []const u8) bool {
+    fn regexMatch(self: *DB, text: []const u8, rhs_raw: []const u8, perl: bool) bool {
         var e = Exp.init(self.a, false);
         expandInto(&e, rhs_raw, false, false) catch {
             self.bad = true;
@@ -5291,12 +5521,13 @@ const DB = struct {
             if (!zsh_mode and f.q[k] and std.mem.indexOfScalar(u8, "\\.[]{}()*+?^$|", ch) != null) pat.push('\\');
             pat.push(ch);
         };
-        var re = regex.Regex.init(pat.items, true, nocasematch) orelse {
+        if (perl) return @import("sh_zmods.zig").perlMatch(self.a, text, pat.items);
+        var re = regex.Regex.init(pat.items, true, if (zsh_mode) !Z.opt(.casematch) else nocasematch) orelse {
             self.bad = true;
             return false;
         };
         defer re.deinit();
-        const m = re.find(text, 0) orelse {
+        const m = re.parts(self.a, text) orelse {
             setRematch(self.a, null, text);
             return false;
         };
@@ -5330,14 +5561,19 @@ fn optEnabled(name: []const u8) bool {
     return false;
 }
 
-fn setRematch(a: std.mem.Allocator, m: ?regex.Match, text: []const u8) void {
+fn setRematch(a: std.mem.Allocator, m: ?[]const ?regex.Span, text: []const u8) void {
     if (zsh_mode) {
         const mm = m orelse return;
+        if (Z.opt(.bashrematch)) {
+            var all = u.Vec([]const u8).init(a);
+            for (mm) |g| all.push(if (g) |x| text[x.start..x.end] else "");
+            return setArrayVar("BASH_REMATCH", all.items);
+        }
         const base: i64 = @intFromBool(!Z.opt(.ksharrays));
         var list = u.Vec([]const u8).init(a);
         var from = u.Vec([]const u8).init(a);
         var to = u.Vec([]const u8).init(a);
-        for (mm.groups, 0..) |g0, ix| {
+        for (mm, 0..) |g0, ix| {
             const g = g0 orelse {
                 if (ix > 0) for ([_]*u.Vec([]const u8){ &list, &from, &to }, 0..) |v, k| v.push(if (k == 0) "" else "-1");
                 continue;
@@ -5354,6 +5590,7 @@ fn setRematch(a: std.mem.Allocator, m: ?regex.Match, text: []const u8) void {
             from.push(b);
             to.push(e);
         }
+        if (list.items.len == 0) return;
         setArrayVar("match", list.items);
         setArrayVar("mbegin", from.items);
         setArrayVar("mend", to.items);
@@ -5361,15 +5598,9 @@ fn setRematch(a: std.mem.Allocator, m: ?regex.Match, text: []const u8) void {
     }
     const v = getOrCreateVar("BASH_REMATCH") orelse return;
     const ar = newArr(false);
-    if (m) |mm| {
-        var last: usize = 0;
-        for (mm.groups, 0..) |g, ix| if (g != null) {
-            last = ix;
-        };
-        for (mm.groups[0 .. last + 1], 0..) |g, ix| {
-            arrPut(ar, fmtU(a, ix), if (g) |gg| text[gg.start..gg.end] else "");
-        }
-    }
+    if (m) |mm| for (mm, 0..) |g, ix| {
+        arrPut(ar, fmtU(a, ix), if (g) |gg| text[gg.start..gg.end] else "");
+    };
     setArr(v, ar);
 }
 
@@ -5406,9 +5637,13 @@ pub fn builtinNames(a: std.mem.Allocator) []const []const u8 {
 fn isBuiltin(name: []const u8) bool {
     if (disabled.count() > 0 and disabled.contains(name)) return false;
     if (zsh_mode) return C.isBuiltin(name) and !isInproc(name);
-    for (builtin_names) |x| if (std.mem.eql(u8, x, name)) return true;
-    return false;
+    return builtin_set.has(name);
 }
+const builtin_set = std.StaticStringMap(void).initComptime(blk: {
+    var kv: [builtin_names.len]struct { []const u8 } = undefined;
+    for (builtin_names, &kv) |n, *e| e.* = .{n};
+    break :blk kv;
+});
 
 fn isSpecial(name: []const u8) bool {
     const sp = [_][]const u8{ ":", ".", "break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set", "shift", "times", "trap", "unset" };
@@ -5564,8 +5799,18 @@ fn xtrace(argv: []const []const u8) void {
     var o = u.Vec(u8).init(arena.allocator());
     o.pushSlice(trace_lead);
     trace_lead = "";
+    const declares = zsh_mode and for ([_][]const u8{ "typeset", "local", "declare", "integer", "float", "export", "readonly" }) |x| {
+        if (std.mem.eql(u8, argv[0], x)) break true;
+    } else false;
     for (argv, 0..) |x, i| {
         if (i > 0) o.push(' ');
+        if (declares and i > 0) if (std.mem.indexOfScalar(u8, x, '=')) |k| if (k > 0 and for (x[0..k]) |ch| {
+            if (!isNameChar(ch)) break false;
+        } else true) {
+            o.pushSlice(x[0 .. k + 1]);
+            o.pushSlice(C.quote(arena.allocator(), x[k + 1 ..]));
+            continue;
+        };
         o.pushSlice(if (zsh_mode) (if (i == 0) x else C.quote(arena.allocator(), x)) else quoteAsNeeded(arena.allocator(), x));
     }
     traceText(o.items);
@@ -5622,6 +5867,11 @@ pub fn makeLocal(name0: []const u8) void {
     if (list) setArr(v, newArr(false));
 }
 var local_base: usize = 0;
+var trace_here = false;
+fn setTracing(on: bool) void {
+    opt_x = on;
+    Z.on[@intFromEnum(Z.Opt.xtrace)] = on;
+}
 
 pub fn callFunction(body0: *Node, argv: []const []const u8) u8 {
     var body = body0;
@@ -5633,6 +5883,13 @@ pub fn callFunction(body0: *Node, argv: []const []const u8) u8 {
     }
     const outer_options = Z.on;
     const outer_emulation = Z.emulation;
+    const outer_seconds = seconds;
+    seconds.local = false;
+    defer if (seconds.local) {
+        seconds = outer_seconds;
+    } else {
+        seconds.local = outer_seconds.local;
+    };
     const outer_exit = trap_exit;
     const outer_base = local_base;
     local_base = locals.items.len;
@@ -5647,7 +5904,7 @@ pub fn callFunction(body0: *Node, argv: []const []const u8) u8 {
     func_depth += 1;
     const line = cur_line;
     const source = cur_source;
-    frames.push(.{ .name = argv[0], .source = func_source.get(argv[0]) orelse shellName(), .line = line, .first = if (body.kind == .list) 0 else body.line });
+    frames.push(.{ .name = argv[0], .source = func_source.get(argv[0]) orelse if (!zsh_mode) shellName() else if (cur_source.len > 0) cur_source else script_name, .line = if (zsh_mode) lineNow() else line, .first = if (body.kind == .list) 0 else body.line, .file_line = if (body.kind == .list) 0 else func_line.get(argv[0]) orelse body.line });
     // getopts starts again in every function of zsh
     const outer_pos = optind_pos;
     var outer_optind: i64 = 1;
@@ -5656,13 +5913,26 @@ pub fn callFunction(body0: *Node, argv: []const []const u8) u8 {
         if (outer_optind != 1) _ = setVar("OPTIND", "1");
         optind_pos = 0;
     }
+    const completion = if (zsh_mode) X.save() else X.Saved{};
     if (frames.items.len > 1 or !cmd_mode) cur_source = if (cmd_mode and std.mem.eql(u8, frames.items[frames.items.len - 1].source, shellName())) "" else frames.items[frames.items.len - 1].source;
     if (trap_debug != null and opt_T) beforeCommand(body);
     const base = locals.items.len;
     // functions do not inherit the RETURN trap without `set -T`
     const outer_return = trap_return_depth;
     trap_return_depth = if (opt_T) func_depth else 0;
+    // functions -t / -T: this one is traced (and with -T, not what it calls)
+    const outer_x = opt_x;
+    const mark = if (zsh_mode) C.traced.get(argv[0]) else null;
+    if (mark != null) setTracing(true) else if (trace_here) setTracing(false);
+    const outer_here = trace_here;
+    trace_here = mark != null and mark.? == 'T';
+    const depth = contexts.items.len;
+    contexts.push("shfunc");
+    if (body0.kind == .autoload) contexts.push("loadautofunc");
     const st = execNode(body);
+    contexts.items.len = depth;
+    if (mark != null or outer_here) setTracing(outer_x);
+    trace_here = outer_here;
     var rs = st;
     if (flow == .return_) {
         rs = @intCast(flow_n & 0xff);
@@ -5702,6 +5972,7 @@ pub fn callFunction(body0: *Node, argv: []const []const u8) u8 {
     cur_line = line;
     cur_source = source;
     func_depth -= 1;
+    if (zsh_mode) B.leaveFunction(func_depth + 1);
     // restore locals
     while (locals.items.len > base) {
         const l = locals.items[locals.items.len - 1];
@@ -5710,21 +5981,22 @@ pub fn callFunction(body0: *Node, argv: []const []const u8) u8 {
         if (l.old) |o| if (o.exported) u.setEnv(l.name, o.val);
         A.free(l.name);
     }
+    X.restore(completion);
     setArgs(saved_args);
     return rs;
 }
 
 /// Arenas for the life of one command, kept between commands so that a loop does not go to
 /// malloc for every step. Nesting (functions, command lists) takes several at a time.
-var spare_arenas: [8]std.heap.ArenaAllocator = undefined;
+var spare_arenas: [8]u.Arena = undefined;
 var spare_count: usize = 0;
 
-fn takeArena() std.heap.ArenaAllocator {
-    if (spare_count == 0) return std.heap.ArenaAllocator.init(A);
+fn takeArena() u.Arena {
+    if (spare_count == 0) return u.Arena.init(A);
     spare_count -= 1;
     return spare_arenas[spare_count];
 }
-fn giveArena(arena: *std.heap.ArenaAllocator) void {
+fn giveArena(arena: *u.Arena) void {
     if (spare_count == spare_arenas.len or !arena.reset(.{ .retain_with_limit = 16384 })) return arena.deinit();
     spare_arenas[spare_count] = arena.*;
     spare_count += 1;
@@ -5918,7 +6190,10 @@ fn execSimple(n: *Node, in_place: bool) u8 {
 
     if (func != null or builtin or inproc) {
         var saves = u.Vec(Saved).init(A);
-        const permanent_exec = builtin and std.mem.eql(u8, name, "exec") and argv.len == 1;
+        var only: usize = 0; // `builtin exec` and `command exec` are the same thing
+        while (builtin and only + 1 < argv.len and (std.mem.eql(u8, argv[only], "builtin") or std.mem.eql(u8, argv[only], "command"))) only += 1;
+        const permanent_exec = builtin and std.mem.eql(u8, argv[only], "exec") and argv.len == only + 1;
+        if (permanent_exec) exec_redirects = true;
         if (!applyRedirs(a, n.redirs, if (permanent_exec) null else &saves)) {
             restoreFds(&saves);
             last_status = 1;
@@ -6168,9 +6443,10 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
     }
     in_engine = false;
     if (eq(u8, name, ":")) return 0;
-    if (zsh_mode and args.len > 0 and (eq(u8, name, "exit") or eq(u8, name, "return") or eq(u8, name, "break") or eq(u8, name, "continue"))) if (parseInt(args[0]) == null) {
+    if (zsh_mode and args.len > 0 and (eq(u8, name, "exit") or eq(u8, name, "return") or eq(u8, name, "break") or eq(u8, name, "continue"))) if (parseInt(args[0]) == null or eq(u8, name, "return")) {
         // they take expressions
-        return runEngine(a, &.{ name, fmtU(a, (Z.calc(a, args[0]) catch return 1).int()) });
+        const v = (Z.calc(a, args[0]) catch return 1).int();
+        if (parseInt(args[0]) == null) return runEngine(a, &.{ name, fmtU(a, v) });
     };
     if (eq(u8, name, "exit")) {
         var code: u8 = last_status;
@@ -6221,7 +6497,12 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
             if (i > 0) o.push(' ');
             o.pushSlice(x);
         }
-        if (zsh_mode) return evalText(o.items);
+        if (zsh_mode) {
+            const depth = contexts.items.len;
+            contexts.push("eval");
+            defer contexts.items.len = @min(depth, contexts.items.len);
+            return evalText(o.items);
+        }
         return evalString(o.items);
     }
     if (eq(u8, name, ".") or eq(u8, name, "source")) {
@@ -6411,7 +6692,7 @@ fn runBuiltin(a: std.mem.Allocator, argv: []const []const u8) u8 {
     if (eq(u8, name, "compopt")) return B.builtinCompopt(args);
     if (eq(u8, name, "complete") or eq(u8, name, "compgen")) return B.builtinComplete(a, args, name[4] == 'g');
     if (eq(u8, name, "history")) return B.builtinHistory(a, args);
-    if (eq(u8, name, "fc")) return B.builtinFc(a, args);
+    if (eq(u8, name, "fc")) return if (zsh_mode) B.zshFc(a, "fc", args) else B.builtinFc(a, args);
     if (eq(u8, name, "help")) return B.builtinHelp(a, args);
     if (eq(u8, name, "caller")) return builtinCaller(args);
     if (eq(u8, name, "enable")) return builtinEnable(a, args);
@@ -6473,10 +6754,15 @@ fn sourceText(text: []const u8, path: []const u8) u8 {
     const line = cur_line;
     const debug = trap_debug;
     if (!opt_T) trap_debug = null;
-    frames.push(.{ .name = "source", .source = path, .line = line });
+    frames.push(.{ .name = "source", .source = path, .line = if (zsh_mode) lineNow() else line });
     cur_source = path;
     source_depth += 1;
-    const st = runText(text, null, 1);
+    const depth = contexts.items.len;
+    contexts.push("file");
+    P.err_msg = "";
+    var st = contained(runText(text, null, 1), 126);
+    if (zsh_mode and st == 1 and P.err_msg.len > 0 and flow == .none) st = 126;
+    contexts.items.len = depth;
     source_depth -= 1;
     frames.pop();
     cur_source = source;
@@ -6825,7 +7111,7 @@ pub fn builtinTrap(a: std.mem.Allocator, args0: []const []const u8) u8 {
             trap_return_depth = func_depth;
         } else if (sig == 67) {
             trap_debug = if (stored != null and stored.?.len == 0) null else stored;
-            trap_debug_depth = frames.items.len;
+            trap_debug_depth = func_depth + source_depth;
         } else {
             if (sig == 9 or sig == 19) {
                 serr("trap: {s}: cannot trap", .{s});
@@ -7161,6 +7447,7 @@ pub fn builtinRead(a: std.mem.Allocator, args: []const []const u8) u8 {
         const ar = newArr(false);
         var idx: i64 = 0;
         while (words.next()) |word| : (idx += 1) arrPut(ar, fmtU(a, idx), word);
+        if (zsh_mode and words.open_end) arrPut(ar, fmtU(a, idx), "");
         setArr(v, ar);
         return status;
     }
@@ -7175,6 +7462,7 @@ const ReadWords = struct {
     escaped: []const bool,
     ifs: Ifs,
     pos: usize = 0,
+    open_end: bool = false, // a separator that is no blank came last
 
     inline fn sepLen(self: *const ReadWords, at: usize) usize {
         return if (self.escaped[at]) 0 else self.ifs.sepLen(self.text, at);
@@ -7193,7 +7481,12 @@ const ReadWords = struct {
         while (self.pos < self.text.len and self.sepLen(self.pos) == 0) self.pos += if (self.ifs.wide) charLen(self.text, self.pos, true) else 1;
         const word = self.text[start..self.pos];
         self.skipBlanks();
-        if (self.pos < self.text.len) self.pos += self.sepLen(self.pos);
+        self.open_end = false;
+        if (self.pos < self.text.len) {
+            const n = self.sepLen(self.pos);
+            self.pos += n;
+            self.open_end = n > 0;
+        }
         self.skipBlanks();
         return word;
     }
@@ -7202,7 +7495,7 @@ const ReadWords = struct {
         self.skipBlanks();
         const start = self.pos;
         const word = self.next() orelse return "";
-        if (self.pos == self.text.len) return word;
+        if (self.pos == self.text.len and !zsh_mode) return word;
         var end = self.text.len;
         while (end > start and self.blankAt(end - 1)) end -= 1;
         return self.text[start..end];
@@ -8081,6 +8374,12 @@ fn builtinWait(args0: []const []const u8) u8 {
         for (jobs.items) |j| if (j.pid == pid) {
             known = true;
         };
+        if (!known) for (loose.items, 0..) |x2, k| if (x2 == pid) {
+            loose.items[k] = loose.items[loose.items.len - 1];
+            loose.pop();
+            notePast(x2, waitFor(x2));
+            break;
+        };
         if (!known) {
             st = for (past) |old| {
                 if (old.pid == pid) break old.status;
@@ -8352,19 +8651,33 @@ const Feeder = struct {
     }
 };
 
+/// $zsh_eval_context: what runs now, from the outside to the inside.
+pub var contexts = u.Vec([]const u8).init(u.alloc);
+pub fn evalAs(context: []const u8, text: []const u8) u8 {
+    const n = contexts.items.len;
+    contexts.push(context);
+    defer contexts.items.len = @min(n, contexts.items.len);
+    return evalString(text);
+}
 pub fn evalString(text: []const u8) u8 {
     return runText(text, null, @max(cur_line, 1));
 }
 /// eval of zsh: its messages count the lines of the text.
 fn evalText(text: []const u8) u8 {
-    const outer = script_name;
     const line = cur_line;
-    defer {
-        script_name = outer;
-        cur_line = line;
-    }
-    if (func_depth == 0) script_name = "(eval)";
-    return runText(text, null, if (func_depth == 0) 1 else @max(cur_line, 1));
+    defer cur_line = line;
+    const now = lineNow();
+    const n = frames.items.len;
+    const plain = n == 0 or u.same(frames.items[n - 1].name, "source") or u.same(frames.items[n - 1].name, "main");
+    frames.push(.{
+        .name = "(eval)",
+        .line = now,
+        .file_line = fileLine(now),
+        .source = if (n == 0) script_name else if (plain) C.frameName(frames.items[n - 1]) else frames.items[n - 1].source,
+        .eval = true,
+    });
+    defer frames.items.len = n;
+    return contained(runText(text, null, 1), last_status);
 }
 
 /// A syntax error, with the line that it is in as bash shows it.
@@ -8524,6 +8837,12 @@ fn runText(text0: []const u8, feeder: ?*Feeder, first_line: u32) u8 {
             C.hook("preexec", &.{ typed, typed, typed });
         }
         if (!opt_n or interactive) st = execNode(parsed.?);
+        if (flow == .discard and zsh_mode and run_depth == 1 and (!interactive or in_subshell)) {
+            flow = .exit_;
+            if (last_status == 0) last_status = 1;
+            flow_n = last_status;
+            st = last_status;
+        }
         if (flow == .discard and (run_depth == 1 or posix)) {
             flow = .none;
             if (last_status == 0 or posix) last_status = 1;
@@ -8560,7 +8879,7 @@ fn runExitTrap() void {
         const sf = flow;
         const sfn = flow_n;
         flow = .none;
-        _ = evalString(cmd);
+        _ = evalAs("trap", cmd);
         if (!bash_mode or flow != .exit_) {
             flow = sf;
             flow_n = sfn;
@@ -8573,6 +8892,7 @@ fn initShell() void {
     pos_args = u.Vec([]const u8).init(A);
     shell_pid = @intCast(c.getpid());
     start_time = u.nowSecs();
+    seconds.start = Seconds.now();
     _ = linux.getrandom(std.mem.asBytes(&rand_state), 4, 0);
     rand_state &= 0x7fffffff;
     test_applet.shell_test = testHook;
@@ -8653,22 +8973,23 @@ fn zshDefaults() void {
         .{ "IFS", " \t\n\x00" },     .{ "ZSH_VERSION", Z.version },      .{ "ZSH_PATCHLEVEL", "cmdbox" },   .{ "NULLCMD", "cat" },
         .{ "READNULLCMD", "more" },  .{ "WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>" }, .{ "HOST", h },     .{ "CPUTYPE", machine },
         .{ "MACHTYPE", machine },    .{ "OSTYPE", "linux-gnu" },         .{ "VENDOR", "pc" },              .{ "HISTSIZE", "30" },
-        .{ "SAVEHIST", "0" },        .{ "KEYTIMEOUT", "40" },            .{ "LISTMAX", "100" },            .{ "FCEDIT", "vi" },
+        .{ "SAVEHIST", "0" },        .{ "KEYTIMEOUT", "40" },            .{ "LISTMAX", "100" },            .{ "MAILCHECK", "60" },
         .{ "PS2", "%_> " },          .{ "PS3", "?# " },                  .{ "PS4", "+%N:%i> " },           .{ "TMPPREFIX", "/tmp/zsh" },
         .{ "TIMEFMT", "%J  %U user %S system %P cpu %*E total" },       .{ "ZSH_ARGZERO", arg0 },         .{ "OPTIND", "1" },
-        .{ "PS1", "%m%# " },         .{ "RPROMPT", "" },                 .{ "SPROMPT", "zsh: correct '%R' to '%r' [nyae]? " },
+        .{ "PS1", "%m%# " },         .{ "SPROMPT", "zsh: correct '%R' to '%r' [nyae]? " },
     }) |x| {
         // PS1 and the like may come from outside
-        if (vars.contains(x[0]) and (x[0][0] == 'P' or std.mem.eql(u8, x[0], "TMPPREFIX") or std.mem.eql(u8, x[0], "READNULLCMD") or std.mem.eql(u8, x[0], "NULLCMD"))) continue;
+        if (vars.contains(x[0]) and (x[0][0] == 'P' or std.mem.eql(u8, x[0], "HISTSIZE") or std.mem.eql(u8, x[0], "TMPPREFIX") or std.mem.eql(u8, x[0], "READNULLCMD") or std.mem.eql(u8, x[0], "NULLCMD"))) continue;
+        const out = if (vars.get(x[0])) |v| v.exported and std.mem.eql(u8, x[0], "HOST") else false;
         dropVar(x[0]);
-        _ = setVar(x[0], x[1]);
+        if (out) _ = markExport(x[0], x[1]) else _ = setVar(x[0], x[1]);
     }
     if (std.mem.startsWith(u8, getVar("PS1") orelse "", "\\")) _ = setVar("PS1", "%m%# "); // from a bash
     if (c.getpwuid(c.getuid())) |pw| {
         if (!vars.contains("LOGNAME")) _ = markExport("LOGNAME", std.mem.span(pw.*.pw_name));
         if (!vars.contains("HOME")) _ = markExport("HOME", std.mem.span(pw.*.pw_dir));
     }
-    for ([_][]const u8{ "OPTIND", "SHLVL", "HISTSIZE", "SAVEHIST", "KEYTIMEOUT", "LISTMAX" }) |x| if (vars.getPtr(x)) |v| {
+    for ([_][]const u8{ "OPTIND", "SHLVL", "HISTSIZE", "SAVEHIST", "KEYTIMEOUT", "LISTMAX", "MAILCHECK" }) |x| if (vars.getPtr(x)) |v| {
         v.integer = true;
     };
     var buf: [24]u8 = undefined;
@@ -8832,6 +9153,7 @@ pub fn runZsh(args: []const []const u8) u8 {
     script_name = shown;
     last_status = 0;
     var st: u8 = 0;
+    contexts.push(if (cmd_mode) "cmdarg" else "toplevel");
     if (flow == .none) {
         if (from_stdin) {
             if (interactive) B.loadHistory();
@@ -8843,6 +9165,7 @@ pub fn runZsh(args: []const []const u8) u8 {
     flow = .none;
     last_status = st;
     runExitTrap();
+    if (zsh_mode) @import("sh_zmods.zig").atExit();
     if (flow == .exit_) st = @intCast(flow_n & 0xff);
     flow = .none;
     if (login_shell) {
@@ -9117,6 +9440,7 @@ fn runArgs(args: []const []const u8) u8 {
     flow = .none;
     last_status = st;
     runExitTrap();
+    if (zsh_mode) @import("sh_zmods.zig").atExit();
     if (flow == .exit_) st = @intCast(flow_n & 0xff);
     if (login_shell and interactive and !startup.noprofile) {
         flow = .none;

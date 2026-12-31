@@ -1122,23 +1122,6 @@ fn combineOpts(a: []const u8, b: []const u8) []const u8 {
     return u.allocPrint(u.alloc, "{s},{s}", .{ a, b }) catch a;
 }
 
-const mount_usage =
-    "\nUsage:\n mount [-lhV]\n mount -a [options]\n mount [options] [--source] <source> | [--target] <directory>\n mount [options] <source> <directory>\n mount <operation> <mountpoint> [<target>]\n\n" ++
-    "Mount a filesystem.\n\nOptions:\n -a, --all               mount all filesystems mentioned in fstab\n -c, --no-canonicalize   don't canonicalize paths\n -f, --fake              dry run; skip the mount(2) syscall\n" ++
-    " -F, --fork              fork off for each device (use with -a)\n -T, --fstab <path>      alternative file to /etc/fstab\n -i, --internal-only     don't call the mount.<type> helpers\n" ++
-    " -l, --show-labels       show also filesystem labels\n -m, --mkdir[=<mode>]    alias to '-o X-mount.mkdir[=<mode>]'\n -n, --no-mtab           don't write to /etc/mtab\n" ++
-    "     --options-mode <mode>\n                         what to do with options loaded from fstab\n     --options-source <source>\n                         mount options source\n     --options-source-force\n                         force use of options from fstab/mtab\n" ++
-    " -o, --options <list>    comma-separated list of mount options\n -O, --test-opts <list>  limit the set of filesystems (use with -a)\n -r, --read-only         mount the filesystem read-only (same as -o ro)\n" ++
-    " -t, --types <list>      limit the set of filesystem types\n     --source <src>      explicitly specifies source (path, label, uuid)\n     --target <target>   explicitly specifies mountpoint\n" ++
-    "     --target-prefix <path>\n                         specifies path used for all mountpoints\n -v, --verbose           say what is being done\n -w, --rw, --read-write  mount the filesystem read-write (default)\n" ++
-    " -N, --namespace <ns>    perform mount in another namespace\n\n -h, --help              display this help\n -V, --version           display version\n\nSource:\n -L, --label <label>     synonym for LABEL=<label>\n -U, --uuid <uuid>       synonym for UUID=<uuid>\n" ++
-    "  LABEL=<label>          specifies device by filesystem label\n  UUID=<uuid>            specifies device by filesystem UUID\n  PARTLABEL=<label>      specifies device by partition label\n  PARTUUID=<uuid>        specifies device by partition UUID\n" ++
-    "  ID=<id>                specifies device by udev hardware ID\n  <device>               specifies device by path\n  <directory>            mountpoint for bind mounts (see --bind/rbind)\n  <file>                 regular file for loopdev setup\n\n" ++
-    "Operations:\n -B, --bind              mount a subtree somewhere else (same as -o bind)\n -M, --move              move a subtree to some other place\n -R, --rbind             mount a subtree and all submounts somewhere else\n" ++
-    " --make-shared           mark a subtree as shared\n --make-slave            mark a subtree as slave\n --make-private          mark a subtree as private\n --make-unbindable       mark a subtree as unbindable\n" ++
-    " --make-rshared          recursively mark a whole subtree as shared\n --make-rslave           recursively mark a whole subtree as slave\n --make-rprivate         recursively mark a whole subtree as private\n --make-runbindable      recursively mark a whole subtree as unbindable\n" ++
-    "\nFor more details see mount(8).\n";
-
 pub fn mount(args: []const []const u8) u8 {
     const rc = mountMain(args);
     flushOut();
@@ -1222,7 +1205,7 @@ fn mountMain(args: []const []const u8) u8 {
             'w' => cfg.readwrite_flag = true,
             'N', 202, 220, 221, 222 => {},
             'h' => {
-                u.out(mount_usage);
+                u.out(u.helpText("mount"));
                 return 0;
             },
             'V' => {
@@ -1354,13 +1337,6 @@ fn mountAll(cfg: *const Cfg) u8 {
     return if (ok_n > 0) EXIT_SOME else EXIT_FAIL;
 }
 
-// ---------------------------------------------------------------- umount
-const umount_usage =
-    "\nUsage:\n umount [-hV]\n umount -a [options]\n umount [options] <source> | <directory>\n\nUnmount filesystems.\n\nOptions:\n -a, --all               unmount all filesystems\n -A, --all-targets       unmount all mountpoints for the given device in the\n                           current namespace\n" ++
-    " -c, --no-canonicalize   don't canonicalize paths\n -d, --detach-loop       if mounted loop device, also free this loop device\n     --fake              dry run; skip the umount(2) syscall\n -f, --force             force unmount (in case of an unreachable NFS system)\n" ++
-    " -i, --internal-only     don't call the umount.<type> helpers\n -n, --no-mtab           don't write to /etc/mtab\n -l, --lazy              detach the filesystem now, clean up things later\n -O, --test-opts <list>  limit the set of filesystems (use with -a)\n" ++
-    " -R, --recursive         recursively unmount a target with all its children\n -r, --read-only         in case unmounting fails, try to remount read-only\n -t, --types <list>      limit the set of filesystem types\n -v, --verbose           say what is being done\n -q, --quiet             suppress 'not mounted' error messages\n -N, --namespace <ns>    perform umount in another namespace\n\n -h, --help              display this help\n -V, --version           display version\n\nFor more details see umount(8).\n";
-
 pub fn umount(args: []const []const u8) u8 {
     const rc = umountMain(args);
     flushOut();
@@ -1418,7 +1394,7 @@ fn umountMain(args: []const []const u8) u8 {
             'v' => verbose = true,
             'q' => quiet = true,
             'h' => {
-                u.out(umount_usage);
+                u.out(u.helpText("umount"));
                 return 0;
             },
             'V' => {

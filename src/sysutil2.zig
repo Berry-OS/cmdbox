@@ -211,7 +211,7 @@ pub fn fstrim(args: []const []const u8) u8 {
     while (p.next() catch return 64) |it| {
         switch (it.key) {
             'h' => {
-                u.out("\nUsage:\n fstrim [options] <-A|-a|mount point>\n\nDiscard unused blocks on a mounted filesystem.\n\nOptions:\n -a, --all                trim mounted filesystems\n -A, --fstab              trim filesystems from /etc/fstab\n -I, --listed-in <list>   trim filesystems listed in specified files\n -o, --offset <num>       the offset in bytes to start discarding from\n -l, --length <num>       the number of bytes to discard\n -m, --minimum <num>      the minimum extent length to discard\n -t, --types <list>       limit the set of filesystem types\n -v, --verbose            print number of discarded bytes\n     --quiet-unsupported  suppress error messages if trim unsupported\n -n, --dry-run            does everything, but trim\n\n -h, --help          display this help\n -V, --version       display version\n\nArguments:\n Values for <num> may be followed by a suffix: KiB, MiB,\n GiB, TiB, PiB, EiB, ZiB, or YiB (where the \"iB\" is optional).\n\nFor more details see fstrim(8).\n");
+                u.out(u.helpText("fstrim"));
                 return 0;
             },
             'V' => {
@@ -427,7 +427,7 @@ pub fn eject(args: []const []const u8) u8 {
     while (p.next() catch return 1) |it| {
         switch (it.key) {
             'h' => {
-                u.out("\nUsage:\n eject [options] [<device>|<mountpoint>]\n\nEject removable media.\n\nOptions:\n -a, --auto <on|off>         turn auto-eject feature on or off\n -c, --changerslot <slot>    switch discs on a CD-ROM changer\n -d, --default               display default device\n -f, --floppy                eject floppy\n -F, --force                 don't care about device type\n -i, --manualeject <on|off>  toggle manual eject protection on/off\n -m, --no-unmount            do not unmount device even if it is mounted\n -M, --no-partitions-unmount do not unmount another partitions\n -n, --noop                  don't eject, just show device found\n -p, --proc                  use /proc/mounts instead of /etc/mtab\n -q, --tape                  eject tape\n -r, --cdrom                 eject CD-ROM\n -s, --scsi                  eject SCSI device\n -t, --trayclose             close tray\n -T, --traytoggle            toggle tray\n -v, --verbose               enable verbose output\n -x, --cdspeed <speed>       set CD-ROM max speed\n -X, --listspeed             list CD-ROM available speeds\n\n -h, --help                  display this help\n -V, --version               display version\n\nBy default tries -r, -s, -f, and -q in order until success.\n\nFor more details see eject(1).\n");
+                u.out(u.helpText("eject"));
                 return 0;
             },
             'V' => {
@@ -703,7 +703,7 @@ pub fn fsck(args: []const []const u8) u8 {
             continue;
         }
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
-            u.out("\nUsage:\n fsck [options] -- [fs-options] [<filesystem> ...]\n\nCheck and repair a Linux filesystem.\n\nOptions:\n -a         same as -p, do not use in new scripts\n -A         check all filesystems\n -C [<fd>]  display progress bars\n -l         lock the device to guarantee exclusive access\n -M         do not check mounted filesystems\n -N         do not execute, just show what would be done\n -P         check filesystems in parallel, including root\n -R         skip root filesystem; useful only with '-A'\n -r [<fd>]  report statistics for each device checked\n -s         serialize the checking operations\n -t <type>  specify filesystem types to be checked;\n            <type> is allowed to be a comma-separated list\n -T         do not show the title on startup\n -V         explain what is being done\n -?         display this help\n -V, --version  display version\n\nFor more details see fsck(8).\n");
+            u.out(u.helpText("fsck"));
             return 0;
         }
         if (std.mem.eql(u8, a, "--version")) {

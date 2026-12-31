@@ -13,6 +13,8 @@ const wcs = @cImport({
     @cInclude("wctype.h");
 });
 const color = @import("color.zig");
+const getopt = @import("getopt.zig");
+const linux = std.os.linux;
 const Options = struct {
     color_mode: color.Mode = .never,
     colored: bool = false,
@@ -42,7 +44,40 @@ const Options = struct {
     before: usize = 0,
     after: usize = 0,
     max: usize = std.math.maxInt(usize),
+    line_buffered: bool = false,
+    align_tab: bool = false,
+    skip_dirs: bool = false,
+    skip_devices: ?bool = null,
+    context: bool = false, // -A, -B or -C was given, if only with 0
+    group_separator: ?[]const u8 = "--",
+    names: []const Glob = &.{}, // --include and --exclude, in order
+    dirs: []const Glob = &.{}, // --exclude-dir
 };
+const Glob = struct {
+    text: [:0]const u8,
+    include: bool = false,
+    fn matches(self: Glob, name: []const u8) bool {
+        return fnm.fnmatch(self.text.ptr, u.zstr(name).ptr, 0) == 0;
+    }
+    /// A name on the command line: all of it, or what follows any of its slashes.
+    fn matchesOperand(self: Glob, name: []const u8) bool {
+        if (self.matches(name)) return true;
+        for (name, 0..) |ch, i| if (ch == '/' and i + 1 < name.len and name[i + 1] != '/' and self.matches(name[i + 1 ..])) return true;
+        return false;
+    }
+};
+const fnm = @cImport(@cInclude("fnmatch.h"));
+/// Do --include and --exclude leave this file out? The last one that matches decides.
+fn leftOut(globs: []const Glob, name: []const u8, operand: bool) bool {
+    var k = globs.len;
+    while (k > 0) {
+        k -= 1;
+        if (if (operand) globs[k].matchesOperand(name) else globs[k].matches(name)) return !globs[k].include;
+    }
+    return globs.len > 0 and globs[0].include;
+}
+var stdin_label: []const u8 = "(standard input)";
+
 const Pattern = struct { text: []const u8, regex: ?re.Regex = null, literal: bool = false, dfa: ?*dfa.Dfa = null, perl: ?*pcre.Regex = null };
 /// With several patterns: one pass over a line for all of them.
 const AnyOf = union(enum) {
@@ -52,6 +87,13 @@ const AnyOf = union(enum) {
 
     fn init(patterns: []const Pattern, opts: Options) AnyOf {
         if (opts.perl) return .none;
+        if (patterns.len == 1 and !opts.fixed) {
+            // "abc|xyz|qq": a line matches when one of the plain branches is in it
+            const branches = literalBranches(patterns[0].text, opts.extended, opts.insensitive) orelse return .none;
+            // with short strings the jumps are too small to beat the automaton
+            for (branches) |b| if (b.text.len < 5) return .none;
+            return if (Literals.init(branches, opts.insensitive)) |l| .{ .literals = l } else .none;
+        }
         if (patterns.len < 2) return .none;
         for (patterns) |p| {
             if (!opts.fixed and !p.literal) break;
@@ -62,8 +104,8 @@ const AnyOf = union(enum) {
         for (texts, patterns) |*t, p| t.* = p.text;
         return if (dfa.compileAny(texts, opts.extended, opts.insensitive)) |d| .{ .dfa = d } else .none;
     }
-    fn run(self: AnyOf, line: []const u8) dfa.Result {
-        return switch (self) {
+    fn run(self: *const AnyOf, line: []const u8) dfa.Result {
+        return switch (self.*) {
             .none => .unknown,
             .literals => |*l| if (l.in(line)) .yes else .no,
             .dfa => |d| d.run(line),
@@ -139,112 +181,218 @@ const Literals = struct {
     }
 };
 
+/// The branches of a pattern that is only plain strings joined by "|" ("\\|" in a BRE), or null.
+fn literalBranches(text: []const u8, ere: bool, insensitive: bool) ?[]const Pattern {
+    const meta = if (ere) "\\.[]*^$+?(){}|" else "\\.[]*^$";
+    var out = u.Vec(Pattern).init(u.alloc);
+    var start: usize = 0;
+    var i: usize = 0;
+    while (true) {
+        const end = i >= text.len;
+        const sep = if (end) 0 else if (ere) @as(usize, @intFromBool(text[i] == '|')) else if (text[i] == '\\' and i + 1 < text.len and text[i + 1] == '|') @as(usize, 2) else 0;
+        if (end or sep > 0) {
+            if (i == start) return null; // an empty branch matches every line
+            out.push(.{ .text = text[start..i], .literal = true });
+            if (end) break;
+            i += sep;
+            start = i;
+            continue;
+        }
+        const ch = text[i];
+        if (std.mem.indexOfScalar(u8, meta, ch) != null or insensitive and ch >= 0x80) return null;
+        i += 1;
+    }
+    if (out.items.len < 2) return null;
+    return out.items;
+}
+
 const Hit = struct { start: usize, end: usize };
 const same = u.same;
 fn addPatterns(patterns: *u.Vec(Pattern), text: []const u8) void {
     var parts = std.mem.splitScalar(u8, text, '\n');
     while (parts.next()) |p| patterns.push(.{ .text = p });
 }
+const EXCLUDE = 210;
+const long_options = [_]getopt.Opt{
+    .{ .name = "extended-regexp", .key = 'E' },     .{ .name = "fixed-strings", .key = 'F' },       .{ .name = "basic-regexp", .key = 'G' },
+    .{ .name = "perl-regexp", .key = 'P' },         .{ .name = "regexp", .key = 'e', .arg = .req }, .{ .name = "file", .key = 'f', .arg = .req },
+    .{ .name = "ignore-case", .key = 'i' },         .{ .key = 'y' },                                .{ .name = "no-ignore-case", .key = 211 },
+    .{ .name = "word-regexp", .key = 'w' },         .{ .name = "line-regexp", .key = 'x' },         .{ .name = "null-data", .key = 'z' },
+    .{ .name = "no-messages", .key = 's' },         .{ .name = "invert-match", .key = 'v' },        .{ .name = "version", .key = 'V' },
+    .{ .name = "help", .key = getopt.HELP },        .{ .name = "max-count", .key = 'm', .arg = .req }, .{ .name = "byte-offset", .key = 'b' },
+    .{ .name = "line-number", .key = 'n' },         .{ .name = "line-buffered", .key = 212 },       .{ .name = "with-filename", .key = 'H' },
+    .{ .name = "no-filename", .key = 'h' },         .{ .name = "label", .key = 213, .arg = .req },  .{ .name = "only-matching", .key = 'o' },
+    .{ .name = "quiet", .key = 'q' },               .{ .name = "silent", .key = 'q' },              .{ .name = "binary-files", .key = 214, .arg = .req },
+    .{ .name = "text", .key = 'a' },                .{ .key = 'I' },                                .{ .name = "directories", .key = 'd', .arg = .req },
+    .{ .name = "devices", .key = 'D', .arg = .req }, .{ .name = "recursive", .key = 'r' },          .{ .name = "dereference-recursive", .key = 'R' },
+    .{ .name = "include", .key = 215, .arg = .req }, .{ .name = "exclude", .key = EXCLUDE, .arg = .req }, .{ .name = "exclude-from", .key = 216, .arg = .req },
+    .{ .name = "exclude-dir", .key = 217, .arg = .req }, .{ .name = "files-without-match", .key = 'L' }, .{ .name = "files-with-matches", .key = 'l' },
+    .{ .name = "count", .key = 'c' },               .{ .name = "initial-tab", .key = 'T' },         .{ .name = "null", .key = 'Z' },
+    .{ .name = "before-context", .key = 'B', .arg = .req }, .{ .name = "after-context", .key = 'A', .arg = .req }, .{ .name = "context", .key = 'C', .arg = .req },
+    .{ .name = "group-separator", .key = 218, .arg = .req }, .{ .name = "no-group-separator", .key = 219 }, .{ .name = "color", .key = 220, .arg = .opt },
+    .{ .name = "colour", .key = 220, .arg = .opt }, .{ .name = "binary", .key = 'U' },              .{ .name = "unix-byte-offsets", .key = 'u' },
+    .{ .key = '0' },                                .{ .key = '1' },                                .{ .key = '2' },
+    .{ .key = '3' },                                .{ .key = '4' },                                .{ .key = '5' },
+    .{ .key = '6' },                                .{ .key = '7' },                                .{ .key = '8' },
+    .{ .key = '9' },
+};
+const usage_line = "Usage: grep [OPTION]... PATTERNS [FILE]...\n";
+fn usage() u8 {
+    u.err(usage_line ++ "Try 'grep --help' for more information.\n");
+    return 2;
+}
+fn wrong(value: []const u8, comptime what: []const u8) u8 {
+    if (value.len > 0) u.errf("grep: {s}: " ++ what ++ "\n", .{value}) else u.err("grep: " ++ what ++ "\n");
+    return 2;
+}
+fn number(text: []const u8) ?usize {
+    if (text.len == 0) return null;
+    for (text) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return std.fmt.parseInt(usize, text, 10) catch std.math.maxInt(usize);
+}
+pub fn egrep(args: []const []const u8) u8 {
+    return runAs(args, .{ .extended = true });
+}
+pub fn fgrep(args: []const []const u8) u8 {
+    return runAs(args, .{ .fixed = true });
+}
 pub fn run(args: []const []const u8) u8 {
-    var opts = Options{};
+    return runAs(args, .{});
+}
+fn runAs(args: []const []const u8, defaults: Options) u8 {
+    var opts = defaults;
     var patterns = u.Vec(Pattern).init(u.alloc);
-    var files = u.Vec([]const u8).init(u.alloc);
+    var names = u.Vec(Glob).init(u.alloc);
+    var dirs = u.Vec(Glob).init(u.alloc);
     var explicit = false;
-    var options = true;
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (options and same(arg, "--")) {
-            options = false;
-            continue;
+    var matcher: ?u8 = if (defaults.extended) 'E' else if (defaults.fixed) 'F' else null;
+    var context: ?usize = null; // -C and -NUM: for what -A and -B leave open
+    var before: ?usize = null;
+    var after: ?usize = null;
+    var digits_from: usize = std.math.maxInt(usize); // the argument the digits of -NUM are from
+    var parser = getopt.Parser.init("grep", args, &long_options);
+    parser.no_hint = true;
+    while (true) {
+        const at = parser.i;
+        const it = (parser.next() catch return usage()) orelse break;
+        const value = it.val orelse "";
+        switch (it.key) {
+            '0'...'9' => {
+                const old = if (digits_from == at) context.? else 0;
+                context = old *| 10 +| (it.key - '0');
+                digits_from = at;
+            },
+            'E', 'G', 'F', 'P' => |kind| {
+                if (matcher) |m| if (m != kind) return wrong("", "conflicting matchers specified");
+                matcher = kind;
+                opts.extended = kind == 'E';
+                opts.fixed = kind == 'F';
+                opts.perl = kind == 'P';
+            },
+            'i', 'y' => opts.insensitive = true,
+            211 => opts.insensitive = false,
+            'v' => opts.invert = true,
+            'n' => opts.number = true,
+            'b' => opts.bytes = true,
+            'c' => opts.count = true,
+            'q' => opts.quiet = true,
+            'o' => opts.only = true,
+            'l' => {
+                opts.list = true;
+                opts.list_without = false;
+            },
+            'L' => {
+                opts.list_without = true;
+                opts.list = false;
+            },
+            's' => opts.silent = true,
+            'w' => opts.word = true,
+            'x' => opts.whole = true,
+            'r' => {
+                opts.recursive = true;
+                opts.follow = false;
+            },
+            'R' => {
+                opts.recursive = true;
+                opts.follow = true;
+            },
+            'a' => opts.text = true,
+            'I' => opts.ignore_binary = true,
+            'h' => {
+                opts.no_filename = true;
+                opts.filename = false;
+            },
+            'H' => {
+                opts.filename = true;
+                opts.no_filename = false;
+            },
+            'z' => opts.delimiter = 0,
+            'Z' => opts.null_filename = true,
+            'T' => opts.align_tab = true,
+            'U', 'u' => {},
+            'e' => {
+                addPatterns(&patterns, value);
+                explicit = true;
+            },
+            'f' => {
+                if (!patternFile(&patterns, value)) return 2;
+                explicit = true;
+            },
+            'm' => opts.max = if (value.len > 1 and value[0] == '-' and number(value[1..]) != null) std.math.maxInt(usize) else number(value) orelse return wrong("", "invalid max count"),
+            'A' => after = number(value) orelse return wrong(value, "invalid context length argument"),
+            'B' => before = number(value) orelse return wrong(value, "invalid context length argument"),
+            'C' => context = number(value) orelse return wrong(value, "invalid context length argument"),
+            212 => opts.line_buffered = true,
+            213 => stdin_label = value,
+            214 => {
+                opts.text = same(value, "text");
+                opts.ignore_binary = same(value, "without-match");
+                if (!opts.text and !opts.ignore_binary and !same(value, "binary")) return wrong(value, "unknown binary-files type");
+            },
+            'd' => {
+                opts.recursive = same(value, "recurse");
+                opts.skip_dirs = same(value, "skip");
+                if (!opts.recursive and !opts.skip_dirs and !same(value, "read")) {
+                    u.errf("grep: invalid argument '{s}' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\n", .{value});
+                    return usage();
+                }
+            },
+            'D' => {
+                opts.skip_devices = same(value, "skip");
+                if (!opts.skip_devices.? and !same(value, "read")) return wrong("", "unknown devices method");
+            },
+            215, EXCLUDE => names.push(.{ .text = u.zstr(value), .include = it.key == 215 }),
+            216 => {
+                const data = input.read(value, false) orelse return 2;
+                for (input.records(data, '\n').items) |line| if (line.text.len > 0) names.push(.{ .text = u.zstr(line.text) });
+            },
+            217 => {
+                const end = std.mem.trimEnd(u8, value, "/");
+                dirs.push(.{ .text = u.zstr(if (end.len > 0) end else value) });
+            },
+            218 => opts.group_separator = value,
+            219 => opts.group_separator = null,
+            220 => opts.color_mode = if (it.val) |v| color.parse(v) orelse return usage() else .auto,
+            'V' => {
+                u.out("grep (cmdbox, compatible with GNU grep) 3.12\n");
+                return 0;
+            },
+            getopt.HELP => {
+                u.out(usage_line);
+                u.out(u.helpText("grep"));
+                return 0;
+            },
+            else => return usage(),
         }
-        if (options and std.mem.startsWith(u8, arg, "--")) {
-            if (same(arg, "--color") or same(arg, "--colour")) opts.color_mode = .auto else if (std.mem.startsWith(u8, arg, "--color=") or std.mem.startsWith(u8, arg, "--colour=")) opts.color_mode = color.parse(arg[(std.mem.indexOfScalar(u8, arg, '=').? + 1)..]) orelse return bad(arg) else if (same(arg, "--extended-regexp")) opts.extended = true else if (same(arg, "--basic-regexp")) opts.extended = false else if (same(arg, "--perl-regexp")) opts.perl = true else if (same(arg, "--fixed-strings")) opts.fixed = true else if (same(arg, "--ignore-case")) opts.insensitive = true else if (same(arg, "--invert-match")) opts.invert = true else if (same(arg, "--line-number")) opts.number = true else if (same(arg, "--count")) opts.count = true else if (same(arg, "--quiet") or same(arg, "--silent")) opts.quiet = true else if (same(arg, "--only-matching")) opts.only = true else if (same(arg, "--word-regexp")) opts.word = true else if (same(arg, "--line-regexp")) opts.whole = true else if (same(arg, "--recursive")) opts.recursive = true else if (same(arg, "--no-filename")) opts.no_filename = true else if (same(arg, "--with-filename")) opts.filename = true else if (same(arg, "--files-with-matches")) opts.list = true else if (same(arg, "--files-without-match")) opts.list_without = true else if (same(arg, "--text")) opts.text = true else if (same(arg, "--no-messages")) opts.silent = true else if (same(arg, "--null-data")) opts.delimiter = 0 else {
-                const eq = std.mem.indexOfScalar(u8, arg, '=');
-                const name = arg[0 .. eq orelse arg.len];
-                const value = if (eq) |at| arg[at + 1 ..] else blk: {
-                    i += 1;
-                    if (i >= args.len) return bad(arg);
-                    break :blk args[i];
-                };
-                if (same(name, "--regexp")) {
-                    addPatterns(&patterns, value);
-                    explicit = true;
-                } else if (same(name, "--file")) {
-                    if (!patternFile(&patterns, value)) return 2;
-                    explicit = true;
-                } else if (same(name, "--max-count")) opts.max = std.fmt.parseInt(usize, value, 10) catch return bad(arg) else if (same(name, "--after-context")) opts.after = std.fmt.parseInt(usize, value, 10) catch return bad(arg) else if (same(name, "--before-context")) opts.before = std.fmt.parseInt(usize, value, 10) catch return bad(arg) else if (same(name, "--context")) {
-                    opts.after = std.fmt.parseInt(usize, value, 10) catch return bad(arg);
-                    opts.before = opts.after;
-                } else return bad(arg);
-            }
-            continue;
-        }
-        if (options and arg.len > 1 and arg[0] == '-') {
-            var k: usize = 1;
-            while (k < arg.len) : (k += 1) switch (arg[k]) {
-                'E' => opts.extended = true,
-                'G' => opts.extended = false,
-                'P' => opts.perl = true,
-                'F' => opts.fixed = true,
-                'i', 'y' => opts.insensitive = true,
-                'v' => opts.invert = true,
-                'n' => opts.number = true,
-                'b' => opts.bytes = true,
-                'c' => opts.count = true,
-                'q' => opts.quiet = true,
-                'o' => opts.only = true,
-                'l' => opts.list = true,
-                'L' => opts.list_without = true,
-                's' => opts.silent = true,
-                'w' => opts.word = true,
-                'x' => opts.whole = true,
-                'r' => opts.recursive = true,
-                'R' => {
-                    opts.recursive = true;
-                    opts.follow = true;
-                },
-                'a' => opts.text = true,
-                'I' => opts.ignore_binary = true,
-                'h' => opts.no_filename = true,
-                'H' => opts.filename = true,
-                'z' => opts.delimiter = 0,
-                'Z' => opts.null_filename = true,
-                'e', 'f', 'm', 'A', 'B', 'C' => |flag| {
-                    const value = if (k + 1 < arg.len) arg[k + 1 ..] else blk: {
-                        i += 1;
-                        if (i >= args.len) return bad(arg);
-                        break :blk args[i];
-                    };
-                    if (flag == 'e') {
-                        addPatterns(&patterns, value);
-                        explicit = true;
-                    } else if (flag == 'f') {
-                        if (!patternFile(&patterns, value)) return 2;
-                        explicit = true;
-                    } else {
-                        const n = std.fmt.parseInt(usize, value, 10) catch return bad(arg);
-                        switch (flag) {
-                            'm' => opts.max = n,
-                            'A' => opts.after = n,
-                            'B' => opts.before = n,
-                            'C' => {
-                                opts.before = n;
-                                opts.after = n;
-                            },
-                            else => unreachable,
-                        }
-                    }
-                    break;
-                },
-                else => return bad(arg),
-            };
-            continue;
-        }
-        files.push(arg);
     }
+    var files = parser.operands;
+    opts.after = after orelse context orelse 0;
+    opts.before = before orelse context orelse 0;
+    opts.context = after != null or before != null or context != null;
+    opts.names = names.items;
+    opts.dirs = dirs.items;
     if (!explicit) {
-        if (files.items.len == 0) return bad("missing pattern");
+        if (files.items.len == 0) return usage();
         addPatterns(&patterns, files.items[0]);
         files.items = files.items[1..];
     }
@@ -282,21 +430,25 @@ pub fn run(args: []const []const u8) u8 {
         const p = patterns.items[0];
         if (opts.fixed or p.literal) break :blk if (p.text.len > 0) p.text else null;
         if (p.perl) |x| break :blk if (x.lit.len > 0) x.lit else null;
-        if (opts.insensitive) break :blk null;
-        break :blk requiredLiteral(p.text, opts.extended);
+        const lit = requiredLiteral(p.text, opts.extended) orelse break :blk null;
+        // the reader folds ASCII only
+        if (opts.insensitive) for (lit) |ch| if (ch >= 0x80) break :blk null;
+        break :blk lit;
     };
     const any_of = AnyOf.init(patterns.items, opts);
-    if (files.items.len == 0) files.push(if (opts.recursive) "." else "-");
+    const implied = files.items.len == 0;
+    if (implied) files.push(if (opts.recursive) "." else "-");
     gnu_ow_quirk = u.getEnv("CMDBOX_GREP_CORRECT") == null;
     opts.colored = color.grepEnabled(opts.color_mode);
-    var expanded = u.Vec([]const u8).init(u.alloc);
+    var expanded = u.Vec(Source).init(u.alloc);
     var failed = false;
     var ancestors = u.Vec(u.Stat).init(u.alloc);
-    for (files.items) |name| expand(name, opts, &expanded, &failed, true, &ancestors);
-    const show_name = !opts.no_filename and (opts.filename or files.items.len > 1 or opts.recursive);
+    for (files.items) |name| expand(name, opts, &expanded, &failed, if (implied) .implied else .operand, &ancestors);
     var any = false;
     var group_printed = false;
-    for (expanded.items) |name| {
+    for (expanded.items) |source| {
+        const name = source.name;
+        const show_name = !opts.no_filename and (opts.filename or files.items.len > 1 or source.found);
         var rd = input.Reader.open(name, opts.silent, opts.delimiter) orelse {
             failed = true;
             continue;
@@ -346,6 +498,7 @@ pub fn run(args: []const []const u8) u8 {
                 }
                 continue;
             }
+            defer if (opts.line_buffered) u.flush();
             if (hit) {
                 if (opts.only) {
                     if (opts.invert) continue;
@@ -363,9 +516,9 @@ pub fn run(args: []const []const u8) u8 {
                     }
                 } else {
                     const start = @max(printed_until, index -| opts.before);
-                    if (group_printed and (!file_printed or start > printed_until) and (opts.before > 0 or opts.after > 0)) {
+                    if (group_printed and (!file_printed or start > printed_until) and opts.context and opts.group_separator != null) {
                         const active = opts.colored and color.grepStart("se", "36");
-                        u.out("--");
+                        u.out(opts.group_separator.?);
                         if (active) color.grepEnd();
                         u.out("\n");
                     }
@@ -537,21 +690,28 @@ fn requiredLiteral(pat: []const u8, ere: bool) ?[]const u8 {
     if (best.len == 0) return null;
     return u.alloc.dupe(u8, best) catch null;
 }
-fn bad(arg: []const u8) u8 {
-    u.errf("grep: invalid argument: {s}\n", .{arg});
-    return 2;
-}
 fn patternFile(patterns: *u.Vec(Pattern), name: []const u8) bool {
     const data = input.read(name, false) orelse return false;
     const lines = input.records(data, '\n');
     for (lines.items) |line| patterns.push(.{ .text = line.text });
     return true;
 }
-fn expand(name: []const u8, opts: Options, files: *u.Vec([]const u8), failed: *bool, command_line: bool, ancestors: *u.Vec(u.Stat)) void {
-    if (!command_line and !opts.follow) {
-        const st = u.stat(name, false) orelse return;
-        if (st.mode & std.os.linux.S.IFMT == std.os.linux.S.IFLNK) return;
-    }
+const Source = struct { name: []const u8, found: bool }; // found in a directory, not named
+const From = enum { operand, implied, directory };
+fn expand(name: []const u8, opts: Options, files: *u.Vec(Source), failed: *bool, from: From, ancestors: *u.Vec(u.Stat)) void {
+    const command_line = from != .directory;
+    const base = if (command_line) name else u.basename(name);
+    if (!same(name, "-") or !command_line) if (u.stat(name, command_line or opts.follow)) |st| {
+        const kind = st.mode & linux.S.IFMT;
+        if (kind == linux.S.IFDIR) {
+            if (opts.skip_dirs) return;
+            if (opts.recursive and from != .implied) for (opts.dirs) |g| if (if (command_line) g.matchesOperand(std.mem.trimEnd(u8, name, "/")) else g.matches(base)) return;
+        } else {
+            if (kind == linux.S.IFLNK) return; // only met below a directory
+            if (kind != linux.S.IFREG and (opts.skip_devices orelse !command_line)) return;
+            if (leftOut(opts.names, base, command_line)) return;
+        }
+    } else if (!command_line and leftOut(opts.names, base, false)) return;
     if (opts.recursive and !same(name, "-") and u.isDir(name)) {
         if (!command_line and !opts.follow) {
             const st = u.stat(name, false) orelse return;
@@ -559,8 +719,7 @@ fn expand(name: []const u8, opts: Options, files: *u.Vec([]const u8), failed: *b
         }
         const directory = u.stat(name, true) orelse return;
         for (ancestors.items) |ancestor| if (ancestor.dev == directory.dev and ancestor.ino == directory.ino) {
-            failed.* = true;
-            if (!opts.silent) u.errf("grep: {s}: recursive directory loop\n", .{name});
+            if (!opts.silent) u.errf("grep: {s}: warning: recursive directory loop\n", .{name});
             return;
         };
         ancestors.push(directory);
@@ -571,10 +730,10 @@ fn expand(name: []const u8, opts: Options, files: *u.Vec([]const u8), failed: *b
             return;
         }
         for (entries.items) |entry| {
-            const child = u.allocPrint(u.alloc, "{s}/{s}", .{ name, entry.name }) catch return;
-            expand(child, opts, files, failed, false, ancestors);
+            const child = (if (from == .implied) u.alloc.dupe(u8, entry.name) else u.allocPrint(u.alloc, "{s}{s}{s}", .{ name, if (std.mem.endsWith(u8, name, "/")) "" else "/", entry.name })) catch return;
+            expand(child, opts, files, failed, .directory, ancestors);
         }
-    } else files.push(name);
+    } else files.push(.{ .name = name, .found = !command_line });
 }
 fn word(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
@@ -707,7 +866,7 @@ fn boundaryOk(line: []const u8, hit: Hit, opts: Options) bool {
     return (!opts.whole or hit.start == 0 and hit.end == line.len) and (!opts.word or (hit.start == 0 or !wordBefore(line, hit.start)) and (hit.end == line.len or !wordAt(line, hit.end)));
 }
 fn displayName(name: []const u8) []const u8 {
-    return if (same(name, "-")) "(standard input)" else name;
+    return if (same(name, "-")) stdin_label else name;
 }
 fn delimiter(opts: Options) void {
     const d = [_]u8{opts.delimiter};
@@ -726,22 +885,23 @@ fn filenamePrefix(name: []const u8, separator: u8, opts: Options) void {
     coloredText(displayName(name), "fn", "35", opts);
     if (opts.null_filename) u.out(&.{0}) else coloredText(&.{separator}, "se", "36", opts);
 }
-fn prefix(name: []const u8, number: usize, offset: u64, sep: u8, show_name: bool, opts: Options) void {
+fn prefix(name: []const u8, line_number: usize, offset: u64, sep: u8, show_name: bool, opts: Options) void {
     if (show_name) filenamePrefix(name, sep, opts);
     var buffer: [32]u8 = undefined;
     if (opts.number) {
-        const text = u.bufPrint(&buffer, "{d}", .{number}) catch return;
+        const text = (if (opts.align_tab) u.bufPrint(&buffer, "{d:>2}", .{line_number}) else u.bufPrint(&buffer, "{d}", .{line_number})) catch return;
         coloredText(text, "ln", "32", opts);
         coloredText(&.{sep}, "se", "36", opts);
     }
     if (opts.bytes) {
-        const text = u.bufPrint(&buffer, "{d}", .{offset}) catch return;
+        const text = (if (opts.align_tab) u.bufPrint(&buffer, "{d:>2}", .{offset}) else u.bufPrint(&buffer, "{d}", .{offset})) catch return;
         coloredText(text, "bn", "32", opts);
         coloredText(&.{sep}, "se", "36", opts);
     }
+    if (opts.align_tab and (show_name or opts.number or opts.bytes)) u.out("\t");
 }
-fn emit(name: []const u8, record: input.Record, number: usize, sep: u8, show_name: bool, opts: Options, patterns: []const Pattern) void {
-    prefix(name, number, record.offset, sep, show_name, opts);
+fn emit(name: []const u8, record: input.Record, line_number: usize, sep: u8, show_name: bool, opts: Options, patterns: []const Pattern) void {
+    prefix(name, line_number, record.offset, sep, show_name, opts);
     if (!opts.colored) {
         u.out(record.text);
         delimiter(opts);

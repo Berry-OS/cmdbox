@@ -1,0 +1,1282 @@
+{
+"~grep -r foo t": [
+0,
+"\nt/a b/d.txt:foo d\nt/a.c:foo\nt/a.c:foo bar\nt/a.h:foo\nt/hard:foo\nt/hard:foo bar\nt/sub/.git/c.c:foo\nt/sub/b.c:foo\nt/sub/b.c:foo",
+true
+],
+"~grep -r foo": [
+0,
+"\nt/a b/d.txt:foo d\nt/a.c:foo\nt/a.c:foo bar\nt/a.h:foo\nt/hard:foo\nt/hard:foo bar\nt/sub/.git/c.c:foo\nt/sub/b.c:foo\nt/sub/b.c:foo",
+true
+],
+"~grep -rn --include='*.c' foo t": [
+0,
+"\nt/a.c:1:foo\nt/a.c:3:foo bar\nt/sub/.git/c.c:1:foo\nt/sub/b.c:2:foo\nt/sub/b.c:6:foo",
+false
+],
+"~grep -r --include='*.c' --include='*.h' foo t": [
+0,
+"\nt/a.c:foo\nt/a.c:foo bar\nt/a.h:foo\nt/sub/.git/c.c:foo\nt/sub/b.c:foo\nt/sub/b.c:foo",
+false
+],
+"~grep -r --exclude='*.c' foo t": [
+0,
+"\nt/a b/d.txt:foo d\nt/a.h:foo\nt/hard:foo\nt/hard:foo bar",
+true
+],
+"~grep -r --exclude='*.c' --include='a.c' foo t": [
+0,
+"\nt/a b/d.txt:foo d\nt/a.c:foo\nt/a.c:foo bar\nt/a.h:foo\nt/hard:foo\nt/hard:foo bar",
+true
+],
+"~grep -r --include='a.c' --exclude='*.c' foo t": [
+1,
+"",
+false
+],
+"~grep -r --exclude-dir=.git foo t": [
+0,
+"\nt/a b/d.txt:foo d\nt/a.c:foo\nt/a.c:foo bar\nt/a.h:foo\nt/hard:foo\nt/hard:foo bar\nt/sub/b.c:foo\nt/sub/b.c:foo",
+true
+],
+"~grep -r --exclude-dir=.git/ --exclude-dir='a b' foo t": [
+0,
+"\nt/a.c:foo\nt/a.c:foo bar\nt/a.h:foo\nt/hard:foo\nt/hard:foo bar\nt/sub/b.c:foo\nt/sub/b.c:foo",
+true
+],
+"~grep -r --exclude-dir=t foo t": [
+1,
+"",
+false
+],
+"~grep -r --exclude-dir=sub foo t/sub t": [
+0,
+"\nt/a b/d.txt:foo d\nt/a.c:foo\nt/a.c:foo bar\nt/a.h:foo\nt/hard:foo\nt/hard:foo bar",
+true
+],
+"~grep -r --exclude-from=pat foo t": [
+0,
+"\nt/a.c:foo\nt/a.c:foo bar\nt/hard:foo\nt/hard:foo bar\nt/sub/.git/c.c:foo\nt/sub/b.c:foo\nt/sub/b.c:foo",
+true
+],
+"~grep -R --include=link foo t/a.c t/sub 2>/dev/null": [
+0,
+"\nt/sub/link:foo\nt/sub/link:foo bar",
+false
+],
+"grep foo --exclude='*.h' t/a.c t/a.h": [
+0,
+"t/a.c:foo\nt/a.c:foo bar\n",
+false
+],
+"grep foo --exclude='t/*' t/a.c t/a.h": [
+1,
+"",
+false
+],
+"grep foo --include='*.h' t/a.c t/a.h": [
+0,
+"t/a.h:foo\n",
+false
+],
+"grep -r foo t/a.c": [
+0,
+"foo\nfoo bar\n",
+false
+],
+"grep -r foo t/a.c t/a.h": [
+0,
+"t/a.c:foo\nt/a.c:foo bar\nt/a.h:foo\n",
+false
+],
+"grep -d skip foo t t/a.c": [
+0,
+"t/a.c:foo\nt/a.c:foo bar\n",
+false
+],
+"grep -d recurse foo t/empty": [
+1,
+"",
+false
+],
+"grep -D skip foo t/fifo t/a.c": [
+0,
+"t/a.c:foo\nt/a.c:foo bar\n",
+false
+],
+"grep -s foo t/missing t/a.c": [
+2,
+"t/a.c:foo\nt/a.c:foo bar\n",
+false
+],
+"grep --label=NAME -H foo < t/a.c": [
+0,
+"NAME:foo\nNAME:foo bar\n",
+false
+],
+"grep --label NAME -c foo - t/a.h < t/a.c": [
+0,
+"NAME:2\nt/a.h:1\n",
+false
+],
+"grep -l --label=NAME foo < t/a.c": [
+0,
+"NAME\n",
+false
+],
+"grep --null -l foo t/a.c t/a.h": [
+0,
+"t/a.c\u0000t/a.h\u0000",
+false
+],
+"grep -Z foo t/a.c t/a.h": [
+0,
+"t/a.c\u0000foo\nt/a.c\u0000foo bar\nt/a.h\u0000foo\n",
+false
+],
+"grep --line-buffered foo t/a.c": [
+0,
+"foo\nfoo bar\n",
+false
+],
+"grep --byte-offset foo t/a.c": [
+0,
+"0:foo\n8:foo bar\n",
+false
+],
+"grep -i --no-ignore-case FOO t/a.c": [
+1,
+"",
+false
+],
+"grep --no-ignore-case -i FOO t/a.c": [
+0,
+"foo\nfoo bar\n",
+false
+],
+"grep --binary-files=text foo t/bin": [
+0,
+"foo\u0000bar\n",
+false
+],
+"grep --binary-files=without-match foo t/bin": [
+1,
+"",
+false
+],
+"grep -c --binary-files=binary foo t/bin": [
+0,
+"1\n",
+false
+],
+"grep -U foo t/a.c": [
+0,
+"foo\nfoo bar\n",
+false
+],
+"grep -T x one": [
+0,
+"a x\nc x\ng x\n",
+false
+],
+"grep -Tn x one": [
+0,
+" 1:\ta x\n 3:\tc x\n 7:\tg x\n",
+false
+],
+"grep -THn x one": [
+0,
+"one: 1:\ta x\none: 3:\tc x\none: 7:\tg x\n",
+false
+],
+"grep -TH x one": [
+0,
+"one:\ta x\none:\tc x\none:\tg x\n",
+false
+],
+"grep -Tb x one": [
+0,
+" 0:\ta x\n 6:\tc x\n16:\tg x\n",
+false
+],
+"grep -Tc x one one": [
+0,
+"one:3\none:3\n",
+false
+],
+"grep -Tn -C1 x one": [
+0,
+" 1:\ta x\n 2-\tb\n 3:\tc x\n 4-\td\n--\n 6-\tf\n 7:\tg x\n",
+false
+],
+"grep -1 x one": [
+0,
+"a x\nb\nc x\nd\n--\nf\ng x\n",
+false
+],
+"grep -n1 x one": [
+0,
+"1:a x\n2-b\n3:c x\n4-d\n--\n6-f\n7:g x\n",
+false
+],
+"grep -01 x one": [
+0,
+"a x\nb\nc x\nd\n--\nf\ng x\n",
+false
+],
+"grep -1 -A0 x one": [
+0,
+"a x\nb\nc x\n--\nf\ng x\n",
+false
+],
+"grep -A0 x one": [
+0,
+"a x\n--\nc x\n--\ng x\n",
+false
+],
+"grep -B1 -A1 x one": [
+0,
+"a x\nb\nc x\nd\n--\nf\ng x\n",
+false
+],
+"grep --context=1 x one": [
+0,
+"a x\nb\nc x\nd\n--\nf\ng x\n",
+false
+],
+"grep --group-separator=XX -A0 x one": [
+0,
+"a x\nXX\nc x\nXX\ng x\n",
+false
+],
+"grep --no-group-separator -A1 x one": [
+0,
+"a x\nb\nc x\nd\ng x\n",
+false
+],
+"grep --after-context 1 -m1 x one": [
+0,
+"a x\nb\n",
+false
+],
+"grep -m0 x one": [
+1,
+"",
+false
+],
+"grep -m-1 -c x one": [
+0,
+"3\n",
+false
+],
+"grep --max=2 x one": [
+0,
+"a x\nc x\n",
+false
+],
+"grep --count x one": [
+0,
+"3\n",
+false
+],
+"grep --colou=always x one": [
+0,
+"a \u001b[01;31m\u001b[Kx\u001b[m\u001b[K\nc \u001b[01;31m\u001b[Kx\u001b[m\u001b[K\ng \u001b[01;31m\u001b[Kx\u001b[m\u001b[K\n",
+false
+],
+"grep --color=always -Tn x one": [
+0,
+"\u001b[32m\u001b[K 1\u001b[m\u001b[K\u001b[36m\u001b[K:\u001b[m\u001b[K\ta \u001b[01;31m\u001b[Kx\u001b[m\u001b[K\n\u001b[32m\u001b[K 3\u001b[m\u001b[K\u001b[36m\u001b[K:\u001b[m\u001b[K\tc \u001b[01;31m\u001b[Kx\u001b[m\u001b[K\n\u001b[32m\u001b[K 7\u001b[m\u001b[K\u001b[36m\u001b[K:\u001b[m\u001b[K\tg \u001b[01;31m\u001b[Kx\u001b[m\u001b[K\n",
+false
+],
+"grep -F -e x -e c one": [
+0,
+"a x\nc x\ng x\n",
+false
+],
+"grep -e x -f /dev/null one": [
+0,
+"a x\nc x\ng x\n",
+false
+],
+"grep --files-with one one": [
+2,
+"",
+true
+],
+"grep -L x one t/a.c": [
+0,
+"t/a.c\n",
+false
+],
+"grep -lL x one t/a.c": [
+0,
+"t/a.c\n",
+false
+],
+"grep -hH x one": [
+0,
+"one:a x\none:c x\none:g x\n",
+false
+],
+"grep -Hh x one": [
+0,
+"a x\nc x\ng x\n",
+false
+],
+"grep -EF 'a|x' one": [
+2,
+"",
+true
+],
+"grep -FE 'a|x' one": [
+2,
+"",
+true
+],
+"grep x -- one": [
+0,
+"a x\nc x\ng x\n",
+false
+],
+"grep -- -x one": [
+1,
+"",
+false
+],
+"egrep 'a|c' one 2>/dev/null": [
+0,
+"a x\nc x\n",
+false
+],
+"fgrep 'a|c' one 2>/dev/null": [
+1,
+"",
+false
+],
+"egrep -o '[a-c]' one 2>/dev/null": [
+0,
+"a\nb\nc\n",
+false
+],
+"grep --version | grep -q GNU": [
+0,
+"",
+false
+],
+"!grep": [
+2,
+"",
+true
+],
+"!grep -A y x one": [
+2,
+"",
+true
+],
+"!grep --nosuch x one": [
+2,
+"",
+true
+],
+"!grep -m y x one": [
+2,
+"",
+true
+],
+"!grep --binary-files=no x one": [
+2,
+"",
+true
+],
+"~find t": [
+0,
+"\nt\nt/a b\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty\nt/fifo\nt/hard\nt/none\nt/sub\nt/sub/.git\nt/sub/.git/c.c\nt/sub/b.c\nt/sub/link\nt/sub/up",
+false
+],
+"~find t -name '*.c' -o -name '*.h'": [
+0,
+"\nt/a.c\nt/a.h\nt/sub/.git/c.c\nt/sub/b.c",
+false
+],
+"~find t -type f -and -name '*.c'": [
+0,
+"\nt/a.c\nt/sub/.git/c.c\nt/sub/b.c",
+false
+],
+"~find t -type f -a -not -name '*.c'": [
+0,
+"\nt/a b/d.txt\nt/a.h\nt/bin\nt/hard\nt/none",
+false
+],
+"~find t -newermt '2022-01-01' -type f": [
+0,
+"\nt/a.c\nt/bin\nt/hard\nt/none\nt/sub/.git/c.c\nt/sub/b.c",
+false
+],
+"~find t -newermt '2020-09-13 12:26:39' ! -newermt '2023-11-14' -type f": [
+0,
+"\nt/a.h\nt/sub/b.c",
+false
+],
+"~find t -newer t/sub/b.c -type f": [
+0,
+"\nt/a.c\nt/bin\nt/hard\nt/none\nt/sub/.git/c.c",
+false
+],
+"~find t -newermm t/sub/b.c -type f": [
+0,
+"\nt/a.c\nt/bin\nt/hard\nt/none\nt/sub/.git/c.c",
+false
+],
+"~find t -anewer t/a.h -type f": [
+0,
+"\nt/a.c\nt/bin\nt/hard\nt/none\nt/sub/.git/c.c\nt/sub/b.c",
+false
+],
+"~find t -samefile t/a.c": [
+0,
+"\nt/a.c\nt/hard",
+false
+],
+"~find t -lname '*a.c'": [
+0,
+"\nt/sub/link",
+false
+],
+"~find t -ilname 'NOW*'": [
+0,
+"\nt/dead",
+false
+],
+"~find t -iwholename '*/SUB/*'": [
+0,
+"\nt/sub/.git\nt/sub/.git/c.c\nt/sub/b.c\nt/sub/link\nt/sub/up",
+false
+],
+"~find t -regex '.*\\.\\(c\\|h\\)'": [
+0,
+"\nt/a.c\nt/a.h\nt/sub/.git/c.c\nt/sub/b.c",
+false
+],
+"~find t -regex '.*\\.(c|h)'": [
+0,
+"",
+false
+],
+"~find t -regex '.*/[a-b]+\\.c'": [
+0,
+"\nt/a.c\nt/sub/b.c",
+false
+],
+"~find t -iregex '.*/B?\\.C'": [
+0,
+"\nt/sub/b.c",
+false
+],
+"~find t -regextype posix-extended -regex '.*\\.(c|h)'": [
+0,
+"\nt/a.c\nt/a.h\nt/sub/.git/c.c\nt/sub/b.c",
+false
+],
+"~find t -regextype posix-egrep -regex '.*/a\\.[ch]{1}'": [
+0,
+"\nt/a.c\nt/a.h",
+false
+],
+"~find t -regextype sed -regex '.*\\.\\(c\\|h\\)'": [
+0,
+"\nt/a.c\nt/a.h\nt/sub/.git/c.c\nt/sub/b.c",
+false
+],
+"~find t -regextype posix-basic -regex '.*/a\\.[ch]'": [
+0,
+"\nt/a.c\nt/a.h",
+false
+],
+"~find t -daystart -mtime +100 -type f": [
+0,
+"\nt/a b/d.txt\nt/a.c\nt/a.h\nt/hard\nt/sub/b.c",
+false
+],
+"~find t -daystart -mtime 0 -type d": [
+0,
+"\nt\nt/a b\nt/empty\nt/sub\nt/sub/.git",
+false
+],
+"~find t -daystart -mtime -1 -type d": [
+0,
+"\nt\nt/a b\nt/empty\nt/sub\nt/sub/.git",
+false
+],
+"~find t -mtime -1 -type d": [
+0,
+"\nt\nt/a b\nt/empty\nt/sub\nt/sub/.git",
+false
+],
+"~find t -nouser": [
+0,
+"",
+false
+],
+"~find t -fstype proc": [
+0,
+"",
+false
+],
+"~find /proc/self/fdinfo -maxdepth 0 -fstype proc": [
+0,
+"\n/proc/self/fdinfo",
+false
+],
+"~find t -xdev -type d": [
+0,
+"\nt\nt/a b\nt/empty\nt/sub\nt/sub/.git",
+false
+],
+"~find t -warn -type d": [
+0,
+"\nt\nt/a b\nt/empty\nt/sub\nt/sub/.git",
+false
+],
+"~find t -nowarn -type d": [
+0,
+"\nt\nt/a b\nt/empty\nt/sub\nt/sub/.git",
+false
+],
+"~find -O3 t -type d": [
+0,
+"\nt\nt/a b\nt/empty\nt/sub\nt/sub/.git",
+false
+],
+"~find -files0-from list0": [
+0,
+"\nt/a b\nt/a b/d.txt\nt/sub\nt/sub/.git\nt/sub/.git/c.c\nt/sub/b.c\nt/sub/link\nt/sub/up",
+false
+],
+"~find -files0-from list0 -type f": [
+0,
+"\nt/a b/d.txt\nt/sub/.git/c.c\nt/sub/b.c",
+false
+],
+"~find t -type f -exec basename {} \\;": [
+0,
+"\na.c\na.h\nb.c\nbin\nc.c\nd.txt\nhard\nnone",
+false
+],
+"~find t -type f -execdir echo {} \\;": [
+0,
+"\n./a.c\n./a.h\n./b.c\n./bin\n./c.c\n./d.txt\n./hard\n./none",
+false
+],
+"~find t -type f -execdir sh -c 'basename \"$PWD\"; echo \"$1\"' - {} \\;": [
+0,
+"\n./a.c\n./a.h\n./b.c\n./bin\n./c.c\n./d.txt\n./hard\n./none\n.git\na b\nsub\nt\nt\nt\nt\nt",
+false
+],
+"~find t -type f -exec echo {} + | tr ' ' '\\n'": [
+0,
+"\nb/d.txt\nt/a\nt/a.c\nt/a.h\nt/bin\nt/hard\nt/none\nt/sub/.git/c.c\nt/sub/b.c",
+false
+],
+"~find t -maxdepth 1 -type f -execdir echo {} + | tr ' ' '\\n'": [
+0,
+"\n./a.c\n./a.h\n./bin\n./hard\n./none",
+false
+],
+"~find . -maxdepth 0 -execdir echo {} \\;": [
+0,
+"\n./.",
+false
+],
+"~find t/a.c -execdir echo {} \\;": [
+0,
+"\n./a.c",
+false
+],
+"~find t -name a.c -exec false {} +": [
+1,
+"",
+false
+],
+"~find t -name a.c -exec false {} \\;": [
+0,
+"",
+false
+],
+"~find t -user root -type d": [
+0,
+"\nt\nt/a b\nt/empty\nt/sub\nt/sub/.git",
+false
+],
+"~find t -user 0 -type d": [
+0,
+"\nt\nt/a b\nt/empty\nt/sub\nt/sub/.git",
+false
+],
+"~find t -perm 600": [
+0,
+"\nt/a.h",
+false
+],
+"~find t -perm /u=x -type f": [
+0,
+"",
+false
+],
+"~find t -size -1k": [
+0,
+"\nt/fifo\nt/none",
+false
+],
+"~find t -size +0 -type f": [
+0,
+"\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/hard\nt/sub/.git/c.c\nt/sub/b.c",
+false
+],
+"~find t -empty": [
+0,
+"\nt/empty\nt/none",
+false
+],
+"~find t -depth -type d": [
+0,
+"\nt\nt/a b\nt/empty\nt/sub\nt/sub/.git",
+false
+],
+"~find t -mindepth 1 -maxdepth 1": [
+0,
+"\nt/a b\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty\nt/fifo\nt/hard\nt/none\nt/sub",
+false
+],
+"~find t -path t/sub -prune -o -print": [
+0,
+"\nt\nt/a b\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty\nt/fifo\nt/hard\nt/none",
+false
+],
+"~find -L t -type l": [
+1,
+"\nt/dead",
+true
+],
+"~find -L t/sub 2>/dev/null": [
+1,
+"\nt/sub\nt/sub/.git\nt/sub/.git/c.c\nt/sub/b.c\nt/sub/link\nt/sub/up\nt/sub/up/a b\nt/sub/up/a b/d.txt\nt/sub/up/a.c\nt/sub/up/a.h\nt/sub/up/bin\nt/sub/up/dead\nt/sub/up/empty\nt/sub/up/fifo\nt/sub/up/hard\nt/sub/up/none",
+false
+],
+"~find -H t/dirlink -name '*.c'": [
+0,
+"\nt/dirlink/.git/c.c\nt/dirlink/b.c",
+false
+],
+"~find t -name '*.c' -printf '%f %s %m %p %h %d %y\\n'": [
+0,
+"\na.c 16 644 t/a.c t 1 f\nb.c 16 644 t/sub/b.c t/sub 2 f\nc.c 4 644 t/sub/.git/c.c t/sub/.git 3 f",
+false
+],
+"~find t -type f -printf '%TY-%Tm-%Td %P\\n'": [
+0,
+"\n2017-07-14 a b/d.txt\n2020-09-13 a.h\n2022-04-15 sub/b.c\n2023-11-15 a.c\n2023-11-15 hard\n2026-12-31 bin\n2026-12-31 none\n2026-12-31 sub/.git/c.c",
+false
+],
+"find t -name '*.c' -delete; find t | sort": [
+0,
+"t\nt/a b\nt/a b/d.txt\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty\nt/fifo\nt/hard\nt/none\nt/sub\nt/sub/.git\nt/sub/link\nt/sub/up\n",
+false
+],
+"find t/sub -delete; find t | sort": [
+0,
+"t\nt/a b\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty\nt/fifo\nt/hard\nt/none\n",
+false
+],
+"find t -name none -delete -o -name fifo -delete; find t | sort": [
+0,
+"t\nt/a b\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty\nt/hard\nt/sub\nt/sub/.git\nt/sub/.git/c.c\nt/sub/b.c\nt/sub/link\nt/sub/up\n",
+false
+],
+"find t/a.c -okdir echo {} \\; </dev/null 2>/dev/null": [
+0,
+"",
+false
+],
+"!find t -name '*.c' -prune -o -delete; find t | sort": [
+0,
+"t\nt/a b\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty\nt/fifo\nt/hard\nt/none\nt/sub\nt/sub/.git\nt/sub/.git/c.c\nt/sub/b.c\nt/sub/link\nt/sub/up\n",
+true
+],
+"!find t -name": [
+1,
+"",
+true
+],
+"!find t -user nosuchuser": [
+1,
+"",
+true
+],
+"!find t -newermt nonsense": [
+1,
+"",
+true
+],
+"!find t -regextype nosuch": [
+1,
+"",
+true
+],
+"!find t -bogus": [
+1,
+"",
+true
+],
+"!find t -a": [
+1,
+"",
+true
+],
+"!find missing": [
+1,
+"",
+true
+],
+"find --version | grep -q GNU": [
+0,
+"",
+false
+],
+"echo a b c | xargs -n1 echo": [
+0,
+"a\nb\nc\n",
+false
+],
+"printf 'a b\\nc\\n' | xargs -l echo": [
+0,
+"a b\nc\n",
+false
+],
+"printf 'a b\\nc\\n' | xargs -l1 echo": [
+0,
+"a b\nc\n",
+false
+],
+"printf 'a b\\nc\\n' | xargs -L1 echo": [
+0,
+"a b\nc\n",
+false
+],
+"gzip -k one; gzip -l one.gz | sed -n 1p; gunzip -c one.gz": [
+0,
+"         compressed        uncompressed  ratio uncompressed_name\na x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"gzip one && ls; gunzip one && ls": [
+0,
+"list0\none.gz\npat\nt\nlist0\none\npat\nt\n",
+false
+],
+"gzip -c one | gzip -dc": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"gzip -c one > x; gzip -dc x; gzip -d x; echo $?; ls x": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n2\nx\n",
+true
+],
+"gzip -k one; gzip one.gz; echo $?; gzip -dk one.gz; echo $?": [
+0,
+"0\n2\n",
+true
+],
+"gzip -k one; gzip -dv one.gz < /dev/null; echo $?": [
+0,
+"2\n",
+true
+],
+"gzip t; echo $?": [
+0,
+"2\n",
+true
+],
+"gzip -r t; find t -type f | sort": [
+0,
+"t/a b/d.txt.gz\nt/a.c\nt/a.h.gz\nt/bin.gz\nt/hard\nt/none.gz\nt/sub/.git/c.c.gz\nt/sub/b.c.gz\n",
+true
+],
+"gzip -S .zz one; ls; gzip -S .zz -d one.zz; cat one": [
+0,
+"list0\none.zz\npat\nt\na x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"gzip t/a.c; echo $?": [
+0,
+"2\n",
+true
+],
+"gzip -t one; echo $?": [
+0,
+"1\n",
+true
+],
+"gzip -c one > x.tgz; gzip -d x.tgz; cat x.tar": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"(gzip -c one; echo junk) > x.gz; gzip -dc x.gz; echo $?": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n2\n",
+true
+],
+"(gzip -c one; gzip -c t/a.h) > x.gz; zcat x.gz": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\nfoo\n",
+false
+],
+"(gzip -c one; head -c 512 /dev/zero) > x.gz; zcat x.gz; echo $?": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n0\n",
+false
+],
+"gzip -c one | head -c 20 > x.gz; gzip -dc x.gz; echo $?": [
+0,
+"a x\nb1\n",
+true
+],
+"gzip nofile; echo $?": [
+0,
+"1\n",
+true
+],
+"gunzip nofile; echo $?": [
+0,
+"1\n",
+true
+],
+"gzip --bogus one": [
+1,
+"",
+true
+],
+"gzip -cdf one": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"echo old > q; gzip -c one > q.gz; gzip -dN q.gz; echo $?; gzip -df q.gz; cat q": [
+0,
+"2\na x\nb\nc x\nd\ne\nf\ng x\n",
+true
+],
+"gzip --best --keep --verbose one 2> err; ls one one.gz; wc -l < err": [
+0,
+"one\none.gz\n1\n",
+false
+],
+"gzip -1n -c one | od -An -tx1 -N10": [
+0,
+" 1f 8b 08 00 00 00 00 00 04 03\n",
+false
+],
+"gzip -c one > x.gz; gzip -lq x.gz | wc -l; gzip -lv x.gz | sed -n '1p;$s/ .*//p'": [
+0,
+"1\nmethod  crc     date  time           compressed        uncompressed  ratio uncompressed_name\ndefla\n",
+false
+],
+"gzip -h | head -1; gzip --help | sed -n 2p": [
+0,
+"Usage: gzip [OPTION]... [FILE]...\nCompress or uncompress FILEs (by default, compress FILES in-place).\n",
+false
+],
+"gzip --synchronous --rsyncable one; zcat one": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"printf '\\037\\235\\220\\141\\304\\214\\041\\003\\016\\010\\002' > x.Z; gzip -dc x.Z | od -An -tx1": [
+0,
+" 61 62 63 64 e0 40 08\n",
+false
+],
+"gzip -k one t/a.h; zgrep x one.gz; echo $?; zgrep foo one.gz t/a.h.gz t/a.c; echo $?": [
+0,
+"a x\nc x\ng x\n0\nt/a.h.gz:foo\nt/a.c:foo\nt/a.c:foo bar\n0\n",
+false
+],
+"gzip one; zgrep -c x one.gz; zgrep -l x one.gz; zgrep -L x one.gz; echo $?; zgrep -H x one.gz; zgrep -n x one.gz": [
+0,
+"3\none.gz\n0\none.gz:a x\none.gz:c x\none.gz:g x\n1:a x\n3:c x\n7:g x\n",
+false
+],
+"gzip one; zgrep nothing one.gz; echo $?; zgrep x missing one.gz; echo $?; zgrep -q x one.gz; echo $?": [
+0,
+"1\none.gz:a x\none.gz:c x\none.gz:g x\n2\n0\n",
+true
+],
+"gzip one; zgrep -e x -e d one.gz; zegrep 'a|d' one.gz; zfgrep 'a|d' one.gz; echo $?": [
+0,
+"a x\nc x\nd\ng x\na x\nd\n1\n",
+false
+],
+"gzip one; zgrep -A1 x one.gz; zgrep -A 1 x one.gz; zgrep -m1 x < one.gz; zgrep -i X one.gz; zgrep -v x one.gz": [
+0,
+"a x\nb\nc x\nd\n--\ng x\na x\nb\nc x\nd\n--\ng x\na x\na x\nc x\ng x\nb\nd\ne\nf\n",
+false
+],
+"gzip one; zgrep -r x one.gz": [
+2,
+"",
+true
+],
+"zgrep": [
+1,
+"",
+true
+],
+"gzip -c one > 'a b.gz'; zgrep -H x 'a b.gz'": [
+0,
+"a b.gz:a x\na b.gz:c x\na b.gz:g x\n",
+false
+],
+"gzip -k one; zcmp one.gz; echo $?; zcmp one one.gz; echo $?; zdiff one.gz; echo $?": [
+0,
+"0\n0\n0\n",
+false
+],
+"gzip -k one; echo more >> one; zdiff one.gz; echo $?; zdiff one.gz one; zcmp -s one.gz; echo $?": [
+0,
+"7a8\n> more\n1\n7a8\n> more\n1\n",
+false
+],
+"gzip -c one > 1.gz; gzip -c pat > 2.gz; zdiff 1.gz 2.gz; echo $?; zdiff missing.gz 1.gz; echo $?; zdiff -u 1.gz 2.gz | tail -n +3": [
+0,
+"1,7c1,2\n< a x\n< b\n< c x\n< d\n< e\n< f\n< g x\n---\n> *.h\n> *.txt\n1\n2\n@@ -1,7 +1,2 @@\n-a x\n-b\n-c x\n-d\n-e\n-f\n-g x\n+*.h\n+*.txt\n",
+true
+],
+"gzip -c one > 1.gz; zcmp - 1.gz < one; echo $?": [
+0,
+"0\n",
+false
+],
+"gzip -k one; zmore one.gz | cat": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"gzip -k one; zless one.gz | cat": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"gzip -c one > x; zforce x; ls x*; zforce x.gz one; ls": [
+0,
+"x -- replaced with x.gz\nx.gz\nlist0\none\npat\nt\nx.gz\n",
+false
+],
+"printf '#!/bin/sh\\nexit 7\\n' > tt; chmod 755 tt; cp tt t2; gzexe tt 2> /dev/null; ls tt*; gzexe -d tt 2> /dev/null; cmp tt t2; echo $?": [
+0,
+"tt\ntt~\n0\n",
+false
+],
+"printf '#!/bin/sh\\necho \"got $*\"\\nexit 3\\n' > s1; chmod 755 s1; gzexe s1 2> /dev/null; ./s1 a \"b c\"; echo $?": [
+0,
+"got a b c\n3\n",
+false
+],
+"printf '\\037\\235\\220\\141\\304\\214\\041\\003\\016\\010\\002' > x.Z; znew x.Z; ls x*; zcat x.gz | od -An -tx1": [
+0,
+"x.gz\n 61 62 63 64 e0 40 08\n",
+false
+],
+"bzip2 -k one; bzcat one.bz2; bzgrep x one.bz2; bzcmp one.bz2; echo $?; bzdiff one.bz2; echo $?": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\na x\nc x\ng x\n0\n0\n",
+false
+],
+"bzip2 -k one; bzgrep x one.bz2 t/a.c 2> /dev/null; bzegrep 'a|b' one.bz2 2> /dev/null; bzfgrep x one.bz2 2> /dev/null": [
+0,
+"one.bz2:a x\none.bz2:c x\none.bz2:g x\na x\nb\na x\nc x\ng x\n",
+false
+],
+"bzip2 -k one; bzmore one.bz2 < /dev/null | tail -8": [
+0,
+"------> one.bz2 <------\na x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"bzip2 -k one; bzip2recover one.bz2 2> /dev/null; ls; bzip2 -dc rec00001one.bz2": [
+0,
+"list0\none\none.bz2\npat\nrec00001one.bz2\nt\na x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"xz -k one; xzcat one.xz; xzgrep x one.xz; echo $?; xzcmp one.xz; echo $?; xzdiff one.xz; echo $?; xzdec one.xz; xzdec < one.xz": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\na x\nc x\ng x\n0\n0\n0\na x\nb\nc x\nd\ne\nf\ng x\na x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"xz -k one; gzip -k t/a.c -c > g.gz; xzgrep -H foo g.gz one.xz; echo $?; xzegrep 'a|b' one.xz; xzfgrep x one.xz": [
+0,
+"g.gz:foo\ng.gz:foo bar\n0\na x\nb\na x\nc x\ng x\n",
+false
+],
+"xz -k one; xzless one.xz | cat; xzmore one.xz < /dev/null | tail -8": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n------> one.xz <------\na x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"zstd -q one; zstdgrep x one.zst; echo $?; zstdgrep foo one.zst t/a.h; zstdless one.zst | cat": [
+0,
+"a x\nc x\ng x\n0\nt/a.h:foo\na x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"zstd -q one; zstdmt -dc one.zst; zstd -dc < one.zst; zstd -t one.zst 2> /dev/null; echo $?": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\na x\nb\nc x\nd\ne\nf\ng x\n0\n",
+false
+],
+"zip -q z.zip one t/a.h; zipgrep x z.zip 2> /dev/null; echo $?; zipgrep foo z.zip 2> /dev/null; zipgrep nothing z.zip 2> /dev/null; echo $?": [
+0,
+"one:a x\none:c x\none:g x\n0\nt/a.h:foo\n1\n",
+false
+],
+"zip -q z.zip one; funzip z.zip; funzip < z.zip; gzip -c one | funzip": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\na x\nb\nc x\nd\ne\nf\ng x\na x\nb\nc x\nd\ne\nf\ng x\n",
+false
+],
+"TZ=Asia/Tokyo touch -d '2024-03-05 06:07:08' one t/a.h; zip -qX z.zip one t/a.h; zipinfo -1 z.zip; zipinfo -s z.zip; zipinfo z.zip one; zipinfo -h z.zip; zipinfo -t z.zip; zipinfo -T z.zip one": [
+0,
+"one\nt/a.h\nArchive:  z.zip\nZip file size: 213 bytes, number of entries: 2\n-rw-r--r--  3.0 unx       20 t- defN 24-Mar-05 06:07 one\n-rw-------  3.0 unx        4 t- stor 24-Mar-05 06:07 t/a.h\n2 files, 24 bytes uncompressed, 23 bytes compressed:  4.2%\n-rw-r--r--  3.0 unx       20 t- defN 24-Mar-05 06:07 one\nArchive:  z.zip\nZip file size: 213 bytes, number of entries: 2\n2 files, 24 bytes uncompressed, 23 bytes compressed:  4.2%\n-rw-r--r--  3.0 unx       20 t- defN 20240305.060708 one\n",
+false
+],
+"TZ=Asia/Tokyo touch -d '2024-03-05 06:07:08' one t/empty; zip -qrX z.zip one t/empty; zipinfo -m z.zip; unzip -Z z.zip; unzip -Z1 z.zip; unzip -Zs z.zip one; zipinfo z.zip 'none*'; echo $?": [
+0,
+"Archive:  z.zip\nZip file size: 215 bytes, number of entries: 2\n-rw-r--r--  3.0 unx       20 t-  5% defN 24-Mar-05 06:07 one\ndrwxr-xr-x  3.0 unx        0 b-  0% stor 24-Mar-05 06:07 t/empty/\n2 files, 20 bytes uncompressed, 19 bytes compressed:  5.0%\nArchive:  z.zip\nZip file size: 215 bytes, number of entries: 2\n-rw-r--r--  3.0 unx       20 t- defN 24-Mar-05 06:07 one\ndrwxr-xr-x  3.0 unx        0 b- stor 24-Mar-05 06:07 t/empty/\n2 files, 20 bytes uncompressed, 19 bytes compressed:  5.0%\none\nt/empty/\n-rw-r--r--  3.0 unx       20 t- defN 24-Mar-05 06:07 one\n11\n",
+true
+],
+"touch -d '2024-03-05' one; zip -q z.zip one; echo new > one; touch -d '2020-01-01' one; unzip -qu z.zip; cat one; echo own > one; unzip -qu z.zip < /dev/null; cat one; rm one; unzip -qf z.zip; ls one": [
+2,
+"new\nown\n",
+true
+],
+"rm t/fifo t/sub/up; zip -r - t/sub t/empty 2> /dev/null > o.zip; zipinfo -1 o.zip; echo data | zip -q s.zip -; unzip -p s.zip": [
+0,
+"t/sub/\nt/sub/.git/\nt/sub/.git/c.c\nt/sub/b.c\nt/sub/link\nt/empty/\ndata\n",
+false
+],
+"zip -q -n .h:.txt n.zip t/a.h pat; zip -ql l.zip one; unzip -p l.zip | od -c | head -3; unzip -p l.zip > crlf; zip -qll m.zip crlf; unzip -p m.zip | cmp - one; echo $?": [
+0,
+"0000000   a       x  \\r  \\n   b  \\r  \\n   c       x  \\r  \\n   d  \\r  \\n\n0000020   e  \\r  \\n   f  \\r  \\n   g       x  \\r  \\n\n0000033\n0\n",
+false
+],
+"zip -r -t 2021-01-01 a.zip t/a.c t/a.h t/sub/b.c; zip -r -tt 01012021 b.zip t/a.c t/a.h t/sub/b.c; echo $?": [
+0,
+"  adding: t/a.c (deflated 6%)\n  adding: t/sub/b.c (deflated 13%)\n  adding: t/a.h (stored 0%)\n0\n",
+false
+],
+"zip -q z.zip one; echo 'a comment' | zip -z z.zip > /dev/null 2>&1; unzip -z z.zip; zip -T z.zip; echo $?": [
+0,
+"Archive:  z.zip\na comment\ntest of z.zip OK\n0\n",
+false
+],
+"zip -q z.zip t/a.h; zip -o z.zip; stat -c %Y z.zip; zip -qr z.zip t/sub/b.c; zip -sf z.zip": [
+0,
+"1600000000\nArchive contains:\n  t/a.h\n  t/sub/b.c\nTotal 2 entries (20 bytes)\n",
+false
+],
+"zip -q z.zip one t/a.h; rm t/a.h; zip -FS z.zip one; echo $?; zipinfo -1 z.zip; zip -FS z.zip one; echo $?": [
+0,
+"deleting: t/a.h\n0\none\nArchive is current\n0\n",
+false
+],
+"rm t/fifo t/sub/up; zip -q -R r.zip '*.h' '*.txt'; zipinfo -1 r.zip | sort": [
+0,
+"t/a b/d.txt\nt/a.h\n",
+false
+],
+"zip -q r.zip one; zip r.zip pat -O r2.zip; zipinfo -1 r.zip; zipinfo -1 r2.zip; zip r.zip one; zip -v v.zip pat": [
+0,
+"  adding: pat (stored 0%)\none\none\npat\nupdating: one (deflated 5%)\n  adding: pat\t(in=10) (out=10) (stored 0%)\ntotal bytes=10, compressed=10 -> 0% savings\n",
+false
+],
+"zip -q x.zip nofile 2> /dev/null; echo $?; zip x.zip; echo $?; zip -q x.zip one; zip -d x.zip nofile; echo $?; zip -d x.zip one; echo $?": [
+0,
+"\nzip error: Nothing to do! (x.zip)\n12\n\nzip error: Nothing to do! (x.zip)\n12\n\tzip warning: name not matched: nofile\n\nzip error: Nothing to do! (x.zip)\n12\ndeleting: one\n\tzip warning: zip file empty\n0\n",
+false
+],
+"zip -q x.zip one pat t/a.h -x 'p*' @ ; zipinfo -1 x.zip; echo 't/*' > ex; zip -qr y.zip one t/a.h pat -x@ex; zipinfo -1 y.zip; zip -qr w.zip one t/a.h pat -i '*.h'; zipinfo -1 w.zip": [
+0,
+"one\nt/a.h\none\npat\nt/a.h\n",
+false
+],
+"zip --recurse-paths --quiet x.zip t/sub/b.c t/empty; zipinfo -1 x.zip; zip --junk-paths --quiet y.zip t/a.h; zipinfo -1 y.zip; find t -name '*.h' | zip -q -@ z.zip; zipinfo -1 z.zip": [
+0,
+"t/sub/b.c\nt/empty/\na.h\nt/a.h\n",
+false
+],
+"zip -q z.zip one; (echo stub; cat z.zip) > sfx; zip -A sfx > /dev/null; head -1 sfx; unzip -p sfx | cmp - one": [
+0,
+"stub\n",
+false
+],
+"zip -q z.zip one pat; head -c 250 z.zip > cut.zip; echo y | zip -FF cut.zip --out fixed.zip > /dev/null 2>&1; echo $?; unzip -p fixed.zip one | cmp - one; echo $?": [
+0,
+"0\n0\n",
+false
+],
+"zip -q -P pw z.zip one; unzip -p -P pw z.zip; unzip -qt -P no z.zip > /dev/null 2>&1; echo $?; zip -q -0 s.zip one; zipinfo -m s.zip one | cut -c 24-45": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n82\n   20 bx  0% stor 26-D\n",
+false
+],
+"printf 'a\\r\\nb\\r\\n' > Dos; printf 'a\\0\\r\\n' > bin; zip -q z.zip Dos bin; rm Dos bin; unzip -a z.zip > /dev/null; od -c Dos; od -c bin; unzip -aapq z.zip bin | od -c; unzip -L z.zip dos; echo $?; unzip -LLC z.zip dos > /dev/null; ls | sort": [
+0,
+"0000000   a  \\n   b  \\n\n0000004\n0000000   a  \\0  \\r  \\n\n0000004\n0000000   a  \\0  \\n\n0000003\nArchive:  z.zip\n11\nDos\nbin\ndos\nlist0\none\npat\nt\nz.zip\n",
+true
+],
+"zip -q z.zip one pat; echo note | zip -qz z.zip > /dev/null 2>&1; unzip -c z.zip pat; unzip -l z.zip | sed -n 1,2p; unzip -o z.zip | sed 's/ *$//'; unzip -n z.zip; unzip -tq z.zip": [
+0,
+"Archive:  z.zip\nnote\n extracting: pat                     \n*.h\n*.txt\n\nArchive:  z.zip\nnote\nArchive:  z.zip\nnote\n  inflating: one\n extracting: pat\nArchive:  z.zip\nnote\nNo errors detected in compressed data of z.zip.\n",
+false
+],
+"rm t/sub/up t/fifo; zip -qr z.zip t; zipinfo -1 z.zip | sort; zip -qry y.zip t; zipinfo -s y.zip | cut -c1-10 | sort": [
+0,
+"t/\nt/a b/\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dirlink/\nt/dirlink/.git/\nt/dirlink/.git/c.c\nt/dirlink/b.c\nt/dirlink/link\nt/empty/\nt/hard\nt/none\nt/sub/\nt/sub/.git/\nt/sub/.git/c.c\nt/sub/b.c\nt/sub/link\n-rw-------\n-rw-r--r--\n-rw-r--r--\n-rw-r--r--\n-rw-r--r--\n-rw-r--r--\n-rw-r--r--\n-rw-r--r--\n16 files, \nArchive:  \nZip file s\ndrwxr-xr-x\ndrwxr-xr-x\ndrwxr-xr-x\ndrwxr-xr-x\ndrwxr-xr-x\nlrwxrwxrwx\nlrwxrwxrwx\nlrwxrwxrwx\n",
+false
+],
+"tar -cf x.tar --exclude='*.c' t; tar -tf x.tar | sort": [
+0,
+"t/\nt/a b/\nt/a b/d.txt\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/sub/\nt/sub/.git/\nt/sub/link\nt/sub/up\n",
+false
+],
+"tar -cf x.tar --exclude-vcs t; tar -tf x.tar | sort": [
+0,
+"t/\nt/a b/\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/sub/\nt/sub/b.c\nt/sub/link\nt/sub/up\n",
+false
+],
+"touch t/sub/skip; tar -cf x.tar --exclude-tag=skip t; tar -tf x.tar | sort; tar -cf y.tar --exclude-tag-all=skip t; tar -tf y.tar | sort; tar -cf z.tar --exclude-tag-under=skip t; tar -tf z.tar | sort": [
+0,
+"t/\nt/a b/\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/sub/\nt/sub/skip\nt/\nt/a b/\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/\nt/a b/\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/sub/\n",
+false
+],
+"printf 'Signature: 8a477f597d28d172789f06886806bc55\\n' > t/sub/CACHEDIR.TAG; tar -cf x.tar --exclude-caches t; tar -tf x.tar | sort; tar -cf y.tar --exclude-caches-all t; tar -tf y.tar | sort; tar -cf y.tar --exclude-caches-under t; tar -tf y.tar | sort": [
+0,
+"t/\nt/a b/\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/sub/\nt/sub/CACHEDIR.TAG\nt/\nt/a b/\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/\nt/a b/\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/sub/\n",
+false
+],
+"touch t/x~ t/.#y 't/#z#'; tar -cf x.tar --exclude-backups t; tar -tf x.tar | sort": [
+0,
+"t/\nt/a b/\nt/a b/d.txt\nt/a.c\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/sub/\nt/sub/.git/\nt/sub/.git/c.c\nt/sub/b.c\nt/sub/link\nt/sub/up\n",
+false
+],
+"tar -cf x.tar --ignore-case --exclude='*.C' t; tar -tf x.tar | sort": [
+0,
+"t/\nt/a b/\nt/a b/d.txt\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/sub/\nt/sub/.git/\nt/sub/link\nt/sub/up\n",
+false
+],
+"tar -cf x.tar --ignore-case --exclude='*.C' --no-ignore-case --exclude='*.H' t; tar -tf x.tar | sort": [
+0,
+"t/\nt/a b/\nt/a b/d.txt\nt/a.h\nt/bin\nt/dead\nt/dirlink\nt/empty/\nt/fifo\nt/hard\nt/none\nt/sub/\nt/sub/.git/\nt/sub/link\nt/sub/up\n",
+false
+],
+"tar -cf x.tar --add-file=one pat; tar -tf x.tar": [
+0,
+"one\npat\n",
+false
+],
+"tar -czf x.tgz one pat; tar -tf x.tgz; tar -xOf x.tgz one | tail -1; tar -df x.tgz; echo $?": [
+0,
+"one\npat\ng x\n0\n",
+false
+],
+"gtar --version > /dev/null; echo $?": [
+0,
+"0\n",
+false
+],
+"tar --format=posix --pax-option=delete=atime,delete=ctime -cf x.tar one; tar -tf x.tar": [
+0,
+"one\n",
+false
+],
+"tar -cf x.tar one; tar -tf x.tar -R | head -1; tar -cf y.tar --quoting-style=escape one; tar -tf y.tar": [
+0,
+"block 0: one\none\n",
+false
+],
+"tar -cf x.tar -C t a.c a.h; tar -tf x.tar; mkdir o; tar -xf x.tar -C o --strip-components=0; ls o": [
+0,
+"a.c\na.h\na.c\na.h\n",
+false
+],
+"tar -cf l.tar -V Label one pat; tar -tf l.tar; tar --test-label -f l.tar; tar --test-label -f l.tar 'Label'; echo $?; tar --test-label -f l.tar x; echo $?; tar -xf l.tar -V 'La*' -O one | tail -1; tar -tf l.tar -V no; echo $?": [
+0,
+"Label\none\npat\nLabel\n0\n1\ng x\n2\n",
+true
+],
+"tar -cf x.tar one pat t/a.h; tar -tf x.tar -K pat; tar -xf x.tar --to-command='echo $TAR_FILENAME $TAR_SIZE $TAR_FILETYPE $TAR_MODE; tail -1'; tar -xf x.tar --to-command='exit 3' one 2> /dev/null; echo $?": [
+0,
+"pat\none 20 f 0644\ng x\npat 10 f 0644\n*.txt\nt/a.h 4 f 0600\nfoo\n2\n",
+false
+],
+"tar -cf x.tar one; tar -xf x.tar --backup; ls; tar -xf x.tar --backup=numbered; ls; tar -xvf x.tar --suffix=.old; ls; tar -xf x.tar --backup=bogus; echo $?": [
+0,
+"list0\none\none~\npat\nt\nx.tar\nlist0\none\none.~1~\none~\npat\nt\nx.tar\none\nRenaming ‘one’ to ‘one.~2~’\nlist0\none\none.~1~\none.~2~\none~\npat\nt\nx.tar\n2\n",
+true
+],
+"time -V > /dev/null 2>&1; echo $?; time -p true 2>&1 | wc -l; time -f '%C %x' false; echo $?": [
+0,
+"127\n0\n127\n",
+true
+],
+"tree -X t; tree --du t | grep -v '\\[ .*\\]  .*/' | wc -l; tree --filesfirst t; tree --metafirst -s one": [
+0,
+"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tree>\n  <directory name=\"t\">\n    <directory name=\"a b\">\n      <file name=\"d.txt\"></file>\n    </directory>\n    <file name=\"a.c\"></file>\n    <file name=\"a.h\"></file>\n    <file name=\"bin\"></file>\n    <link name=\"dead\" target=\"nowhere\"></link>\n    <link name=\"dirlink\" target=\"sub\"></link>\n    <directory name=\"empty\"></directory>\n    <fifo name=\"fifo\"></fifo>\n    <file name=\"hard\"></file>\n    <file name=\"none\"></file>\n    <directory name=\"sub\">\n      <file name=\"b.c\"></file>\n      <link name=\"link\" target=\"../a.c\"></link>\n      <link name=\"up\" target=\"..\"></link>\n    </directory>\n  </directory>\n  <report>\n    <directories>6</directories>\n    <files>10</files>\n  </report>\n</tree>\n17\nt\n├── a.c\n├── a.h\n├── bin\n├── dead -> nowhere\n├── fifo\n├── hard\n├── none\n├── a b\n│   └── d.txt\n├── dirlink -> sub\n├── empty\n└── sub\n    ├── b.c\n    ├── link -> ../a.c\n    └── up -> ..\n\n6 directories, 10 files\n[         20]  one  [error opening dir]\n\n0 directories, 1 file\n",
+false
+],
+"echo '*.c' > t/.gitignore; tree --gitignore t; tree --gitfile pat t; tree -D --timefmt %Y t/a.c t | grep a.c": [
+0,
+"t\n├── a b\n│   └── d.txt\n├── a.h\n├── bin\n├── dead -> nowhere\n├── dirlink -> sub\n├── empty\n├── fifo\n├── hard\n├── none\n└── sub\n    ├── link -> ../a.c\n    └── up -> ..\n\n6 directories, 8 files\nt\n├── a b\n├── bin\n├── dead -> nowhere\n├── dirlink -> sub\n├── empty\n├── fifo\n├── hard\n├── none\n└── sub\n    ├── link -> ../a.c\n    └── up -> ..\n\n6 directories, 6 files\n[2023]  t/a.c  [error opening dir]\n├── [2023]  a.c\n    ├── [2026]  link -> ../a.c\n",
+false
+],
+"printf 't/a.c\\nt/hard\\nt/a.h\\n' | cpio -o -H newc --reproducible --quiet | md5sum; ls t/* | cpio -oH crc --quiet > c; cpio -i --only-verify-crc --quiet < c; echo $?; cpio -i --to-stdout --quiet '*.h' < c": [
+0,
+"7dc028ea76d9d2051b39f83dc7c47944  -\n0\nfoo\n",
+true
+],
+"echo one | cpio -oH newc --quiet > c; echo pat | cpio -oAH newc -F c --quiet; cpio -it --quiet < c; echo one | cpio -oA --quiet; echo $?": [
+0,
+"one\npat\n2\n",
+true
+],
+"printf abcdefgh > w; for o in -s -S -b; do echo w | cpio -oH newc --quiet > c; rm w; cpio -i $o --quiet < c; cat w; echo; printf abcdefgh > w; done": [
+0,
+"badcfehg\ncdabghef\ndcbahgfe\n",
+false
+],
+"printf 'one\\nt/a.c\\n' | cpio -o --quiet -H odc -W none -M x | cpio -t --quiet; cpio --bogus; echo $?": [
+0,
+"one\nt/a.c\n64\n",
+true
+],
+"~seq 4 | xargs -P2 -n1 --process-slot-var=SLOT sh -c 'test $SLOT -lt 2 && echo ok $1' x; echo a | xargs --show-limits echo": [
+0,
+"\na\nok 1\nok 2\nok 3\nok 4",
+true
+],
+"sed -c -i s/a/b/ one; head -1 one": [
+0,
+"b x\n",
+false
+],
+"curl --version | head -1 | cut -c1-6; curl --bogus; echo $?": [
+0,
+"curl 8\n2\n",
+true
+],
+"curl -s file://$PWD/one; curl -s file:///nonexist; echo $?": [
+0,
+"a x\nb\nc x\nd\ne\nf\ng x\n37\n",
+false
+]
+}

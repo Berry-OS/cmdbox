@@ -344,7 +344,7 @@ exec 3>&1; out=$(echo to3 >&3; echo cap); echo "[$out]"; exec 3>&-
 %%
 echo abc | tee >(tr a-z A-Z > up) > /dev/null; sleep 0.2; cat up
 %%
-diff <(printf 'a\nb\n') <(printf 'a\nc\n') | head -2; echo ${PIPESTATUS[0]}
+diff <(printf 'a\nb\n') <(printf 'a\nc\n') | cat; echo ${PIPESTATUS[0]}
 %%
 i=0; while :; do ((++i > 3)) && break; [ $i -eq 2 ] && continue; echo $i; done; until [ $i -le 0 ]; do ((i--)); done; echo $i
 %%
@@ -651,3 +651,5 @@ read -p 'x' -r a b <<< 'one two\ three'; echo "$a|$b"; IFS= read -r l <<< '  sp 
 b' | { read x; echo $x; }
 %%
 echo ${@:0:1}; set -- a b c d; echo ${@:2:2} ${*:3} ${@: -1} ${#@} $# ${!#}; shift 2; echo $1; set --; echo $#; set - x; echo $1
+%%
+[[ a =~ (a)|(b) ]]; echo ${#BASH_REMATCH[@]}; [[ abcdefghijklmn =~ (a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l) ]]; echo ${BASH_REMATCH[@]} ${#BASH_REMATCH[@]}; [[ a =~ b ]]; echo ${#BASH_REMATCH[@]}

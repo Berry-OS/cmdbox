@@ -177,7 +177,9 @@ fn quoted(value: []const u8) ?u32 {
     return std.unicode.utf8Decode(value[1 .. size + 1]) catch value[1];
 }
 pub fn run(all_args: []const []const u8) u8 {
-    var arena = std.heap.ArenaAllocator.init(u.alloc);
+    const was = u.collect(); // one write(2), not one per piece
+    defer u.endBuffer(was);
+    var arena = u.Arena.init(u.alloc);
     defer arena.deinit();
     scratch = arena.allocator();
     defer scratch = u.alloc;

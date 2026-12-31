@@ -135,3 +135,321 @@ setopt numericglobsort; touch f1 f10 f2; echo f*; echo f*(n); echo f*(On); echo 
 while read -r a b; do echo "$b/$a"; done <<< $'1 2 3\n4 5'; read -A arr <<< 'x y z'; echo $arr[3]; read -k 2 k <<< abc; echo $k; read -d : dd <<< a:b; echo $dd; IFS=, read p q <<< '1,2'; echo $q $p; echo q | read -q; echo $? $REPLY
 %%
 typeset -A m; m[a\ b]=1; m[x]=2; for k in "${(@ko)m}"; do echo "[$k] $m[$k]"; done; echo ${m[(r)2]} ${m[(k)x]} ${m[(I)x*]} ${m[(R)1]}; key=x; echo $m[$key]; (( m[$key]++ )); echo $m[x]; m+=(z 9); echo $#m; m=(); echo $#m; echo ${(kv)m}.
+%%
+x=1; case $x in 1) echo a ;& 2) echo b;; esac
+%%
+x=1; case $x in (1) echo a ;& (2) echo b ;| (*) echo c;; esac
+%%
+x=1; case $x in
+ 1) echo a
+   ;&
+ 2) echo b;;
+esac
+%%
+x=1; case $x in 1) if true; then echo a; fi;& 2) echo b;; esac
+%%
+x=1; case $x in 1);& 2) echo b;; esac
+%%
+x=1; case $x in 1) {echo a};| 1) echo b;; esac
+%%
+alias -- -='cd -'; alias -- -
+%%
+s="ab%15<..<%~%<<"; cd /usr/share; print -P "$s"
+%%
+f(){ print -Pn "\e]1;${1:q}\a" | od -c | head -3; }; f "%15<..<%~%<<"; f 'echo V=$X'
+%%
+zmodload zsh/langinfo; echo $langinfo[CODESET]
+%%
+autoload -Uz zrecompile bashcompinit; bashcompinit; echo $? $+functions[complete]
+%%
+cd /; builtin cd -q /usr; pwd
+%%
+(sleep 0 &); sleep 0 &!; sleep 0 &|; echo ok
+%%
+a="x y"; echo ${(V)a} ${(q-)a} ${(q+)a}
+%%
+typeset -gA h; h=(a 1 b 2); for k v in ${(kv)h}; do echo $k-$v; done
+%%
+emulate -L zsh -o extended_glob -o no_aliases; echo $options[extendedglob]
+%%
+f(){ emulate -L zsh; setopt local_options; local -a match mbegin mend; [[ foobar = (#b)(foo)(*) ]] || [[ foobar = foo* ]]; echo $?; }; f
+%%
+print '\<a\q\$\ b'; print -P '\<a\q\$\ b'; print -R '\<a'; print -rP '\<a'
+%%
+print '%\<'; print -P '%15\<..\<%~%\<\<'
+%%
+echo '\<a\q\$\ b'; print -n '\-\c'; print -- '\M-a\C-a\^a' | od -c
+%%
+print -z x; print -s 'a\ b'; print -l 'a\ b' 'c\zd'
+%%
+printf '%b\n' 'a\ b\q'
+%%
+{echo a}; {echo b; echo c}
+%%
+{a,b}; echo $?
+%%
+echo {a,b} {; f() {echo x}; f
+%%
+autoload -U +X bashcompinit && bashcompinit; echo $+functions[complete]
+%%
+unalias -- foo; hash -- x=/bin/ls; which x; unhash -- x; functions -- nofn; echo $?
+%%
+zstyle -- ':a' b c; zstyle -L; whence -- ls; whence -v -- cd
+%%
+if [[ -n a ]] {echo y} else {echo n}
+%%
+for x (1 2) {echo $x}; repeat 2 {echo r}; while (( i++ < 2 )) {echo w}
+%%
+print '\q\ \M-a' | od -c; print -P '%F{red}x%f\n%B\-'
+%%
+x=}; echo "[$x]"
+%%
+echo a}b
+%%
+echo }
+%%
+echo x{a,b}y z{1..3} {a}{b,c}; f(){ echo ${1}} }; f 1
+%%
+echo -- -a; print -- -a; cd -- /; pwd; pushd -- /usr; echo $?
+%%
+echo a}
+%%
+echo a};echo x
+%%
+echo x=} ; y=a}; echo $y
+%%
+echo a}} b
+%%
+echo '%F{red}x' %F{red} a"b"} c
+%%
+{ echo a}b }
+%%
+{ echo a};echo b }
+%%
+{ x=} ; echo 1 }; echo "[$x]"
+%%
+{ echo a}&& echo c
+%%
+{ echo a}|cat; (echo q})
+%%
+x="${UNSET:+{}:-\{}"; echo "$x"
+%%
+c=1; echo "x${${(%):-%F{$c\}}#?\[}y" "${(%):-%F{red\}}" | od -c
+%%
+echo "${${UNSET:+{}:-\{}" "${x:-{a}}" "${x:-{a}"
+%%
+b='%K{red}x%k'; echo "${b//(%K{[^\\\}]#\}|%k)/}"; setopt extendedglob; echo "${b//(%K{[^\\\}]#\}|%k)/}"
+%%
+case a; in a) echo 1;; esac; case (a|b) in (a) echo no;; (*) echo $?;; esac
+%%
+if true; then; echo a; fi; ; echo b
+%%
+; ; echo a;;
+%%
+set -- a b c d; for 1 2 in $@; do echo $1$2; done; for 1; do echo $1; done
+%%
+foreach c (a b); do echo $c; done; foreach c (a b); echo $c; end
+%%
+for c (a b); do echo $c; done; for c (a b) do echo $c; done
+%%
+if [[ -n a ]] {echo y} elif true {echo z} else {echo n}; if (( 0 )) { echo y } elif true {echo z}
+%%
+until (( i++ > 1 )) {echo u}; case x {(x) echo c;;}; {echo t} always {echo al}
+%%
+hash x=/bin/ls; which x; whence x; whence -v x; (( $+commands[x] )) && echo yes
+%%
+case abSRC in
+ *(SRC|DST|TARGET|URL*PATH)*)
+   args+=(
+   'x y'
+   )
+ ;;
+ *URL*) echo no ;;
+esac; print -l $args
+%%
+if true
+then
+ if ! [[ -z $d ]] && printf "%s" y
+ local s=3
+ echo $s
+fi
+%%
+function f { case $1 in (x) echo x;; esac }
+f x
+%%
+print -Pn "\e]2;${${:-a b}:q}\a" | od -c
+%%
+a=1 ; ; b=2
+; echo $a$b
+%%
+echo "${x:-a\}b}" "${x:-a\{b}" ${x:-a\}b} "${x:-a\qb}" "${x:-a\\b}" "${x:-\"q\"}" "${x:+}\}"
+%%
+echo "${(%):-%F{red\}}" | od -c | head -2
+%%
+v='a}b'; echo "${v//\}/X}" "${v%\}*}" "${v/\}/\}\}}"
+%%
+set -- a b c; for 2 in q; do echo $2 $#; done; echo $@
+%%
+svn() { cat <<'X'
+ *(SRC|DST)*) y
+X
+}
+f() { case $1 in
+              *(SRC|DST|URL*PATH)*)
+                args+=(
+	          '*: : _alternative "files:file:_files"'
+	        )
+	      ;;
+              *URL*) args+=( ':URL:_svn_urls' ) ;;
+esac; print -r -- $args }; f aURLbPATH; f xURL
+%%
+parts=(a b c); print -l ${:-{1..$#parts}} ${(@)${:-{$#parts..1}}/(#m)*/x$MATCH}
+%%
+print -l "${:-{1..3}}" ${x:-a{b,c}d} ${${:-{a,b}}}
+%%
+x=${:-{1..3}}; echo $x; y=(${:-{1..3}}); echo $#y
+%%
+typeset -A H; : ${H[path]:=x} ${H[a-b]:=fg=red,bold}; echo ${(kv)H}
+%%
+typeset -A H; read "H[a b]" c <<< "x y"; echo ${(kv)H} $c; typeset -a z; read "z[2]" <<< q; echo $#z; vared -h 2>/dev/null; echo ${H[q]:=r}${H[q]}
+%%
+a=(1 2 3); echo ${a[5]:=x} $#a ${a[2]:=y}; echo "${b[2]=q}" $#b
+%%
+print -rC1 -- a b c; print -C2 a b c d
+%%
+f() { function g"${1:-}"() { echo g $0 }; function h$1 { echo h }; }; f x; gx; hx; f; g; k"y"() { echo ky }; ky
+%%
+function a b { echo $0 }; a; b; function { echo anon $1 } q
+%%
+typeset -F t=10; [[ $t == (|+)<->(|.<->)(|[eE](|-|+)<->) ]]; echo $? $t; t2=10.0000000000; [[ $t2 == <->(|.<->) ]]; echo $?; [[ 10.5 == <->.<-> ]]; echo $?; [[ 10.0000000000 == <->.<-> ]]; echo $?
+%%
+setopt extendedglob; [[ 10.0000000000 == (|+)<->(|.<->)(|[eE](|-|+)<->) ]]; echo $?
+%%
+f(){ print -r -- $# "${(@q)@}"; }; p='a//b/'; l=$'x\n\ny\n'
+f "${(s:/:)p}"; f ${(s:/:)p}; f "${(@s:/:)p}"; f "${(f)l}"; f ${(f)l}; f "${(@f)l}"; f "q${(f)l}r"; f "${(s: :)${(f)l}}"; f "${(j:,:)${(f)l}}"; f "${(j:,:s:/:)p}"; f "${(z)p}"; f "${=l}"; f "${(s:/:u)p}"; f "${(us:/:)p}"; f "${(os:/:)p}"; f "${(ps:/:)p}"; f "${(0)p}"; f "${(s:/:Q)p}"; f "${(s::)p}"; f "${${(s:/:)p}[1]}" "${${(s:/:)p}}" "${#${(s:/:)p}}"; f "${(s:/:)p[1,3]}"; f "${(s:/:)p#a}"; f "${(s:/:)p/a/z}"; f "${(Us:/:)p}"; ar=(a/b c/d); f "${(s:/:)ar}"; f "${(@s:/:)ar}"; f ${(s:/:)ar}; f "${(s:/:)ar[@]}"; f "${(s:/:)ar[1]}"; f "${(f)$(print -l a b '' c)}"; f "$(print a)${(s:/:)p}"; v="${(f)l}"; f "$v"; v="${(s:/:)p}"; f "$v"; v=(${(s:/:)p}); f "$v[@]"; v=("${(s:/:)p}"); f "$v[@]"; typeset w="${(s:/:)p}"; f "$w"; for i in "${(s:/:)p}"; do print -r "<$i>"; done; case "${(s:/:)p}" in (*b*) echo c;; esac; cat <<< "${(s:/:)p}"; cat <<X
+${(s:/:)p}
+X
+f "${(w)#p}" "${(ws:/:)#p}"; f "${(A)p}"; f "${(s:/:)u}" "${(s:/:)u-a/b}" "${(s:/:):-a/b/c}"; f "${(kvs:/:)ar}"; print "${(s:/:)p}"; f "${(l:3:s:/:)p}"; f "${(Ps:/:)${:-p}}"; f "${(s:/:e)p}"; f "${(V)p}"
+%%
+x='a b c'; p=c; print ${x[(iw)$p]} ${x[(rw)$p]} ${x[(w)2]} ${x[(iw)b]} ${x[(Iw)b]} ${x[(iw)zz]} ${x[(w)-1]} ${x[(w)2,3]} ${x[(i)b]} ${x[(ws: :)2]}
+print ${x[(Ib:0:)a]} ${x[(ib:3:)c]} ${x[(in:2:) ]}; a=(1 2 1); print ${a[(Ib:0:)1]} ${a[(ib:2:)1]} ${a[(in:2:)1]} ${a[(Ib:2:)1]}
+sep=,; l=(1 2); print -r -- "${(pj.$sep.)l} ${(pj.$nosep.)l} ${(pj.${sep}.)l} ${(j.$sep.)l} ${(pl.4..$sep.):-x} ${(ps.$sep.):-a,b}"
+print -r -- "${(q+):-$'\t\n\'\\a'}" "${:-$'x'}" "${x/$'a'/q}" "${(q+):-a'b}"
+%%
+x="a}b'c"; print -r -- "${x#'a}'}"; print -r -- "${x#a'}"; print -r -- "${x/'/Q}"; print -r -- "${x/$'\x62'/Q}"; print -r -- "${x//'}'/Q}" "${(q+):-'a}'}" "${:-'}'}" "${x#*\'}" "${x%'*}" ${x%\'*} "${x+it's}" "${x%$'\''*}"; print -r -- "${x//['b]/Q}"
+%%
+for c in {!..~} é; do for x in $c a$c ${c}a a${c}b; do print -r -- "${(q-)x} ${(q+)x} ${(q)x} ${(qq)x} ${(qqq)x} ${(qqqq)x} ${(b)x}"; done; done
+setopt extendedglob; x='a~b#c'; print -r -- "${(q-)x} ${(q+)x} ${(q)x}"; setopt rcquotes; x="a'b'"; print -r -- "${(q-)x} ${(q+)x} ${(q)x} ${(qq)x}"; x=$'\0001'; print -r -- ${(qqqq)x} ${(qqqq)${:-$'\0'}}
+%%
+typeset -A cs=(parameter h) h=(a 1 b 2); k=("${(@Pk)cs[parameter]}"); print $k; k=(${(kP)cs[parameter]}); print $k;  k=(${(kvP)cs[parameter]}); print $k; n=h; k=("${(@kP)n}"); print $k; k=(${(k)${(P)n}}); print $k; print ${${(P)n}[a]} ${(k)h[(R)1]} ${(Pk)n[1]}
+%%
+typeset -A cs=(parameter h) h=(a 1 b 2); n=h; print ${(k)${h}} , ${(k)${(P)n}} , "${(@k)${(P)n}}" , ${(kv)${(P)n}} , ${(k)${(P)n}/a/x} , ${(kP)${n}} , ${(k)${(@)h}}, ${(k)${(kv)h}} , ${(k)${(kP)n}} , ${(kP)${:-h}} , ${(@k)${(P)cs[parameter]}} , ${(k)${(P)n}[(R)1]} , ${(U)${(P)n}} , "${(k)${(P)n}}"
+%%
+k='~'; print ${~k} ${~k}/x a${~k}; k='=ls'; print ${~k:t}; k='/etc/hos*s'; print ${~k}; h='~/*'; print ${${:-$HOME/ab}:#${~h}}n; [[ $HOME/x == ${~h} ]]; echo $?; case $HOME in (~) echo 6;; esac
+%%
+typeset -F SECONDS=0; [[ $SECONDS == 0.<0->* ]]; echo $? ${#SECONDS}; SECONDS=5; echo ${SECONDS%.*}; f(){ local -F SECONDS=0; echo ${SECONDS%.*} ${#SECONDS}; SECONDS=9; }; f; echo ${SECONDS%.*} ${(t)SECONDS}; integer SECONDS; echo ${(t)SECONDS}
+%%
+a=(x y); alias q=w; print -r -- $aliases[q] "$aliases[q]x" $+aliases[q] $+aliases[no] $functions[nope]e $commands[ls]:t; g(){ :; }; print $+functions[g] "$+functions[h]" $parameters[a]; b=(xy z); print $b[1][1]
+%%
+for x in $'a\r' $'é\r' $'\e[A' $'\x7f' $'\x85' $'a\x85\r' "it's" "'" "a'" $'a\'\r' $'\u200b' $'\xff\n'; do print -r -- "${(q+)x}|${(q-)x}|${(qqqq)x}|${(q)x}|${(V)x}|${(qq)x}"; typeset -p x; typeset -A h=("$x" "$x"); typeset -p h; done
+%%
+function x_${^:-a b} { echo $0; }; x_a; list=(p q); function y_${^list} { echo $0; }; y_p; y_q; f(){ print $zsh_eval_context; eval 'print $ZSH_EVAL_CONTEXT'; }; f
+%%
+functions -M sq 1 1 msq; msq(){ (( $1 * $1 )); }; print $(( sq(7) + 1 )); echo a > o | cat; cat o; f(){ exec {fd}<o; read -u $fd l; print $l; exec {fd}<&-; }; f; echo {!..%} {x..~}; { echo one > o > p }; cat o p
+%%
+zmodload zsh/zutil zsh/parameter zsh/mathfunc; print $(( int(sqrt(16)) )); zmodload -e zsh/mathfunc; echo $?; zmodload -e zsh/nosuch; echo $?; zregexparse b e 'ab' /ab/; echo $?
+%%
+print -r -- ${(z):-'echo "a b" $(x y) | z; #c'}; print -rl -- ${(Z+C+):-'a #b'} ${(Z:n:):-$'a\nb'}; a=(${(z):-'if [[ -n x ]] { y }'}); print $#a
+%%
+for s in clean nab 'a n' cleann 'xnyn' ' b ' 'b:n'; do echo "$s" | IFS='\n' read -r a; echo "[$a]"; echo "$s" | IFS='\n' read -r a b; echo "[$a][$b]";  echo "$s" | IFS='\n' read -rA r; print -r -- "$#r ${(q@)r}"; done
+echo 'a:b:' | IFS=: read x; echo "[$x]"; echo 'a:b:' | IFS=: read x y; echo "[$x][$y]"; echo ' a b ' | IFS=' :' read x; echo "[$x]"; echo 'a b : ' | IFS=' :' read x; echo "[$x]"; echo 'a b : ' | IFS=' :' read x y; echo "[$x][$y]"; echo 'a : b : c :' | IFS=' :' read x y; echo "[$x][$y]"
+%%
+HISTSIZE=100; print -s 'echo one'; print -s 'echo two'; fc -l 1; fc -ln 2; fc -lr 1; fc -l one=1 1; fc -lm '*two*' 1; fc -l 7 9; echo $?; fc -l nope; echo $?; fc -P; echo $?
+%%
+zmodload zsh/pcre; pcre_compile -i "(a+)(?=b)(x)?"; pcre_study; pcre_match -b xAab; echo $? $MATCH "($match)" $#match $ZPCRE_OP; pcre_match -b -n 2 aabaab; echo $? $ZPCRE_OP; pcre_match -v v -a w -- caab; echo $v,$w; pcre_match zz; echo $?; pcre_match -n 9 a; echo $?
+pcre_compile -a 'b+'; pcre_match abb; echo $?; pcre_match bba; echo $? $MATCH; pcre_compile -x 'a b # c'; pcre_match ab; echo $?; pcre_compile -ax 'a b # c'; pcre_match ab; echo $?
+%%
+zmodload zsh/pcre; pcre_compile -s 'a.b'; pcre_match $'a\nb'; echo $?; pcre_compile -m '^b'; pcre_match $'a\nb'; echo $?; pcre_compile '('; echo $?; pcre_match; echo $?; pcre_match a; echo $?; pcre_compile; echo $?
+%%
+zmodload zsh/pcre
+[[ 日本語abc -pcre-match '本(?<x>.)(a)|(q)' ]]; echo $? $MATCH $MBEGIN $MEND $match $mbegin $mend $#match; [[ aab -pcre-match "a(a)" ]] && echo $match; [[ x -pcre-match '(y)?x' ]]; echo $#match "$match" $mbegin $mend; [[ x -pcre-match '(y)?x(z)?(x)?' ]]; echo $#match
+%%
+zmodload zsh/pcre
+unset match MATCH; setopt rematchpcre; [[ foobar =~ '(?<=foo)b\w' ]]; echo $? $MATCH $#match; [[ ABC =~ b ]]; echo $?; unsetopt casematch;  [[ ABC =~ b ]]; echo $? $MATCH; unsetopt rematchpcre; [[ ABC =~ b ]]; echo $? $MATCH; setopt casematch;  [[ ABC =~ b ]]; echo $?
+%%
+setopt bashrematch; [[ ABCd =~ '(B)(C)(e)?' ]]; echo $? $#BASH_REMATCH "$BASH_REMATCH[@]"; setopt rematchpcre;  [[ ABCd =~ '(B)(C)(e)?' ]]; echo $? $#BASH_REMATCH "$BASH_REMATCH[@]"
+%%
+unset match mbegin mend; [[ abcdefghijklmn =~ '(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)' ]]; echo $match, $mend; [[ a =~ '(a)|(b)' ]]; echo $#match "$match" $mbegin $mend; [[ a =~ a ]]; echo $#match
+%%
+zmodload zsh/pcre
+[[ ab -regex-match '(a)b' ]]; echo $? $match; setopt ksharrays; [[ ab =~ '(a)(b)' ]]; echo ${match[@]} ${mbegin[@]} ${mend[@]}
+while (( i++ < 3 )); do [[ a$i -pcre-match "a([$i])" ]] && echo $match; done
+%%
+eval 'echo *.nomatch; echo no'; echo "e $?"
+eval 'echo ${x!y}; echo no'; echo "e $?"
+eval '(( 1 + )); echo yes'; echo "e $?"
+eval 'typeset -r q=1; q=2; echo no'; echo "e $?"
+f() { eval 'echo *.nomatch; echo no'; echo "f $?"; }; f; echo "g $?"
+eval '[[ -foo ]]; echo $?'; eval '[[ a -foo b ]]; echo $?'; echo "e $?"
+eval 'echo $((1/0)); echo no'; echo "e $?"
+eval 'set -u; echo $nov; echo no'; echo "e $?"
+%%
+f(){ echo *.nomatch; echo no; }; g(){ f; echo "after f $?"; }; eval 'g; echo no'; echo "e $?"
+print 'echo *.nomatch; echo no' > src.x; source ./src.x; echo "s $?"
+. ./src.x; echo "s2 $?"; eval 'source ./src.x; echo no'; echo "e $?"
+x=$(echo *.nomatch; echo no); echo "c $?"; (echo *.nomatch; echo no); echo "sub $?"
+trap 'echo *.nomatch; echo no' USR1; kill -USR1 $$; echo "t $?"
+eval 'exit_() { return 3 }; exit_'; echo $?; { eval 'echo *.nomatch' } always { echo A $TRY_BLOCK_ERROR }; echo "h $?"
+{ echo *.nomatch } always { echo A $TRY_BLOCK_ERROR; TRY_BLOCK_ERROR=0 }; echo "i $?"
+eval 'echo ${zz:?gone}; echo no'; echo "j $?"
+echo last
+%%
+f() {
+  eval 'echo *.nomatch'
+  eval '
+nocmd1
+nocmd2 | cat
+g'
+  nocmd3
+  source ./src.z
+}
+g() { nocmd4
+nocmd5; eval nocmd6; eval 'print -r -- $0 $LINENO "${(%):-%N %i %x %I}"' }
+print 'nocmd7; g
+nocmd8; echo *.nomatch' > src.z
+f
+eval 'g'
+eval 'h() { nocmd9
+nocmd10 }; h'; h
+%%
+k() { echo $LINENO
+echo $LINENO; eval 'echo $LINENO
+echo $LINENO
+echo $funcstack / $functrace / $funcfiletrace / $funcsourcetrace
+m'; echo $LINENO; }
+m() { print -P '%i %I %N %x'; echo $functrace / $funcfiletrace; }
+k
+eval '
+k'
+print 'echo $LINENO; m; eval "echo \$LINENO; m"' > src.w; . ./src.w
+%%
+eval '[[ ab -regex-match "(a)b" ]]; echo $?'; echo "e $?"
+eval '[[ ab -pcre-match "(a)b" ]]; echo $?'; echo "e $?"
+[[ ab =~ b ]]; [[ ab -regex-match "(a)b" ]]; echo $? $match
+[[ ab -foo-match "(a)b" ]]; echo $?
+echo here
+%%
+# things around eval
+f() { eval 'return 3'; echo no; }; f; echo $?; eval 'return 4; echo no'; echo "r $?"
+g() { eval 'local x=1; typeset y=2'; echo $x $y; }; g; echo "[$x]"
+for i in 1 2 3; do eval '[[ $i == 2 ]] && continue'; echo $i; done; eval break; for i in 1 2; do eval break; done; echo $i
+eval 'x=(1 2'; echo $?; eval 'echo a; if'; echo $?; eval ''; echo $?; false; eval ''; echo $?; false; eval; echo $?
+set -e; eval 'false || true'; echo ok; f3() { eval 'false'; echo no; }; (f3; echo no); echo "no $?"
+%%
+trap 'echo zerr $LINENO $funcstack' ZERR; eval 'false'; f() { false; }; f; trap - ZERR
+TRAPZERR() { echo Z $funcstack; }; false; eval false; unfunction TRAPZERR
+h() { eval "eval 'print -rl -- \$funcstack \$functrace \$funcfiletrace \$funcsourcetrace \$zsh_eval_context'"; }; h
+eval 'i() { print $functrace; j; }; j() { print -l $funcfiletrace $funcsourcetrace; }'; i
+() { print $functrace $0 $funcfiletrace; eval 'print $functrace $0 $funcfiletrace'; } 
+fpath=($PWD); print 'print $functrace $LINENO $0
+eval "print \$functrace \$LINENO \$0"' > auto1; autoload -U auto1; auto1; auto1

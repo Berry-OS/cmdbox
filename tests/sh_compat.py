@@ -287,12 +287,12 @@ checks = 0
 
 def run(argv, text, mode, d):
     if mode == 'c':
-        return subprocess.run(argv + ['-c', text], capture_output=True, env=ref_env, timeout=10, input=b'', cwd=d)
+        return subprocess.run(argv + ['-c', text], capture_output=True, env=ref_env, timeout=10, start_new_session=True, input=b'', cwd=d)
     if mode == 'file':
         p = os.path.join(d, 'script.sh')
         open(p, 'w').write(text)
-        return subprocess.run(argv + [p], capture_output=True, env=ref_env, timeout=10, input=b'', cwd=d)
-    return subprocess.run(argv, capture_output=True, env=ref_env, timeout=10, input=text.encode(), cwd=d)
+        return subprocess.run(argv + [p], capture_output=True, env=ref_env, timeout=10, start_new_session=True, input=b'', cwd=d)
+    return subprocess.run(argv, capture_output=True, env=ref_env, timeout=10, start_new_session=True, input=text.encode(), cwd=d)
 
 for c in cases:
     for mode in ('c', 'file', 'stdin'):

@@ -156,10 +156,12 @@ pub const Sink = struct {
     write: *const fn (ctx: *anyopaque, data: []const u8) Error!void,
 };
 
+/// The last `dict_size` bytes, in a ring: a match never reaches further back (the decoder
+/// checks), so the ring is all the memory the window needs.
 pub const Window = struct {
     data: []u8,
-    len: usize = 0,
-    written: usize = 0,
+    pos: usize = 0, // where the next byte goes
+    written: usize = 0, // data[written..pos] has not gone to the sink yet
     dict_size: usize,
     total: u64 = 0, // bytes produced since creation
     dict_start: u64 = 0, // total at the last dictionary reset
@@ -167,8 +169,7 @@ pub const Window = struct {
 
     pub fn init(dict_size: usize, sink: Sink) Error!Window {
         const ds = @max(dict_size, 4096);
-        const cap = ds + @max(@min(ds, 4 << 20), 1 << 20);
-        const data = u.alloc.alloc(u8, cap) catch return error.NoMem;
+        const data = u.alloc.alloc(u8, ds) catch return error.NoMem;
         return .{ .data = data, .dict_size = ds, .sink = sink };
     }
 
@@ -181,46 +182,52 @@ pub const Window = struct {
     }
 
     pub fn flush(self: *Window) Error!void {
-        if (self.written < self.len) try self.sink.write(self.sink.ctx, self.data[self.written..self.len]);
-        self.written = self.len;
+        if (self.written < self.pos) try self.sink.write(self.sink.ctx, self.data[self.written..self.pos]);
+        self.written = self.pos;
     }
 
-    fn makeRoom(self: *Window) Error!void {
+    /// The end of the ring is reached: what is there goes out, and the next byte goes first.
+    fn wrap(self: *Window) Error!void {
         try self.flush();
-        const keep = @min(self.len, self.dict_size);
-        u.move(u8, self.data[0..keep], self.data[self.len - keep .. self.len]);
-        self.len = keep;
-        self.written = keep;
+        self.pos = 0;
+        self.written = 0;
     }
 
-    pub fn put(self: *Window, b: u8) Error!void {
-        if (self.len == self.data.len) try self.makeRoom();
-        self.data[self.len] = b;
-        self.len += 1;
+    pub inline fn put(self: *Window, b: u8) Error!void {
+        self.data[self.pos] = b;
+        self.pos += 1;
         self.total += 1;
+        if (self.pos == self.data.len) try self.wrap();
     }
 
     pub fn inDict(self: *const Window) u64 {
         return self.total - self.dict_start;
     }
 
+    /// The byte `dist` back (1-based, at most dict_size).
     pub fn back(self: *const Window, dist: usize) u8 {
-        // dist is 1-based
-        return self.data[self.len - dist];
+        return self.data[if (self.pos >= dist) self.pos - dist else self.pos + self.data.len - dist];
     }
 
     pub fn prevByte(self: *const Window) u8 {
         if (self.inDict() == 0) return 0;
-        return self.data[self.len - 1];
+        return self.back(1);
     }
 
     pub fn copyMatch(self: *Window, dist: usize, length: usize) Error!void {
-        var i: usize = 0;
-        while (i < length) : (i += 1) {
-            if (self.len == self.data.len) try self.makeRoom();
-            self.data[self.len] = self.data[self.len - dist];
-            self.len += 1;
-            self.total += 1;
+        const d = self.data;
+        var src = if (self.pos >= dist) self.pos - dist else self.pos + d.len - dist;
+        var left = length;
+        while (left > 0) {
+            // a stretch where neither end wraps; byte by byte, as the two may overlap
+            const n = @min(left, d.len - self.pos, d.len - src);
+            for (d[self.pos..][0..n], d[src..][0..n]) |*to, from| to.* = from;
+            self.pos += n;
+            self.total += n;
+            left -= n;
+            src += n;
+            if (src == d.len) src = 0;
+            if (self.pos == d.len) try self.wrap();
         }
     }
 };
@@ -243,7 +250,14 @@ const RangeDec = struct {
     inline fn norm(self: *RangeDec) Error!void {
         if (self.range < (1 << 24)) {
             self.range <<= 8;
-            self.code = (self.code << 8) | try self.src.byte();
+            const s = self.src;
+            const b = if (s.pos < s.end) blk: {
+                const x = s.buf[s.pos];
+                s.pos += 1;
+                s.total += 1;
+                break :blk x;
+            } else try s.byte();
+            self.code = (self.code << 8) | b;
         }
     }
 
@@ -261,7 +275,7 @@ const RangeDec = struct {
         return 1;
     }
 
-    fn direct(self: *RangeDec, n: u32) Error!u32 {
+    inline fn direct(self: *RangeDec, n: u32) Error!u32 {
         var r: u32 = 0;
         var i: u32 = 0;
         while (i < n) : (i += 1) {
@@ -275,14 +289,14 @@ const RangeDec = struct {
         return r;
     }
 
-    fn tree(self: *RangeDec, probs: []u16, bits: u5) Error!u32 {
+    inline fn tree(self: *RangeDec, probs: []u16, bits: u5) Error!u32 {
         var m: u32 = 1;
         var i: u5 = 0;
         while (i < bits) : (i += 1) m = (m << 1) | try self.bit(&probs[m]);
         return m - (@as(u32, 1) << bits);
     }
 
-    fn revTree(self: *RangeDec, probs: []u16, base: usize, bits: u5) Error!u32 {
+    inline fn revTree(self: *RangeDec, probs: []u16, base: usize, bits: u5) Error!u32 {
         var m: u32 = 1;
         var sym: u32 = 0;
         var i: u5 = 0;
@@ -294,7 +308,7 @@ const RangeDec = struct {
         return sym;
     }
 
-    fn len(self: *RangeDec, lp: *LenProbs, pos_state: usize) Error!usize {
+    inline fn len(self: *RangeDec, lp: *LenProbs, pos_state: usize) Error!usize {
         if (try self.bit(&lp.choice) == 0) return MATCH_MIN + try self.tree(&lp.low[pos_state], 3);
         if (try self.bit(&lp.choice2) == 0) return MATCH_MIN + 8 + try self.tree(&lp.mid[pos_state], 3);
         return MATCH_MIN + 16 + try self.tree(&lp.high, 8);
@@ -320,8 +334,19 @@ pub const Decoder = struct {
 
     /// Decode symbols until `limit` bytes were produced (limit == null: until end marker).
     /// Returns the number of bytes produced; `ended` tells whether an end marker was seen.
-    pub fn run(self: *Decoder, rd: *RangeDec, limit: ?u64, ended: *bool) Error!u64 {
+    pub fn run(self: *Decoder, rd_in: *RangeDec, limit: ?u64, ended: *bool) Error!u64 {
+        // range and code in registers: through the pointer every probability store would make
+        // the compiler load them again
+        var local = rd_in.*;
+        defer rd_in.* = local;
+        const rd = &local;
         const m = self.model;
+        var state: u8 = m.state;
+        var reps = m.reps;
+        defer {
+            m.state = state;
+            m.reps = reps;
+        }
         const w = self.win;
         const lc: u5 = @intCast(m.props.lc);
         const pb_mask: u64 = (@as(u64, 1) << @intCast(m.props.pb)) - 1;
@@ -331,7 +356,7 @@ pub const Decoder = struct {
         while (limit == null or produced < limit.?) {
             const pos = w.inDict();
             const pos_state: usize = @intCast(pos & pb_mask);
-            const st: usize = m.state;
+            const st: usize = state;
             if (try rd.bit(&m.is_match[st][pos_state]) == 0) {
                 // literal
                 const prev: u32 = w.prevByte();
@@ -339,8 +364,8 @@ pub const Decoder = struct {
                 const probs = m.literal[lit_base .. lit_base + 0x300];
                 var sym: u32 = 1;
                 if (st >= 7) {
-                    if (w.inDict() <= m.reps[0]) return error.Corrupt;
-                    var match_byte: u32 = w.back(m.reps[0] + 1);
+                    if (w.inDict() <= reps[0]) return error.Corrupt;
+                    var match_byte: u32 = w.back(reps[0] + 1);
                     var offs: u32 = 0x100;
                     while (sym < 0x100) {
                         match_byte <<= 1;
@@ -354,17 +379,17 @@ pub const Decoder = struct {
                 }
                 try w.put(@truncate(sym));
                 produced += 1;
-                m.state = if (st < 4) 0 else if (st < 10) @intCast(st - 3) else @intCast(st - 6);
+                state = if (st < 4) 0 else if (st < 10) @intCast(st - 3) else @intCast(st - 6);
                 continue;
             }
             var length: usize = 0;
             if (try rd.bit(&m.is_rep[st]) == 0) {
                 // simple match
-                m.reps[3] = m.reps[2];
-                m.reps[2] = m.reps[1];
-                m.reps[1] = m.reps[0];
+                reps[3] = reps[2];
+                reps[2] = reps[1];
+                reps[1] = reps[0];
                 length = try rd.len(&m.len, pos_state);
-                m.state = if (st < 7) 7 else 10;
+                state = if (st < 7) 7 else 10;
                 const slot: u32 = try rd.tree(&m.pos_slot[lenState(length)], 6);
                 var dist: u32 = slot;
                 if (slot >= 4) {
@@ -381,38 +406,38 @@ pub const Decoder = struct {
                     ended.* = true;
                     return produced;
                 }
-                m.reps[0] = dist;
+                reps[0] = dist;
             } else {
                 if (w.inDict() == 0) return error.Corrupt;
                 if (try rd.bit(&m.is_rep_g0[st]) == 0) {
                     if (try rd.bit(&m.is_rep0_long[st][pos_state]) == 0) {
                         // short rep
-                        m.state = if (st < 7) 9 else 11;
-                        if (w.inDict() <= m.reps[0]) return error.Corrupt;
-                        try w.put(w.back(m.reps[0] + 1));
+                        state = if (st < 7) 9 else 11;
+                        if (w.inDict() <= reps[0]) return error.Corrupt;
+                        try w.put(w.back(reps[0] + 1));
                         produced += 1;
                         continue;
                     }
                 } else {
                     var dist: u32 = 0;
                     if (try rd.bit(&m.is_rep_g1[st]) == 0) {
-                        dist = m.reps[1];
+                        dist = reps[1];
                     } else {
                         if (try rd.bit(&m.is_rep_g2[st]) == 0) {
-                            dist = m.reps[2];
+                            dist = reps[2];
                         } else {
-                            dist = m.reps[3];
-                            m.reps[3] = m.reps[2];
+                            dist = reps[3];
+                            reps[3] = reps[2];
                         }
-                        m.reps[2] = m.reps[1];
+                        reps[2] = reps[1];
                     }
-                    m.reps[1] = m.reps[0];
-                    m.reps[0] = dist;
+                    reps[1] = reps[0];
+                    reps[0] = dist;
                 }
                 length = try rd.len(&m.rep_len, pos_state);
-                m.state = if (st < 7) 8 else 11;
+                state = if (st < 7) 8 else 11;
             }
-            const dist1: usize = @as(usize, m.reps[0]) + 1;
+            const dist1: usize = @as(usize, reps[0]) + 1;
             if (w.inDict() < dist1 or dist1 > w.dict_size) return error.Corrupt;
             if (limit) |lm| if (produced + length > lm) return error.Corrupt;
             try w.copyMatch(dist1, length);

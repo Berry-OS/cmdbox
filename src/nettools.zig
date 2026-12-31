@@ -391,8 +391,6 @@ fn ifconfigErr(what: []const u8) u8 {
     return 255;
 }
 
-const help_text = "Usage:\n  ifconfig [-a] [-v] [-s] <interface> [[<AF>] <address>]\n  [add <address>[/<prefixlen>]]\n  [del <address>[/<prefixlen>]]\n  [[-]broadcast [<address>]]  [[-]pointopoint [<address>]]\n  [netmask <address>]  [dstaddr <address>]  [tunnel <address>]\n  [outfill <NN>] [keepalive <NN>]\n  [hw <HW> <address>]  [metric <NN>]  [mtu <NN>]\n  [[-]trailers]  [[-]arp]  [[-]allmulti]\n  [multicast]  [[-]promisc]\n  [mem_start <NN>]  [io_addr <NN>]  [irq <NN>]  [media <type>]\n  [txqueuelen <NN>]\n  [[-]dynamic]\n  [up|down] ...\n\n  <HW>=Hardware Type.\n  List of possible hardware types:\n    loop (Local Loopback) slip (Serial Line IP) cslip (VJ Serial Line IP)\n    slip6 (6-bit Serial Line IP) cslip6 (VJ 6-bit Serial Line IP) adaptive (Adaptive Serial Line IP)\n    ash (Ash) ether (Ethernet) ax25 (AMPR AX.25)\n    netrom (AMPR NET/ROM) rose (AMPR ROSE) tunnel (IPIP Tunnel)\n    ppp (Point-to-Point Protocol) hdlc ((Cisco)-HDLC) lapb (LAPB)\n    arcnet (ARCnet) dlci (Frame Relay DLCI) frad (Frame Relay Access Device)\n    sit (IPv6-in-IPv4) fddi (Fiber Distributed Data Interface) hippi (HIPPI)\n    irda (IrLAP) ec (Econet) x25 (generic X.25)\n    infiniband (InfiniBand) eui64 (Generic EUI-64)\n  <AF>=Address family. Default: inet\n  List of possible address families:\n    unix (UNIX Domain) inet (DARPA Internet) inet6 (IPv6)\n    ax25 (AMPR AX.25) netrom (AMPR NET/ROM) rose (AMPR ROSE)\n    ipx (Novell IPX) ddp (Appletalk DDP) ec (Econet)\n    ash (Ash) x25 (CCITT X.25)\n";
-
 pub fn ifconfig(args: []const []const u8) u8 {
     var all = false;
     var short = false;
@@ -400,7 +398,7 @@ pub fn ifconfig(args: []const []const u8) u8 {
     for (args) |a| {
         if (a.len > 1 and a[0] == '-' and rest.items.len == 0) {
             if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
-                u.err(help_text);
+                u.err(u.helpText("ifconfig"));
                 return 0;
             }
             if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "-V")) {
@@ -1411,8 +1409,6 @@ fn showUnix(cfg: *const NetCfg, o: *u.Vec(u8)) void {
     o.pushSlice(rows.items);
 }
 
-const netstat_usage = "usage: netstat [-vWeenNcCF] [<Af>] -r         netstat {-V|--version|-h|--help}\n       netstat [-vWnNcaeol] [<Socket> ...]\n       netstat { [-vWeenNac] -I[<Iface>] | [-veenNac] -i | [-cnNe] -M | -s [-6tuw] } [delay]\n\n        -r, --route              display routing table\n        -I, --interfaces=<Iface> display interface table for <Iface>\n        -i, --interfaces         display interface table\n        -g, --groups             display multicast group memberships\n        -s, --statistics         display networking statistics (like SNMP)\n        -M, --masquerade         display masqueraded connections\n\n        -v, --verbose            be verbose\n        -W, --wide               don't truncate IP addresses\n        -n, --numeric            don't resolve names\n        --numeric-hosts          don't resolve host names\n        --numeric-ports          don't resolve port names\n        --numeric-users          don't resolve user names\n        -N, --symbolic           resolve hardware names\n        -e, --extend             display other/more information\n        -p, --programs           display PID/Program name for sockets\n        -o, --timers             display timers\n        -c, --continuous         continuous listing\n\n        -l, --listening          display listening server sockets\n        -a, --all                display all sockets (default: connected)\n        -F, --fib                display Forwarding Information Base (default)\n        -C, --cache              display routing cache instead of FIB\n        -Z, --context            display SELinux security context for sockets\n\n  <Socket>={-t|--tcp} {-u|--udp} {-U|--udplite} {-S|--sctp} {-w|--raw}\n           {-x|--unix} --ax25 --ipx --netrom\n  <AF>=Use '-6|-4' or '-A <af>' or '--<af>'; default: inet\n  List of possible address families (which support routing):\n    inet (DARPA Internet) inet6 (IPv6) ax25 (AMPR AX.25) \n    netrom (AMPR NET/ROM) ipx (Novell IPX) ddp (Appletalk DDP) \n    x25 (CCITT X.25) \n";
-
 pub fn netstat(args: []const []const u8) u8 {
     var cfg = NetCfg{};
     var do_route = false;
@@ -1444,14 +1440,14 @@ pub fn netstat(args: []const []const u8) u8 {
             } else if (std.mem.eql(u8, n, "inet6")) {
                 cfg.v4 = false;
             } else if (std.mem.eql(u8, n, "route")) do_route = true else if (std.mem.eql(u8, n, "interfaces")) do_if = true else if (std.mem.eql(u8, n, "verbose") or std.mem.eql(u8, n, "symbolic") or std.mem.eql(u8, n, "continuous") or std.mem.eql(u8, n, "fib")) {} else if (std.mem.eql(u8, n, "help")) {
-                u.err(netstat_usage);
+                u.err(u.helpText("netstat"));
                 return 0;
             } else if (std.mem.eql(u8, n, "version")) {
                 u.out("net-tools 2.10\n");
                 return 0;
             } else {
                 u.errf("netstat: unrecognized option '{s}'\n", .{a});
-                u.err(netstat_usage);
+                u.err(u.helpText("netstat"));
                 return 1;
             }
             continue;
@@ -1508,7 +1504,7 @@ pub fn netstat(args: []const []const u8) u8 {
                 },
                 'v', 'N', 'c', 'F', 'C', 'Z' => {},
                 'h' => {
-                    u.err(netstat_usage);
+                    u.err(u.helpText("netstat"));
                     return 0;
                 },
                 'V' => {
@@ -1521,7 +1517,7 @@ pub fn netstat(args: []const []const u8) u8 {
                 },
                 else => {
                     u.errf("netstat: invalid option -- '{c}'\n", .{a[k]});
-                    u.err(netstat_usage);
+                    u.err(u.helpText("netstat"));
                     return 1;
                 },
             };

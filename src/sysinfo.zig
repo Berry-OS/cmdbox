@@ -4,6 +4,7 @@
 // id, uname, hostname with GNU coreutils / net-tools semantics
 const std = @import("std");
 const linux = std.os.linux;
+const own = @import("ownership.zig");
 const u = @import("util.zig");
 const c = @cImport({
     @cInclude("pwd.h");
@@ -44,15 +45,8 @@ const IdOpts = struct {
     zero: bool = false,
 };
 
-fn userName(uid: c.uid_t) ?[]const u8 {
-    const p = c.getpwuid(uid) orelse return null;
-    return std.mem.sliceTo(p.*.pw_name, 0);
-}
-
-fn groupNameOf(gid: c.gid_t) ?[]const u8 {
-    const g = c.getgrgid(gid) orelse return null;
-    return std.mem.sliceTo(g.*.gr_name, 0);
-}
+const userName = own.userName;
+const groupNameOf = own.groupName;
 
 fn printId(o: *u.Vec(u8), idn: u32, want_name: bool, is_user: bool) void {
     var tmp: [64]u8 = undefined;

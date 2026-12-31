@@ -308,7 +308,7 @@ fn filterFrom(a: *Args, links: bool) Fail!Filter {
                     continue :outer;
                 };
             }
-            if (same(w, "help")) return usage(if (links) kinds.link_usage else address_usage);
+            if (same(w, "help")) return usage(if (links) kinds.link_usage else u.helpText("ip-address"));
             const name = if (same(w, "dev")) try a.need() else w;
             if (dev != null) return k.garbage("dev", name);
             dev = name;
@@ -761,34 +761,6 @@ pub fn showAddr(m: nl.Message, full: bool) void {
     k.text("\n", .{});
 }
 
-// ---------------------------------------------------------------- ip address
-const address_usage =
-    \\Usage: ip address {add|change|replace} IFADDR dev IFNAME [ LIFETIME ]
-    \\                                                      [ CONFFLAG-LIST ]
-    \\       ip address del IFADDR dev IFNAME [mngtmpaddr]
-    \\       ip address flush [ dev IFNAME ] [ scope SCOPE-ID ] [ to PREFIX ]
-    \\                            [ FLAG-LIST ] [ label LABEL ] [ { up | down } ]
-    \\       ip address [ show [ dev IFNAME ] [ scope SCOPE-ID ] [ master DEVICE ]
-    \\                         [ nomaster ]
-    \\                         [ type TYPE ] [ to PREFIX ] [ FLAG-LIST ]
-    \\                         [ label LABEL ] [ { up | down } ] [ vrf NAME ]
-    \\                         [ proto ADDRPROTO ] ]
-    \\IFADDR := PREFIX | ADDR peer PREFIX
-    \\          [ broadcast ADDR ] [ anycast ADDR ]
-    \\          [ label IFNAME ] [ scope SCOPE-ID ] [ metric METRIC ]
-    \\          [ proto ADDRPROTO ]
-    \\SCOPE-ID := [ host | link | global | NUMBER ]
-    \\FLAG-LIST := [ FLAG-LIST ] FLAG
-    \\FLAG  := [ permanent | dynamic | secondary | primary |
-    \\           [-]tentative | [-]deprecated | [-]dadfailed | temporary |
-    \\           CONFFLAG-LIST ]
-    \\CONFFLAG-LIST := [ CONFFLAG-LIST ] CONFFLAG
-    \\CONFFLAG  := [ home | nodad | mngtmpaddr | noprefixroute | autojoin ]
-    \\LIFETIME := [ valid_lft LFT ] [ preferred_lft LFT ]
-    \\LFT := forever | SECONDS
-    \\ADDRPROTO := [ NAME | NUMBER ]
-    \\
-;
 fn address(a: *Args) Fail!void {
     const Do = enum { add, change, replace, delete, show, flush, help };
     const w = a.next() orelse {
@@ -806,7 +778,7 @@ fn address(a: *Args) Fail!void {
             try show(&f);
         },
         .flush => try flushAddrs(a),
-        .help => return usage(address_usage),
+        .help => return usage(u.helpText("ip-address")),
     }
 }
 fn seconds(a: *Args, comptime what: []const u8) Fail!u32 {
@@ -845,7 +817,7 @@ fn editAddr(a: *Args, kind: u16, flags: u16) Fail!void {
             const p = try a.need();
             proto = k.numberOf(.address_protocol, p) orelse return k.wrong(p, "\"proto\" value is invalid");
         } else if (same(w, "home")) bits |= 0x10 else if (same(w, "nodad")) bits |= 0x02 else if (same(w, "mngtmpaddr")) bits |= 0x100 else if (same(w, "noprefixroute")) bits |= 0x200 else if (same(w, "autojoin")) bits |= 0x400 else if (same(w, "optimistic")) bits |= 0x04 else {
-            if (same(w, "help")) return usage(address_usage);
+            if (same(w, "help")) return usage(u.helpText("ip-address"));
             const t = if (same(w, "local")) try a.need() else w;
             if (local != null) return k.garbage("local", t);
             local = try k.needPrefix(t, h.family);

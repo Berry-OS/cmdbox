@@ -65,7 +65,7 @@ try:
                 bad += 1
                 print('FAIL', f'-j{jobs}', args, one[0], many[0], len(one[1]), len(many[1]), one[2][:300], many[2][:300])
     # a reader that goes away takes the workers with it
-    p = subprocess.Popen([box, 'rg', '-j8', '-uuu', '.'], cwd=root, stdout=subprocess.PIPE)
+    p = subprocess.Popen([box, 'rg', '-j8', '-uuu', '.'], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     p.stdout.read(100)
     p.stdout.close()
     p.wait(20)

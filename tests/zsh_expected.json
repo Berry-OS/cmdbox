@@ -262,7 +262,7 @@
 "print -l a b | { read x; echo got $x; cat }; { echo 1; echo 2 } | tail -1; (echo sub; exit 2) || echo $?; echo a; echo b & wait; f() { echo $1 } ; f x | cat; true && echo y || echo n; time -p true 2>/dev/null; echo $?": [
 "got a\nb\n2\nsub\n2\na\nb\nx\ny\n127\n",
 0,
-"-p true 2> /dev/null  0.00s user 0.00s system 76% cpu 0.000 total\n"
+"-p true 2> /dev/null  0.00s user 0.00s system 79% cpu 0.000 total\n"
 ],
 "echo $x[1] \"$x[1]\" $#x; unset a; a[3]=z; echo $#a; typeset -a e; echo $#e \"[$e]\"; e+=x; echo $e; x=1; x+=2; echo $x; integer n=1; n+=2; echo $n; n=n*4; echo $n; float q=1; (( q /= 4 )); echo $(( q ))": [
 " 0\n3\n0 []\nx\n12\n3\n12\n0.25\n",
@@ -331,6 +331,556 @@
 ],
 "typeset -A m; m[a\\ b]=1; m[x]=2; for k in \"${(@ko)m}\"; do echo \"[$k] $m[$k]\"; done; echo ${m[(r)2]} ${m[(k)x]} ${m[(I)x*]} ${m[(R)1]}; key=x; echo $m[$key]; (( m[$key]++ )); echo $m[x]; m+=(z 9); echo $#m; m=(); echo $#m; echo ${(kv)m}.": [
 "[a\\ b] 1\n[x] 2\n2 2 x 1\n2\n3\n3\n0\n.\n",
+0,
+""
+],
+"x=1; case $x in 1) echo a ;& 2) echo b;; esac": [
+"a\nb\n",
+0,
+""
+],
+"x=1; case $x in (1) echo a ;& (2) echo b ;| (*) echo c;; esac": [
+"a\nb\nc\n",
+0,
+""
+],
+"x=1; case $x in\n 1) echo a\n   ;&\n 2) echo b;;\nesac": [
+"a\nb\n",
+0,
+""
+],
+"x=1; case $x in 1) if true; then echo a; fi;& 2) echo b;; esac": [
+"a\nb\n",
+0,
+""
+],
+"x=1; case $x in 1);& 2) echo b;; esac": [
+"b\n",
+0,
+""
+],
+"x=1; case $x in 1) {echo a};| 1) echo b;; esac": [
+"a\nb\n",
+0,
+""
+],
+"alias -- -='cd -'; alias -- -": [
+"-='cd -'\n",
+0,
+""
+],
+"s=\"ab%15<..<%~%<<\"; cd /usr/share; print -P \"$s\"": [
+"ab/usr/share\n",
+0,
+""
+],
+"f(){ print -Pn \"\\e]1;${1:q}\\a\" | od -c | head -3; }; f \"%15<..<%~%<<\"; f 'echo V=$X'": [
+"0000000 033   ]   1   ;   ~  \\a\n0000006\n0000000 033   ]   1   ;   e   c   h   o       V   =   $   X  \\a\n0000016\n",
+0,
+""
+],
+"zmodload zsh/langinfo; echo $langinfo[CODESET]": [
+"UTF-8\n",
+0,
+""
+],
+"autoload -Uz zrecompile bashcompinit; bashcompinit; echo $? $+functions[complete]": [
+"0 1\n",
+0,
+""
+],
+"cd /; builtin cd -q /usr; pwd": [
+"/usr\n",
+0,
+""
+],
+"(sleep 0 &); sleep 0 &!; sleep 0 &|; echo ok": [
+"ok\n",
+0,
+""
+],
+"a=\"x y\"; echo ${(V)a} ${(q-)a} ${(q+)a}": [
+"x y 'x y' 'x y'\n",
+0,
+""
+],
+"typeset -gA h; h=(a 1 b 2); for k v in ${(kv)h}; do echo $k-$v; done": [
+"a-1\nb-2\n",
+0,
+""
+],
+"emulate -L zsh -o extended_glob -o no_aliases; echo $options[extendedglob]": [
+"on\n",
+0,
+""
+],
+"f(){ emulate -L zsh; setopt local_options; local -a match mbegin mend; [[ foobar = (#b)(foo)(*) ]] || [[ foobar = foo* ]]; echo $?; }; f": [
+"0\n",
+0,
+""
+],
+"print '\\<a\\q\\$\\ b'; print -P '\\<a\\q\\$\\ b'; print -R '\\<a'; print -rP '\\<a'": [
+"<aq$ b\n<aq$ b\n\\<a\n\\<a\n",
+0,
+""
+],
+"print '%\\<'; print -P '%15\\<..\\<%~%\\<\\<'": [
+"%<\n~\n",
+0,
+""
+],
+"echo '\\<a\\q\\$\\ b'; print -n '\\-\\c'; print -- '\\M-a\\C-a\\^a' | od -c": [
+"\\<a\\q\\$\\ b\n-0000000 341 001   ^   a  \\n\n0000005\n",
+0,
+""
+],
+"print -z x; print -s 'a\\ b'; print -l 'a\\ b' 'c\\zd'": [
+"a b\nczd\n",
+0,
+""
+],
+"printf '%b\\n' 'a\\ b\\q'": [
+"a\\ b\\q\n",
+0,
+""
+],
+"{echo a}; {echo b; echo c}": [
+"a\nb\nc\n",
+0,
+""
+],
+"{a,b}; echo $?": [
+"127\n",
+0,
+"zsh:1: command not found: a,b\n"
+],
+"echo {a,b} {; f() {echo x}; f": [
+"a b {\nx\n",
+0,
+""
+],
+"autoload -U +X bashcompinit && bashcompinit; echo $+functions[complete]": [
+"1\n",
+0,
+""
+],
+"unalias -- foo; hash -- x=/bin/ls; which x; unhash -- x; functions -- nofn; echo $?": [
+"/bin/ls\n1\n",
+0,
+"zsh:unalias:1: no such hash table element: foo\n"
+],
+"zstyle -- ':a' b c; zstyle -L; whence -- ls; whence -v -- cd": [
+"zstyle :a b c\n/usr/bin/ls\ncd is a shell builtin\n",
+0,
+""
+],
+"if [[ -n a ]] {echo y} else {echo n}": [
+"y\n",
+0,
+""
+],
+"for x (1 2) {echo $x}; repeat 2 {echo r}; while (( i++ < 2 )) {echo w}": [
+"1\n2\nr\nr\nw\nw\n",
+0,
+""
+],
+"print '\\q\\ \\M-a' | od -c; print -P '%F{red}x%f\\n%B\\-'": [
+"0000000   q     341  \\n\n0000004\n\u001b[31mx\u001b[39m\n\u001b[1m-\n",
+0,
+""
+],
+"x=}; echo \"[$x]\"": [
+"[}]\n",
+0,
+""
+],
+"echo a}b": [
+"a}b\n",
+0,
+""
+],
+"echo }": [
+"",
+1,
+"zsh:1: parse error near `}'\n"
+],
+"echo x{a,b}y z{1..3} {a}{b,c}; f(){ echo ${1}} }; f 1": [
+"",
+1,
+"zsh:1: parse error near `}'\n"
+],
+"echo -- -a; print -- -a; cd -- /; pwd; pushd -- /usr; echo $?": [
+"-- -a\n-a\n/\n0\n",
+0,
+""
+],
+"echo a}": [
+"",
+1,
+"zsh:1: parse error near `}'\n"
+],
+"echo a};echo x": [
+"",
+1,
+"zsh:1: parse error near `}'\n"
+],
+"echo x=} ; y=a}; echo $y": [
+"",
+1,
+"zsh:1: parse error near `}'\n"
+],
+"echo a}} b": [
+"",
+1,
+"zsh:1: parse error near `}'\n"
+],
+"echo '%F{red}x' %F{red} a\"b\"} c": [
+"",
+1,
+"zsh:1: parse error near `}'\n"
+],
+"{ echo a}b }": [
+"a}b\n",
+0,
+""
+],
+"{ echo a};echo b }": [
+"",
+1,
+"zsh:1: parse error near `}'\n"
+],
+"{ x=} ; echo 1 }; echo \"[$x]\"": [
+"1\n[}]\n",
+0,
+""
+],
+"{ echo a}&& echo c": [
+"a\nc\n",
+0,
+""
+],
+"{ echo a}|cat; (echo q})": [
+"",
+1,
+"zsh:1: parse error near `}'\n"
+],
+"x=\"${UNSET:+{}:-\\{}\"; echo \"$x\"": [
+":-\\{}\n",
+0,
+""
+],
+"c=1; echo \"x${${(%):-%F{$c\\}}#?\\[}y\" \"${(%):-%F{red\\}}\" | od -c": [
+"0000000   x   3   1   m   y     033   [   3   1   m  \\n\n0000014\n",
+0,
+""
+],
+"echo \"${${UNSET:+{}:-\\{}\" \"${x:-{a}}\" \"${x:-{a}\"": [
+"\\{ {a} {a\n",
+0,
+""
+],
+"b='%K{red}x%k'; echo \"${b//(%K{[^\\\\\\}]#\\}|%k)/}\"; setopt extendedglob; echo \"${b//(%K{[^\\\\\\}]#\\}|%k)/}\"": [
+"%K{red}x\nx\n",
+0,
+""
+],
+"case a; in a) echo 1;; esac; case (a|b) in (a) echo no;; (*) echo $?;; esac": [
+"1\n0\n",
+0,
+""
+],
+"if true; then; echo a; fi; ; echo b": [
+"a\nb\n",
+0,
+""
+],
+"; ; echo a;;": [
+"",
+1,
+"zsh:1: parse error near `;;'\n"
+],
+"set -- a b c d; for 1 2 in $@; do echo $1$2; done; for 1; do echo $1; done": [
+"ab\ncd\nc\nd\nc\nd\n",
+0,
+""
+],
+"foreach c (a b); do echo $c; done; foreach c (a b); echo $c; end": [
+"a\nb\na\nb\n",
+0,
+""
+],
+"for c (a b); do echo $c; done; for c (a b) do echo $c; done": [
+"a\nb\na\nb\n",
+0,
+""
+],
+"if [[ -n a ]] {echo y} elif true {echo z} else {echo n}; if (( 0 )) { echo y } elif true {echo z}": [
+"",
+1,
+"zsh:1: parse error near `}'\n"
+],
+"until (( i++ > 1 )) {echo u}; case x {(x) echo c;;}; {echo t} always {echo al}": [
+"u\nu\nc\nt\nal\n",
+0,
+""
+],
+"hash x=/bin/ls; which x; whence x; whence -v x; (( $+commands[x] )) && echo yes": [
+"/bin/ls\n/bin/ls\nx is hashed to /bin/ls\nyes\n",
+0,
+""
+],
+"case abSRC in\n *(SRC|DST|TARGET|URL*PATH)*)\n   args+=(\n   'x y'\n   )\n ;;\n *URL*) echo no ;;\nesac; print -l $args": [
+"x y\n",
+0,
+""
+],
+"if true\nthen\n if ! [[ -z $d ]] && printf \"%s\" y\n local s=3\n echo $s\nfi": [
+"3\n",
+0,
+""
+],
+"function f { case $1 in (x) echo x;; esac }\nf x": [
+"x\n",
+0,
+""
+],
+"print -Pn \"\\e]2;${${:-a b}:q}\\a\" | od -c": [
+"0000000 033   ]   2   ;   a       b  \\a\n0000010\n",
+0,
+""
+],
+"a=1 ; ; b=2\n; echo $a$b": [
+"12\n",
+0,
+""
+],
+"echo \"${x:-a\\}b}\" \"${x:-a\\{b}\" ${x:-a\\}b} \"${x:-a\\qb}\" \"${x:-a\\\\b}\" \"${x:-\\\"q\\\"}\" \"${x:+}\\}\"": [
+"a}b a\\{b a}b a\\qb a\b \"q\" \\}\n",
+0,
+""
+],
+"echo \"${(%):-%F{red\\}}\" | od -c | head -2": [
+"0000000 033   [   3   1   m  \\n\n0000006\n",
+0,
+""
+],
+"v='a}b'; echo \"${v//\\}/X}\" \"${v%\\}*}\" \"${v/\\}/\\}\\}}\"": [
+"aXb a a}}b\n",
+0,
+""
+],
+"set -- a b c; for 2 in q; do echo $2 $#; done; echo $@": [
+"q 3\na q c\n",
+0,
+""
+],
+"svn() { cat <<'X'\n *(SRC|DST)*) y\nX\n}\nf() { case $1 in\n              *(SRC|DST|URL*PATH)*)\n                args+=(\n\t          '*: : _alternative \"files:file:_files\"'\n\t        )\n\t      ;;\n              *URL*) args+=( ':URL:_svn_urls' ) ;;\nesac; print -r -- $args }; f aURLbPATH; f xURL": [
+"*: : _alternative \"files:file:_files\"\n*: : _alternative \"files:file:_files\" :URL:_svn_urls\n",
+0,
+""
+],
+"parts=(a b c); print -l ${:-{1..$#parts}} ${(@)${:-{$#parts..1}}/(#m)*/x$MATCH}": [
+"1\n2\n3\n3\n2\n1\n",
+0,
+""
+],
+"print -l \"${:-{1..3}}\" ${x:-a{b,c}d} ${${:-{a,b}}}": [
+"{1..3}\nabd\nacd\na\nb\n",
+0,
+""
+],
+"x=${:-{1..3}}; echo $x; y=(${:-{1..3}}); echo $#y": [
+"1 2 3\n3\n",
+0,
+""
+],
+"typeset -A H; : ${H[path]:=x} ${H[a-b]:=fg=red,bold}; echo ${(kv)H}": [
+"path x a-b fg=red,bold\n",
+0,
+""
+],
+"typeset -A H; read \"H[a b]\" c <<< \"x y\"; echo ${(kv)H} $c; typeset -a z; read \"z[2]\" <<< q; echo $#z; vared -h 2>/dev/null; echo ${H[q]:=r}${H[q]}": [
+"a b x y\n2\nrr\n",
+0,
+""
+],
+"a=(1 2 3); echo ${a[5]:=x} $#a ${a[2]:=y}; echo \"${b[2]=q}\" $#b": [
+"x 5 2\nq 2\n",
+0,
+""
+],
+"print -rC1 -- a b c; print -C2 a b c d": [
+"a\nb\nc\na  c\nb  d\n",
+0,
+""
+],
+"f() { function g\"${1:-}\"() { echo g $0 }; function h$1 { echo h }; }; f x; gx; hx; f; g; k\"y\"() { echo ky }; ky": [
+"g gx\nh\ng g\nky\n",
+0,
+""
+],
+"function a b { echo $0 }; a; b; function { echo anon $1 } q": [
+"a\nb\nanon q\n",
+0,
+""
+],
+"typeset -F t=10; [[ $t == (|+)<->(|.<->)(|[eE](|-|+)<->) ]]; echo $? $t; t2=10.0000000000; [[ $t2 == <->(|.<->) ]]; echo $?; [[ 10.5 == <->.<-> ]]; echo $?; [[ 10.0000000000 == <->.<-> ]]; echo $?": [
+"0 10.0000000000\n0\n0\n0\n",
+0,
+""
+],
+"setopt extendedglob; [[ 10.0000000000 == (|+)<->(|.<->)(|[eE](|-|+)<->) ]]; echo $?": [
+"0\n",
+0,
+""
+],
+"f(){ print -r -- $# \"${(@q)@}\"; }; p='a//b/'; l=$'x\\n\\ny\\n'\nf \"${(s:/:)p}\"; f ${(s:/:)p}; f \"${(@s:/:)p}\"; f \"${(f)l}\"; f ${(f)l}; f \"${(@f)l}\"; f \"q${(f)l}r\"; f \"${(s: :)${(f)l}}\"; f \"${(j:,:)${(f)l}}\"; f \"${(j:,:s:/:)p}\"; f \"${(z)p}\"; f \"${=l}\"; f \"${(s:/:u)p}\"; f \"${(us:/:)p}\"; f \"${(os:/:)p}\"; f \"${(ps:/:)p}\"; f \"${(0)p}\"; f \"${(s:/:Q)p}\"; f \"${(s::)p}\"; f \"${${(s:/:)p}[1]}\" \"${${(s:/:)p}}\" \"${#${(s:/:)p}}\"; f \"${(s:/:)p[1,3]}\"; f \"${(s:/:)p#a}\"; f \"${(s:/:)p/a/z}\"; f \"${(Us:/:)p}\"; ar=(a/b c/d); f \"${(s:/:)ar}\"; f \"${(@s:/:)ar}\"; f ${(s:/:)ar}; f \"${(s:/:)ar[@]}\"; f \"${(s:/:)ar[1]}\"; f \"${(f)$(print -l a b '' c)}\"; f \"$(print a)${(s:/:)p}\"; v=\"${(f)l}\"; f \"$v\"; v=\"${(s:/:)p}\"; f \"$v\"; v=(${(s:/:)p}); f \"$v[@]\"; v=(\"${(s:/:)p}\"); f \"$v[@]\"; typeset w=\"${(s:/:)p}\"; f \"$w\"; for i in \"${(s:/:)p}\"; do print -r \"<$i>\"; done; case \"${(s:/:)p}\" in (*b*) echo c;; esac; cat <<< \"${(s:/:)p}\"; cat <<X\n${(s:/:)p}\nX\nf \"${(w)#p}\" \"${(ws:/:)#p}\"; f \"${(A)p}\"; f \"${(s:/:)u}\" \"${(s:/:)u-a/b}\" \"${(s:/:):-a/b/c}\"; f \"${(kvs:/:)ar}\"; print \"${(s:/:)p}\"; f \"${(l:3:s:/:)p}\"; f \"${(Ps:/:)${:-p}}\"; f \"${(s:/:e)p}\"; f \"${(V)p}\"": [
+"3 a b ''\n2 a b\n4 a '' b ''\n3 x y ''\n2 x y\n4 x '' y ''\n3 qx y r\n2 x y\n1 x,y\n3 a b ''\n1 a//b/\n3 x y ''\n2 a b\n2 a b\n3 '' a b\n3 a b ''\n1 a//b/\n3 a b ''\n5 a / / b /\n3 a a\\ b 2\n2 a ''\n3 '' b ''\n3 z b ''\n3 A B ''\n3 a b\\ c d\n4 a b c d\n3 a b\\ c d\n3 a b\\ c d\n2 a b\n3 a b c\n3 aa b ''\n1 x$'\\n'$'\\n'y$'\\n'\n1 a//b/\n2 a b\n3 a b ''\n1 a//b/\n<a>\n<b>\n<>\nc\na//b/\na//b/\n2 1 3\n1 a//b/\n6 '' a b a b c\n3 a b\\ c d\na b \n4 \\ \\ a \\ \\ \\  \\ \\ b \\ \\ \\ \n3 a b ''\n3 a b ''\n1 a//b/\n",
+0,
+""
+],
+"x='a b c'; p=c; print ${x[(iw)$p]} ${x[(rw)$p]} ${x[(w)2]} ${x[(iw)b]} ${x[(Iw)b]} ${x[(iw)zz]} ${x[(w)-1]} ${x[(w)2,3]} ${x[(i)b]} ${x[(ws: :)2]}\nprint ${x[(Ib:0:)a]} ${x[(ib:3:)c]} ${x[(in:2:) ]}; a=(1 2 1); print ${a[(Ib:0:)1]} ${a[(ib:2:)1]} ${a[(in:2:)1]} ${a[(Ib:2:)1]}\nsep=,; l=(1 2); print -r -- \"${(pj.$sep.)l} ${(pj.$nosep.)l} ${(pj.${sep}.)l} ${(j.$sep.)l} ${(pl.4..$sep.):-x} ${(ps.$sep.):-a,b}\"\nprint -r -- \"${(q+):-$'\\t\\n\\'\\\\a'}\" \"${:-$'x'}\" \"${x/$'a'/q}\" \"${(q+):-a'b}\"": [
+"5 c b 3 3 0 c b 3 b\n1 5 4\n1 3 3 1\n1,2 1$nosep2 1${sep}2 1$sep2 ,,,x a b\n'$'\\''\\t\\n\\'\\''\\a'\\' $'x' q b c 'a'\\''b'\n",
+0,
+""
+],
+"x=\"a}b'c\"; print -r -- \"${x#'a}'}\"; print -r -- \"${x#a'}\"; print -r -- \"${x/'/Q}\"; print -r -- \"${x/$'\\x62'/Q}\"; print -r -- \"${x//'}'/Q}\" \"${(q+):-'a}'}\" \"${:-'}'}\" \"${x#*\\'}\" \"${x%'*}\" ${x%\\'*} \"${x+it's}\" \"${x%$'\\''*}\"; print -r -- \"${x//['b]/Q}\"": [
+"a}b'c'}\na}b'c\na}bQc\na}Q'c\na}bc'/Q} \\''a''} ''} c a}b a}b it's a}b\na}QQc\n",
+0,
+""
+],
+"for c in {!..~} \u00e9; do for x in $c a$c ${c}a a${c}b; do print -r -- \"${(q-)x} ${(q+)x} ${(q)x} ${(qq)x} ${(qqq)x} ${(qqqq)x} ${(b)x}\"; done; done\nsetopt extendedglob; x='a~b#c'; print -r -- \"${(q-)x} ${(q+)x} ${(q)x}\"; setopt rcquotes; x=\"a'b'\"; print -r -- \"${(q-)x} ${(q+)x} ${(q)x} ${(qq)x}\"; x=$'\\0001'; print -r -- ${(qqqq)x} ${(qqqq)${:-$'\\0'}}": [
+"! ! ! '!' \"!\" $'\\!' !\na! a! a! 'a!' \"a!\" $'a\\!' a!\n!a !a !a '!a' \"!a\" $'\\!a' !a\na!b a!b a!b 'a!b' \"a!b\" $'a\\!b' a!b\n'\"' '\"' \\\" '\"' \"\\\"\" $'\"' \"\n'a\"' 'a\"' a\\\" 'a\"' \"a\\\"\" $'a\"' a\"\n'\"a' '\"a' \\\"a '\"a' \"\\\"a\" $'\"a' \"a\n'a\"b' 'a\"b' a\\\"b 'a\"b' \"a\\\"b\" $'a\"b' a\"b\n'#' '#' \\# '#' \"#\" $'#' \\#\n'a#' 'a#' a\\# 'a#' \"a#\" $'a#' a\\#\n'#a' '#a' \\#a '#a' \"#a\" $'#a' \\#a\n'a#b' 'a#b' a\\#b 'a#b' \"a#b\" $'a#b' a\\#b\n'$' '$' \\$ '$' \"\\$\" $'$' $\n'a$' 'a$' a\\$ 'a$' \"a\\$\" $'a$' a$\n'$a' '$a' \\$a '$a' \"\\$a\" $'$a' $a\n'a$b' 'a$b' a\\$b 'a$b' \"a\\$b\" $'a$b' a$b\n% % % '%' \"%\" $'%' %\na% a% a% 'a%' \"a%\" $'a%' a%\n%a %a %a '%a' \"%a\" $'%a' %a\na%b a%b a%b 'a%b' \"a%b\" $'a%b' a%b\n'&' '&' \\& '&' \"&\" $'&' &\n'a&' 'a&' a\\& 'a&' \"a&\" $'a&' a&\n'&a' '&a' \\&a '&a' \"&a\" $'&a' &a\n'a&b' 'a&b' a\\&b 'a&b' \"a&b\" $'a&b' a&b\n\\' \\' \\' ''\\''' \"'\" $'\\'' '\na\\' 'a'\\' a\\' 'a'\\''' \"a'\" $'a\\'' a'\n\\'a \\''a' \\'a ''\\''a' \"'a\" $'\\'a' 'a\na\\'b 'a'\\''b' a\\'b 'a'\\''b' \"a'b\" $'a\\'b' a'b\n'(' '(' \\( '(' \"(\" $'(' \\(\n'a(' 'a(' a\\( 'a(' \"a(\" $'a(' a\\(\n'(a' '(a' \\(a '(a' \"(a\" $'(a' \\(a\n'a(b' 'a(b' a\\(b 'a(b' \"a(b\" $'a(b' a\\(b\n')' ')' \\) ')' \")\" $')' \\)\n'a)' 'a)' a\\) 'a)' \"a)\" $'a)' a\\)\n')a' ')a' \\)a ')a' \")a\" $')a' \\)a\n'a)b' 'a)b' a\\)b 'a)b' \"a)b\" $'a)b' a\\)b\n'*' '*' \\* '*' \"*\" $'*' \\*\n'a*' 'a*' a\\* 'a*' \"a*\" $'a*' a\\*\n'*a' '*a' \\*a '*a' \"*a\" $'*a' \\*a\n'a*b' 'a*b' a\\*b 'a*b' \"a*b\" $'a*b' a\\*b\n+ + + '+' \"+\" $'+' +\na+ a+ a+ 'a+' \"a+\" $'a+' a+\n+a +a +a '+a' \"+a\" $'+a' +a\na+b a+b a+b 'a+b' \"a+b\" $'a+b' a+b\n, , , ',' \",\" $',' ,\na, a, a, 'a,' \"a,\" $'a,' a,\n,a ,a ,a ',a' \",a\" $',a' ,a\na,b a,b a,b 'a,b' \"a,b\" $'a,b' a,b\n- - - '-' \"-\" $'-' -\na- a- a- 'a-' \"a-\" $'a-' a-\n-a -a -a '-a' \"-a\" $'-a' -a\na-b a-b a-b 'a-b' \"a-b\" $'a-b' a-b\n. . . '.' \".\" $'.' .\na. a. a. 'a.' \"a.\" $'a.' a.\n.a .a .a '.a' \".a\" $'.a' .a\na.b a.b a.b 'a.b' \"a.b\" $'a.b' a.b\n/ / / '/' \"/\" $'/' /\na/ a/ a/ 'a/' \"a/\" $'a/' a/\n/a /a /a '/a' \"/a\" $'/a' /a\na/b a/b a/b 'a/b' \"a/b\" $'a/b' a/b\n0 0 0 '0' \"0\" $'0' 0\na0 a0 a0 'a0' \"a0\" $'a0' a0\n0a 0a 0a '0a' \"0a\" $'0a' 0a\na0b a0b a0b 'a0b' \"a0b\" $'a0b' a0b\n1 1 1 '1' \"1\" $'1' 1\na1 a1 a1 'a1' \"a1\" $'a1' a1\n1a 1a 1a '1a' \"1a\" $'1a' 1a\na1b a1b a1b 'a1b' \"a1b\" $'a1b' a1b\n2 2 2 '2' \"2\" $'2' 2\na2 a2 a2 'a2' \"a2\" $'a2' a2\n2a 2a 2a '2a' \"2a\" $'2a' 2a\na2b a2b a2b 'a2b' \"a2b\" $'a2b' a2b\n3 3 3 '3' \"3\" $'3' 3\na3 a3 a3 'a3' \"a3\" $'a3' a3\n3a 3a 3a '3a' \"3a\" $'3a' 3a\na3b a3b a3b 'a3b' \"a3b\" $'a3b' a3b\n4 4 4 '4' \"4\" $'4' 4\na4 a4 a4 'a4' \"a4\" $'a4' a4\n4a 4a 4a '4a' \"4a\" $'4a' 4a\na4b a4b a4b 'a4b' \"a4b\" $'a4b' a4b\n5 5 5 '5' \"5\" $'5' 5\na5 a5 a5 'a5' \"a5\" $'a5' a5\n5a 5a 5a '5a' \"5a\" $'5a' 5a\na5b a5b a5b 'a5b' \"a5b\" $'a5b' a5b\n6 6 6 '6' \"6\" $'6' 6\na6 a6 a6 'a6' \"a6\" $'a6' a6\n6a 6a 6a '6a' \"6a\" $'6a' 6a\na6b a6b a6b 'a6b' \"a6b\" $'a6b' a6b\n7 7 7 '7' \"7\" $'7' 7\na7 a7 a7 'a7' \"a7\" $'a7' a7\n7a 7a 7a '7a' \"7a\" $'7a' 7a\na7b a7b a7b 'a7b' \"a7b\" $'a7b' a7b\n8 8 8 '8' \"8\" $'8' 8\na8 a8 a8 'a8' \"a8\" $'a8' a8\n8a 8a 8a '8a' \"8a\" $'8a' 8a\na8b a8b a8b 'a8b' \"a8b\" $'a8b' a8b\n9 9 9 '9' \"9\" $'9' 9\na9 a9 a9 'a9' \"a9\" $'a9' a9\n9a 9a 9a '9a' \"9a\" $'9a' 9a\na9b a9b a9b 'a9b' \"a9b\" $'a9b' a9b\n: : : ':' \":\" $':' :\na: a: a: 'a:' \"a:\" $'a:' a:\n:a :a :a ':a' \":a\" $':a' :a\na:b a:b a:b 'a:b' \"a:b\" $'a:b' a:b\n';' ';' \\; ';' \";\" $';' ;\n'a;' 'a;' a\\; 'a;' \"a;\" $'a;' a;\n';a' ';a' \\;a ';a' \";a\" $';a' ;a\n'a;b' 'a;b' a\\;b 'a;b' \"a;b\" $'a;b' a;b\n'<' '<' \\< '<' \"<\" $'<' \\<\n'a<' 'a<' a\\< 'a<' \"a<\" $'a<' a\\<\n'<a' '<a' \\<a '<a' \"<a\" $'<a' \\<a\n'a<b' 'a<b' a\\<b 'a<b' \"a<b\" $'a<b' a\\<b\n'=' '=' \\= '=' \"=\" $'=' =\na= 'a=' a= 'a=' \"a=\" $'a=' a=\n'=a' '=a' \\=a '=a' \"=a\" $'=a' =a\na=b 'a=b' a=b 'a=b' \"a=b\" $'a=b' a=b\n'>' '>' \\> '>' \">\" $'>' \\>\n'a>' 'a>' a\\> 'a>' \"a>\" $'a>' a\\>\n'>a' '>a' \\>a '>a' \">a\" $'>a' \\>a\n'a>b' 'a>b' a\\>b 'a>b' \"a>b\" $'a>b' a\\>b\n'?' '?' \\? '?' \"?\" $'?' \\?\n'a?' 'a?' a\\? 'a?' \"a?\" $'a?' a\\?\n'?a' '?a' \\?a '?a' \"?a\" $'?a' \\?a\n'a?b' 'a?b' a\\?b 'a?b' \"a?b\" $'a?b' a\\?b\n@ @ @ '@' \"@\" $'@' @\na@ a@ a@ 'a@' \"a@\" $'a@' a@\n@a @a @a '@a' \"@a\" $'@a' @a\na@b a@b a@b 'a@b' \"a@b\" $'a@b' a@b\nA A A 'A' \"A\" $'A' A\naA aA aA 'aA' \"aA\" $'aA' aA\nAa Aa Aa 'Aa' \"Aa\" $'Aa' Aa\naAb aAb aAb 'aAb' \"aAb\" $'aAb' aAb\nB B B 'B' \"B\" $'B' B\naB aB aB 'aB' \"aB\" $'aB' aB\nBa Ba Ba 'Ba' \"Ba\" $'Ba' Ba\naBb aBb aBb 'aBb' \"aBb\" $'aBb' aBb\nC C C 'C' \"C\" $'C' C\naC aC aC 'aC' \"aC\" $'aC' aC\nCa Ca Ca 'Ca' \"Ca\" $'Ca' Ca\naCb aCb aCb 'aCb' \"aCb\" $'aCb' aCb\nD D D 'D' \"D\" $'D' D\naD aD aD 'aD' \"aD\" $'aD' aD\nDa Da Da 'Da' \"Da\" $'Da' Da\naDb aDb aDb 'aDb' \"aDb\" $'aDb' aDb\nE E E 'E' \"E\" $'E' E\naE aE aE 'aE' \"aE\" $'aE' aE\nEa Ea Ea 'Ea' \"Ea\" $'Ea' Ea\naEb aEb aEb 'aEb' \"aEb\" $'aEb' aEb\nF F F 'F' \"F\" $'F' F\naF aF aF 'aF' \"aF\" $'aF' aF\nFa Fa Fa 'Fa' \"Fa\" $'Fa' Fa\naFb aFb aFb 'aFb' \"aFb\" $'aFb' aFb\nG G G 'G' \"G\" $'G' G\naG aG aG 'aG' \"aG\" $'aG' aG\nGa Ga Ga 'Ga' \"Ga\" $'Ga' Ga\naGb aGb aGb 'aGb' \"aGb\" $'aGb' aGb\nH H H 'H' \"H\" $'H' H\naH aH aH 'aH' \"aH\" $'aH' aH\nHa Ha Ha 'Ha' \"Ha\" $'Ha' Ha\naHb aHb aHb 'aHb' \"aHb\" $'aHb' aHb\nI I I 'I' \"I\" $'I' I\naI aI aI 'aI' \"aI\" $'aI' aI\nIa Ia Ia 'Ia' \"Ia\" $'Ia' Ia\naIb aIb aIb 'aIb' \"aIb\" $'aIb' aIb\nJ J J 'J' \"J\" $'J' J\naJ aJ aJ 'aJ' \"aJ\" $'aJ' aJ\nJa Ja Ja 'Ja' \"Ja\" $'Ja' Ja\naJb aJb aJb 'aJb' \"aJb\" $'aJb' aJb\nK K K 'K' \"K\" $'K' K\naK aK aK 'aK' \"aK\" $'aK' aK\nKa Ka Ka 'Ka' \"Ka\" $'Ka' Ka\naKb aKb aKb 'aKb' \"aKb\" $'aKb' aKb\nL L L 'L' \"L\" $'L' L\naL aL aL 'aL' \"aL\" $'aL' aL\nLa La La 'La' \"La\" $'La' La\naLb aLb aLb 'aLb' \"aLb\" $'aLb' aLb\nM M M 'M' \"M\" $'M' M\naM aM aM 'aM' \"aM\" $'aM' aM\nMa Ma Ma 'Ma' \"Ma\" $'Ma' Ma\naMb aMb aMb 'aMb' \"aMb\" $'aMb' aMb\nN N N 'N' \"N\" $'N' N\naN aN aN 'aN' \"aN\" $'aN' aN\nNa Na Na 'Na' \"Na\" $'Na' Na\naNb aNb aNb 'aNb' \"aNb\" $'aNb' aNb\nO O O 'O' \"O\" $'O' O\naO aO aO 'aO' \"aO\" $'aO' aO\nOa Oa Oa 'Oa' \"Oa\" $'Oa' Oa\naOb aOb aOb 'aOb' \"aOb\" $'aOb' aOb\nP P P 'P' \"P\" $'P' P\naP aP aP 'aP' \"aP\" $'aP' aP\nPa Pa Pa 'Pa' \"Pa\" $'Pa' Pa\naPb aPb aPb 'aPb' \"aPb\" $'aPb' aPb\nQ Q Q 'Q' \"Q\" $'Q' Q\naQ aQ aQ 'aQ' \"aQ\" $'aQ' aQ\nQa Qa Qa 'Qa' \"Qa\" $'Qa' Qa\naQb aQb aQb 'aQb' \"aQb\" $'aQb' aQb\nR R R 'R' \"R\" $'R' R\naR aR aR 'aR' \"aR\" $'aR' aR\nRa Ra Ra 'Ra' \"Ra\" $'Ra' Ra\naRb aRb aRb 'aRb' \"aRb\" $'aRb' aRb\nS S S 'S' \"S\" $'S' S\naS aS aS 'aS' \"aS\" $'aS' aS\nSa Sa Sa 'Sa' \"Sa\" $'Sa' Sa\naSb aSb aSb 'aSb' \"aSb\" $'aSb' aSb\nT T T 'T' \"T\" $'T' T\naT aT aT 'aT' \"aT\" $'aT' aT\nTa Ta Ta 'Ta' \"Ta\" $'Ta' Ta\naTb aTb aTb 'aTb' \"aTb\" $'aTb' aTb\nU U U 'U' \"U\" $'U' U\naU aU aU 'aU' \"aU\" $'aU' aU\nUa Ua Ua 'Ua' \"Ua\" $'Ua' Ua\naUb aUb aUb 'aUb' \"aUb\" $'aUb' aUb\nV V V 'V' \"V\" $'V' V\naV aV aV 'aV' \"aV\" $'aV' aV\nVa Va Va 'Va' \"Va\" $'Va' Va\naVb aVb aVb 'aVb' \"aVb\" $'aVb' aVb\nW W W 'W' \"W\" $'W' W\naW aW aW 'aW' \"aW\" $'aW' aW\nWa Wa Wa 'Wa' \"Wa\" $'Wa' Wa\naWb aWb aWb 'aWb' \"aWb\" $'aWb' aWb\nX X X 'X' \"X\" $'X' X\naX aX aX 'aX' \"aX\" $'aX' aX\nXa Xa Xa 'Xa' \"Xa\" $'Xa' Xa\naXb aXb aXb 'aXb' \"aXb\" $'aXb' aXb\nY Y Y 'Y' \"Y\" $'Y' Y\naY aY aY 'aY' \"aY\" $'aY' aY\nYa Ya Ya 'Ya' \"Ya\" $'Ya' Ya\naYb aYb aYb 'aYb' \"aYb\" $'aYb' aYb\nZ Z Z 'Z' \"Z\" $'Z' Z\naZ aZ aZ 'aZ' \"aZ\" $'aZ' aZ\nZa Za Za 'Za' \"Za\" $'Za' Za\naZb aZb aZb 'aZb' \"aZb\" $'aZb' aZb\n'[' '[' \\[ '[' \"[\" $'[' \\[\n'a[' 'a[' a\\[ 'a[' \"a[\" $'a[' a\\[\n'[a' '[a' \\[a '[a' \"[a\" $'[a' \\[a\n'a[b' 'a[b' a\\[b 'a[b' \"a[b\" $'a[b' a\\[b\n'\\' '\\' \\\\ '\\' \"\\\\\" $'\\\\' \\\\\n'a\\' 'a\\' a\\\\ 'a\\' \"a\\\\\" $'a\\\\' a\\\\\n'\\a' '\\a' \\\\a '\\a' \"\\\\a\" $'\\\\a' \\\\a\n'a\\b' 'a\\b' a\\\\b 'a\\b' \"a\\\\b\" $'a\\\\b' a\\\\b\n']' ']' \\] ']' \"]\" $']' \\]\n'a]' 'a]' a\\] 'a]' \"a]\" $'a]' a\\]\n']a' ']a' \\]a ']a' \"]a\" $']a' \\]a\n'a]b' 'a]b' a\\]b 'a]b' \"a]b\" $'a]b' a\\]b\n'^' '^' \\^ '^' \"^\" $'^' \\^\n'a^' 'a^' a\\^ 'a^' \"a^\" $'a^' a\\^\n'^a' '^a' \\^a '^a' \"^a\" $'^a' \\^a\n'a^b' 'a^b' a\\^b 'a^b' \"a^b\" $'a^b' a\\^b\n_ _ _ '_' \"_\" $'_' _\na_ a_ a_ 'a_' \"a_\" $'a_' a_\n_a _a _a '_a' \"_a\" $'_a' _a\na_b a_b a_b 'a_b' \"a_b\" $'a_b' a_b\n'`' '`' \\` '`' \"\\`\" $'`' `\n'a`' 'a`' a\\` 'a`' \"a\\`\" $'a`' a`\n'`a' '`a' \\`a '`a' \"\\`a\" $'`a' `a\n'a`b' 'a`b' a\\`b 'a`b' \"a\\`b\" $'a`b' a`b\na a a 'a' \"a\" $'a' a\naa aa aa 'aa' \"aa\" $'aa' aa\naa aa aa 'aa' \"aa\" $'aa' aa\naab aab aab 'aab' \"aab\" $'aab' aab\nb b b 'b' \"b\" $'b' b\nab ab ab 'ab' \"ab\" $'ab' ab\nba ba ba 'ba' \"ba\" $'ba' ba\nabb abb abb 'abb' \"abb\" $'abb' abb\nc c c 'c' \"c\" $'c' c\nac ac ac 'ac' \"ac\" $'ac' ac\nca ca ca 'ca' \"ca\" $'ca' ca\nacb acb acb 'acb' \"acb\" $'acb' acb\nd d d 'd' \"d\" $'d' d\nad ad ad 'ad' \"ad\" $'ad' ad\nda da da 'da' \"da\" $'da' da\nadb adb adb 'adb' \"adb\" $'adb' adb\ne e e 'e' \"e\" $'e' e\nae ae ae 'ae' \"ae\" $'ae' ae\nea ea ea 'ea' \"ea\" $'ea' ea\naeb aeb aeb 'aeb' \"aeb\" $'aeb' aeb\nf f f 'f' \"f\" $'f' f\naf af af 'af' \"af\" $'af' af\nfa fa fa 'fa' \"fa\" $'fa' fa\nafb afb afb 'afb' \"afb\" $'afb' afb\ng g g 'g' \"g\" $'g' g\nag ag ag 'ag' \"ag\" $'ag' ag\nga ga ga 'ga' \"ga\" $'ga' ga\nagb agb agb 'agb' \"agb\" $'agb' agb\nh h h 'h' \"h\" $'h' h\nah ah ah 'ah' \"ah\" $'ah' ah\nha ha ha 'ha' \"ha\" $'ha' ha\nahb ahb ahb 'ahb' \"ahb\" $'ahb' ahb\ni i i 'i' \"i\" $'i' i\nai ai ai 'ai' \"ai\" $'ai' ai\nia ia ia 'ia' \"ia\" $'ia' ia\naib aib aib 'aib' \"aib\" $'aib' aib\nj j j 'j' \"j\" $'j' j\naj aj aj 'aj' \"aj\" $'aj' aj\nja ja ja 'ja' \"ja\" $'ja' ja\najb ajb ajb 'ajb' \"ajb\" $'ajb' ajb\nk k k 'k' \"k\" $'k' k\nak ak ak 'ak' \"ak\" $'ak' ak\nka ka ka 'ka' \"ka\" $'ka' ka\nakb akb akb 'akb' \"akb\" $'akb' akb\nl l l 'l' \"l\" $'l' l\nal al al 'al' \"al\" $'al' al\nla la la 'la' \"la\" $'la' la\nalb alb alb 'alb' \"alb\" $'alb' alb\nm m m 'm' \"m\" $'m' m\nam am am 'am' \"am\" $'am' am\nma ma ma 'ma' \"ma\" $'ma' ma\namb amb amb 'amb' \"amb\" $'amb' amb\nn n n 'n' \"n\" $'n' n\nan an an 'an' \"an\" $'an' an\nna na na 'na' \"na\" $'na' na\nanb anb anb 'anb' \"anb\" $'anb' anb\no o o 'o' \"o\" $'o' o\nao ao ao 'ao' \"ao\" $'ao' ao\noa oa oa 'oa' \"oa\" $'oa' oa\naob aob aob 'aob' \"aob\" $'aob' aob\np p p 'p' \"p\" $'p' p\nap ap ap 'ap' \"ap\" $'ap' ap\npa pa pa 'pa' \"pa\" $'pa' pa\napb apb apb 'apb' \"apb\" $'apb' apb\nq q q 'q' \"q\" $'q' q\naq aq aq 'aq' \"aq\" $'aq' aq\nqa qa qa 'qa' \"qa\" $'qa' qa\naqb aqb aqb 'aqb' \"aqb\" $'aqb' aqb\nr r r 'r' \"r\" $'r' r\nar ar ar 'ar' \"ar\" $'ar' ar\nra ra ra 'ra' \"ra\" $'ra' ra\narb arb arb 'arb' \"arb\" $'arb' arb\ns s s 's' \"s\" $'s' s\nas as as 'as' \"as\" $'as' as\nsa sa sa 'sa' \"sa\" $'sa' sa\nasb asb asb 'asb' \"asb\" $'asb' asb\nt t t 't' \"t\" $'t' t\nat at at 'at' \"at\" $'at' at\nta ta ta 'ta' \"ta\" $'ta' ta\natb atb atb 'atb' \"atb\" $'atb' atb\nu u u 'u' \"u\" $'u' u\nau au au 'au' \"au\" $'au' au\nua ua ua 'ua' \"ua\" $'ua' ua\naub aub aub 'aub' \"aub\" $'aub' aub\nv v v 'v' \"v\" $'v' v\nav av av 'av' \"av\" $'av' av\nva va va 'va' \"va\" $'va' va\navb avb avb 'avb' \"avb\" $'avb' avb\nw w w 'w' \"w\" $'w' w\naw aw aw 'aw' \"aw\" $'aw' aw\nwa wa wa 'wa' \"wa\" $'wa' wa\nawb awb awb 'awb' \"awb\" $'awb' awb\nx x x 'x' \"x\" $'x' x\nax ax ax 'ax' \"ax\" $'ax' ax\nxa xa xa 'xa' \"xa\" $'xa' xa\naxb axb axb 'axb' \"axb\" $'axb' axb\ny y y 'y' \"y\" $'y' y\nay ay ay 'ay' \"ay\" $'ay' ay\nya ya ya 'ya' \"ya\" $'ya' ya\nayb ayb ayb 'ayb' \"ayb\" $'ayb' ayb\nz z z 'z' \"z\" $'z' z\naz az az 'az' \"az\" $'az' az\nza za za 'za' \"za\" $'za' za\nazb azb azb 'azb' \"azb\" $'azb' azb\n'{' '{' \\{ '{' \"{\" $'{' {\n'a{' 'a{' a\\{ 'a{' \"a{\" $'a{' a{\n'{a' '{a' \\{a '{a' \"{a\" $'{a' {a\n'a{b' 'a{b' a\\{b 'a{b' \"a{b\" $'a{b' a{b\n'|' '|' \\| '|' \"|\" $'|' \\|\n'a|' 'a|' a\\| 'a|' \"a|\" $'a|' a\\|\n'|a' '|a' \\|a '|a' \"|a\" $'|a' \\|a\n'a|b' 'a|b' a\\|b 'a|b' \"a|b\" $'a|b' a\\|b\n'}' '}' \\} '}' \"}\" $'}' }\n'a}' 'a}' a\\} 'a}' \"a}\" $'a}' a}\n'}a' '}a' \\}a '}a' \"}a\" $'}a' }a\n'a}b' 'a}b' a\\}b 'a}b' \"a}b\" $'a}b' a}b\n'~' '~' \\~ '~' \"~\" $'~' \\~\na~ 'a~' a~ 'a~' \"a~\" $'a~' a\\~\n'~a' '~a' \\~a '~a' \"~a\" $'~a' \\~a\na~b 'a~b' a~b 'a~b' \"a~b\" $'a~b' a\\~b\n\u00e9 \u00e9 \u00e9 '\u00e9' \"\u00e9\" $'\u00e9' \u00e9\na\u00e9 a\u00e9 a\u00e9 'a\u00e9' \"a\u00e9\" $'a\u00e9' a\u00e9\n\u00e9a \u00e9a \u00e9a '\u00e9a' \"\u00e9a\" $'\u00e9a' \u00e9a\na\u00e9b a\u00e9b a\u00e9b 'a\u00e9b' \"a\u00e9b\" $'a\u00e9b' a\u00e9b\n'a~b#c' 'a~b#c' a\\~b\\#c\na\\'b\\' 'a''b''' a\\'b\\' 'a''b'''\n$'\\0001' $'\\0'\n",
+0,
+""
+],
+"typeset -A cs=(parameter h) h=(a 1 b 2); k=(\"${(@Pk)cs[parameter]}\"); print $k; k=(${(kP)cs[parameter]}); print $k;  k=(${(kvP)cs[parameter]}); print $k; n=h; k=(\"${(@kP)n}\"); print $k; k=(${(k)${(P)n}}); print $k; print ${${(P)n}[a]} ${(k)h[(R)1]} ${(Pk)n[1]}": [
+"a b\na b\na 1 b 2\na b\na b\n1 a a b\n",
+0,
+""
+],
+"typeset -A cs=(parameter h) h=(a 1 b 2); n=h; print ${(k)${h}} , ${(k)${(P)n}} , \"${(@k)${(P)n}}\" , ${(kv)${(P)n}} , ${(k)${(P)n}/a/x} , ${(kP)${n}} , ${(k)${(@)h}}, ${(k)${(kv)h}} , ${(k)${(kP)n}} , ${(kP)${:-h}} , ${(@k)${(P)cs[parameter]}} , ${(k)${(P)n}[(R)1]} , ${(U)${(P)n}} , \"${(k)${(P)n}}\"": [
+"1 2 , a b , a b , a 1 b 2 , x b , a b , 1 2, a 1 b 2 , a b , a b , a b , a , 1 2 , a b\n",
+0,
+""
+],
+"k='~'; print ${~k} ${~k}/x a${~k}; k='=ls'; print ${~k:t}; k='/etc/hos*s'; print ${~k}; h='~/*'; print ${${:-$HOME/ab}:#${~h}}n; [[ $HOME/x == ${~h} ]]; echo $?; case $HOME in (~) echo 6;; esac": [
+"@D @D/x a~\n/usr/bin/ls\n/etc/hosts\nn\n0\n6\n",
+0,
+""
+],
+"typeset -F SECONDS=0; [[ $SECONDS == 0.<0->* ]]; echo $? ${#SECONDS}; SECONDS=5; echo ${SECONDS%.*}; f(){ local -F SECONDS=0; echo ${SECONDS%.*} ${#SECONDS}; SECONDS=9; }; f; echo ${SECONDS%.*} ${(t)SECONDS}; integer SECONDS; echo ${(t)SECONDS}": [
+"0 12\n5\n0 12\n5 float-special\ninteger-special\n",
+0,
+""
+],
+"a=(x y); alias q=w; print -r -- $aliases[q] \"$aliases[q]x\" $+aliases[q] $+aliases[no] $functions[nope]e $commands[ls]:t; g(){ :; }; print $+functions[g] \"$+functions[h]\" $parameters[a]; b=(xy z); print $b[1][1]": [
+"w wx 1 0 e ls\n1 0 array\n",
+1,
+"zsh:1: no matches found: xy[1]\n"
+],
+"for x in $'a\\r' $'\u00e9\\r' $'\\e[A' $'\\x7f' $'\\x85' $'a\\x85\\r' \"it's\" \"'\" \"a'\" $'a\\'\\r' $'\\u200b' $'\\xff\\n'; do print -r -- \"${(q+)x}|${(q-)x}|${(qqqq)x}|${(q)x}|${(V)x}|${(qq)x}\"; typeset -p x; typeset -A h=(\"$x\" \"$x\"); typeset -p h; done": [
+"$'a\\C-M'|a\r|$'a\\r'|a$'\\r'|a^M|'a\r'\ntypeset x=$'a\\C-M'\ntypeset -A h=( [$'a\\C-M']=$'a\\C-M' )\n$'\u00e9\\C-M'|\u00e9\r|$'\u00e9\\r'|\u00e9$'\\r'|\u00e9^M|'\u00e9\r'\ntypeset x=$'\u00e9\\C-M'\ntypeset -A h=( [$'\u00e9\\C-M']=$'\u00e9\\C-M' )\n$'\\C-[[A'|'\u001b[A'|$'\\033[A'|$'\\033'\\[A|^[[A|'\u001b[A'\ntypeset x=$'\\C-[[A'\ntypeset -A h=( [$'\\C-[[A']=$'\\C-[[A' )\n$'\\C-?'|\u007f|$'\\177'|$'\\177'|^?|'\u007f'\ntypeset x=$'\\C-?'\ntypeset -A h=( [$'\\C-?']=$'\\C-?' )\n$'\\M-\\C-E'|\udc85|$'\\205'|$'\\205'|\\M-^E|'\udc85'\ntypeset x=$'\\M-\\C-E'\ntypeset -A h=( [$'\\M-\\C-E']=$'\\M-\\C-E' )\n$'a\\M-\\C-E\\C-M'|a\udc85\r|$'a\\205\\r'|a$'\\205'$'\\r'|a\\M-^E^M|'a\udc85\r'\ntypeset x=$'a\\M-\\C-E\\C-M'\ntypeset -A h=( [$'a\\M-\\C-E\\C-M']=$'a\\M-\\C-E\\C-M' )\n'it'\\''s'|it\\'s|$'it\\'s'|it\\'s|it's|'it'\\''s'\ntypeset x='it'\\''s'\ntypeset -A h=( ['it'\\''s']='it'\\''s' )\n\\'|\\'|$'\\''|\\'|'|''\\'''\ntypeset x=\\'\ntypeset -A h=( [\\']=\\' )\n'a'\\'|a\\'|$'a\\''|a\\'|a'|'a'\\'''\ntypeset x='a'\\'\ntypeset -A h=( ['a'\\']='a'\\' )\n$'a\\'\\C-M'|a\\'\r|$'a\\'\\r'|a\\'$'\\r'|a'^M|'a'\\''\r'\ntypeset x=$'a\\'\\C-M'\ntypeset -A h=( [$'a\\'\\C-M']=$'a\\'\\C-M' )\n\u200b|\u200b|$'\u200b'|\u200b|\u200b|'\u200b'\ntypeset x=\u200b\ntypeset -A h=( [\u200b]=\u200b )\n$'\\M-\\C-?\\n'|'\udcff\n'|$'\\377\\n'|$'\\377'$'\\n'|\\M-^?\\n|'\udcff\n'\ntypeset x=$'\\M-\\C-?\\n'\ntypeset -A h=( [$'\\M-\\C-?\\n']=$'\\M-\\C-?\\n' )\n",
+0,
+""
+],
+"function x_${^:-a b} { echo $0; }; x_a; list=(p q); function y_${^list} { echo $0; }; y_p; y_q; f(){ print $zsh_eval_context; eval 'print $ZSH_EVAL_CONTEXT'; }; f": [
+"y_p\ny_q\ncmdarg shfunc\ncmdarg:shfunc:eval\n",
+0,
+"zsh:1: command not found: x_a\n"
+],
+"functions -M sq 1 1 msq; msq(){ (( $1 * $1 )); }; print $(( sq(7) + 1 )); echo a > o | cat; cat o; f(){ exec {fd}<o; read -u $fd l; print $l; exec {fd}<&-; }; f; echo {!..%} {x..~}; { echo one > o > p }; cat o p": [
+"50\na\na\na\n! \" # $ % x y z { | } ~\none\none\n",
+0,
+""
+],
+"zmodload zsh/zutil zsh/parameter zsh/mathfunc; print $(( int(sqrt(16)) )); zmodload -e zsh/mathfunc; echo $?; zmodload -e zsh/nosuch; echo $?; zregexparse b e 'ab' /ab/; echo $?": [
+"4\n0\n1\n0\n",
+0,
+""
+],
+"print -r -- ${(z):-'echo \"a b\" $(x y) | z; #c'}; print -rl -- ${(Z+C+):-'a #b'} ${(Z:n:):-$'a\\nb'}; a=(${(z):-'if [[ -n x ]] { y }'}); print $#a": [
+"echo \"a b\" $(x y) | z ; #c\na\na\nb\n8\n",
+0,
+""
+],
+"for s in clean nab 'a n' cleann 'xnyn' ' b ' 'b:n'; do echo \"$s\" | IFS='\\n' read -r a; echo \"[$a]\"; echo \"$s\" | IFS='\\n' read -r a b; echo \"[$a][$b]\";  echo \"$s\" | IFS='\\n' read -rA r; print -r -- \"$#r ${(q@)r}\"; done\necho 'a:b:' | IFS=: read x; echo \"[$x]\"; echo 'a:b:' | IFS=: read x y; echo \"[$x][$y]\"; echo ' a b ' | IFS=' :' read x; echo \"[$x]\"; echo 'a b : ' | IFS=' :' read x; echo \"[$x]\"; echo 'a b : ' | IFS=' :' read x y; echo \"[$x][$y]\"; echo 'a : b : c :' | IFS=' :' read x y; echo \"[$x][$y]\"": [
+"[clean]\n[clea][]\n2 clea ''\n[nab]\n[][ab]\n2 '' ab\n[a n]\n[a ][]\n2 a\\  ''\n[cleann]\n[clea][n]\n3 clea '' ''\n[xnyn]\n[x][yn]\n3 x y ''\n[ b ]\n[ b ][]\n1 \\ b\\ \n[b:n]\n[b:][]\n2 b: ''\n[a:b:]\n[a][b:]\n[a b]\n[a b :]\n[a][b :]\n[a][b : c :]\n",
+0,
+""
+],
+"HISTSIZE=100; print -s 'echo one'; print -s 'echo two'; fc -l 1; fc -ln 2; fc -lr 1; fc -l one=1 1; fc -lm '*two*' 1; fc -l 7 9; echo $?; fc -l nope; echo $?; fc -P; echo $?": [
+"    1  echo one\n    2  echo two\necho two\n    2  echo two\n    1  echo one\n    1  echo 1\n    2  echo two\n    2  echo two\n1\n1\n1\n",
+0,
+"zsh:fc:1: no events in that range\nzsh:fc:1: event not found: nope\n"
+],
+"zmodload zsh/pcre; pcre_compile -i \"(a+)(?=b)(x)?\"; pcre_study; pcre_match -b xAab; echo $? $MATCH \"($match)\" $#match $ZPCRE_OP; pcre_match -b -n 2 aabaab; echo $? $ZPCRE_OP; pcre_match -v v -a w -- caab; echo $v,$w; pcre_match zz; echo $?; pcre_match -n 9 a; echo $?\npcre_compile -a 'b+'; pcre_match abb; echo $?; pcre_match bba; echo $? $MATCH; pcre_compile -x 'a b # c'; pcre_match ab; echo $?; pcre_compile -ax 'a b # c'; pcre_match ab; echo $?": [
+"0 Aa (Aa) 1 1 3\n0 3 5\naa,aa\n1\n1\n1\n0 bb\n0\n0\n",
+0,
+""
+],
+"zmodload zsh/pcre; pcre_compile -s 'a.b'; pcre_match $'a\\nb'; echo $?; pcre_compile -m '^b'; pcre_match $'a\\nb'; echo $?; pcre_compile '('; echo $?; pcre_match; echo $?; pcre_match a; echo $?; pcre_compile; echo $?": [
+"0\n0\n1\n1\n1\n1\n",
+0,
+"zsh:pcre_compile:1: error in regex: missing closing parenthesis\nzsh:pcre_match:1: not enough arguments\nzsh:pcre_match:1: no pattern has been compiled\nzsh:pcre_compile:1: not enough arguments\n"
+],
+"zmodload zsh/pcre\n[[ \u65e5\u672c\u8a9eabc -pcre-match '\u672c(?<x>.)(a)|(q)' ]]; echo $? $MATCH $MBEGIN $MEND $match $mbegin $mend $#match; [[ aab -pcre-match \"a(a)\" ]] && echo $match; [[ x -pcre-match '(y)?x' ]]; echo $#match \"$match\" $mbegin $mend; [[ x -pcre-match '(y)?x(z)?(x)?' ]]; echo $#match": [
+"0 \u672c\u8a9ea 2 4 \u8a9e a 3 4 3 4 2\na\n1 a 2 2\n1\n",
+0,
+""
+],
+"zmodload zsh/pcre\nunset match MATCH; setopt rematchpcre; [[ foobar =~ '(?<=foo)b\\w' ]]; echo $? $MATCH $#match; [[ ABC =~ b ]]; echo $?; unsetopt casematch;  [[ ABC =~ b ]]; echo $? $MATCH; unsetopt rematchpcre; [[ ABC =~ b ]]; echo $? $MATCH; setopt casematch;  [[ ABC =~ b ]]; echo $?": [
+"0 ba 0\n1\n0 B\n0 B\n1\n",
+0,
+""
+],
+"setopt bashrematch; [[ ABCd =~ '(B)(C)(e)?' ]]; echo $? $#BASH_REMATCH \"$BASH_REMATCH[@]\"; setopt rematchpcre;  [[ ABCd =~ '(B)(C)(e)?' ]]; echo $? $#BASH_REMATCH \"$BASH_REMATCH[@]\"": [
+"0 4 BC B C \n0 3 BC B C\n",
+0,
+""
+],
+"unset match mbegin mend; [[ abcdefghijklmn =~ '(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)' ]]; echo $match, $mend; [[ a =~ '(a)|(b)' ]]; echo $#match \"$match\" $mbegin $mend; [[ a =~ a ]]; echo $#match": [
+"a b c d e f g h i j k l, 1 2 3 4 5 6 7 8 9 10 11 12\n2 a  1 -1 1 -1\n2\n",
+0,
+""
+],
+"zmodload zsh/pcre\n[[ ab -regex-match '(a)b' ]]; echo $? $match; setopt ksharrays; [[ ab =~ '(a)(b)' ]]; echo ${match[@]} ${mbegin[@]} ${mend[@]}\nwhile (( i++ < 3 )); do [[ a$i -pcre-match \"a([$i])\" ]] && echo $match; done": [
+"",
+2,
+"zsh:2: unknown condition: -regex-match\n"
+],
+"eval 'echo *.nomatch; echo no'; echo \"e $?\"\neval 'echo ${x!y}; echo no'; echo \"e $?\"\neval '(( 1 + )); echo yes'; echo \"e $?\"\neval 'typeset -r q=1; q=2; echo no'; echo \"e $?\"\nf() { eval 'echo *.nomatch; echo no'; echo \"f $?\"; }; f; echo \"g $?\"\neval '[[ -foo ]]; echo $?'; eval '[[ a -foo b ]]; echo $?'; echo \"e $?\"\neval 'echo $((1/0)); echo no'; echo \"e $?\"\neval 'set -u; echo $nov; echo no'; echo \"e $?\"": [
+"e 1\ne 1\nyes\ne 0\ne 1\nf 1\ng 0\n0\ne 2\ne 1\ne 1\n",
+0,
+"(eval):1: no matches found: *.nomatch\n(eval):1: bad substitution\n(eval):1: bad math expression: operand expected at end of string\n(eval):1: read-only variable: q\n(eval):1: no matches found: *.nomatch\n(eval):1: unknown condition: -foo\n(eval):1: division by zero\n(eval):1: nov: parameter not set\n"
+],
+"f(){ echo *.nomatch; echo no; }; g(){ f; echo \"after f $?\"; }; eval 'g; echo no'; echo \"e $?\"\nprint 'echo *.nomatch; echo no' > src.x; source ./src.x; echo \"s $?\"\n. ./src.x; echo \"s2 $?\"; eval 'source ./src.x; echo no'; echo \"e $?\"\nx=$(echo *.nomatch; echo no); echo \"c $?\"; (echo *.nomatch; echo no); echo \"sub $?\"\ntrap 'echo *.nomatch; echo no' USR1; kill -USR1 $$; echo \"t $?\"\neval 'exit_() { return 3 }; exit_'; echo $?; { eval 'echo *.nomatch' } always { echo A $TRY_BLOCK_ERROR }; echo \"h $?\"\n{ echo *.nomatch } always { echo A $TRY_BLOCK_ERROR; TRY_BLOCK_ERROR=0 }; echo \"i $?\"\neval 'echo ${zz:?gone}; echo no'; echo \"j $?\"\necho last": [
+"e 1\ns 126\ns2 126\nno\ne 0\nc 1\nsub 1\nt 0\n3\nA 0\nh 1\nA 1\ni 1\n",
+1,
+"f: no matches found: *.nomatch\n./src.x:1: no matches found: *.nomatch\n./src.x:1: no matches found: *.nomatch\n./src.x:1: no matches found: *.nomatch\nzsh:4: no matches found: *.nomatch\nzsh:4: no matches found: *.nomatch\nzsh:5: no matches found: *.nomatch\n(eval):1: no matches found: *.nomatch\nzsh:7: no matches found: *.nomatch\n(eval):1: zz: gone\n"
+],
+"f() {\n  eval 'echo *.nomatch'\n  eval '\nnocmd1\nnocmd2 | cat\ng'\n  nocmd3\n  source ./src.z\n}\ng() { nocmd4\nnocmd5; eval nocmd6; eval 'print -r -- $0 $LINENO \"${(%):-%N %i %x %I}\"' }\nprint 'nocmd7; g\nnocmd8; echo *.nomatch' > src.z\nf\neval 'g'\neval 'h() { nocmd9\nnocmd10 }; h'; h": [
+"g 1 (eval) 1 zsh 12\ng 1 (eval) 1 zsh 12\ng 1 (eval) 1 zsh 12\n",
+127,
+"(eval):1: no matches found: *.nomatch\n(eval):2: command not found: nocmd1\n(eval):3: command not found: nocmd2\ng: command not found: nocmd4\ng:1: command not found: nocmd5\n(eval):1: command not found: nocmd6\nf:6: command not found: nocmd3\n./src.z:1: command not found: nocmd7\ng: command not found: nocmd4\ng:1: command not found: nocmd5\n(eval):1: command not found: nocmd6\n./src.z:2: command not found: nocmd8\n./src.z:2: no matches found: *.nomatch\ng: command not found: nocmd4\ng:1: command not found: nocmd5\n(eval):1: command not found: nocmd6\nh: command not found: nocmd9\nh:1: command not found: nocmd10\nh: command not found: nocmd9\nh:1: command not found: nocmd10\n"
+],
+"k() { echo $LINENO\necho $LINENO; eval 'echo $LINENO\necho $LINENO\necho $funcstack / $functrace / $funcfiletrace / $funcsourcetrace\nm'; echo $LINENO; }\nm() { print -P '%i %I %N %x'; echo $functrace / $funcfiletrace; }\nk\neval '\nk'\nprint 'echo $LINENO; m; eval \"echo \\$LINENO; m\"' > src.w; . ./src.w": [
+"0\n1\n1\n2\n(eval) k / k:1 zsh:7 / zsh:2 zsh:7 / zsh:2 zsh:1\n0 6 m zsh\n(eval):4 k:1 zsh:7 / zsh:5 zsh:2 zsh:7\n4\n0\n1\n1\n2\n(eval) k (eval) / k:1 (eval):2 zsh:8 / zsh:2 zsh:9 zsh:8 / zsh:2 zsh:1 zsh:8\n0 6 m zsh\n(eval):4 k:1 (eval):2 zsh:8 / zsh:5 zsh:2 zsh:9 zsh:8\n4\n1\n0 6 m zsh\n./src.w:1 zsh:10 / ./src.w:1 zsh:10\n1\n0 6 m zsh\n(eval):1 ./src.w:1 zsh:10 / ./src.w:1 ./src.w:1 zsh:10\n",
+0,
+""
+],
+"eval '[[ ab -regex-match \"(a)b\" ]]; echo $?'; echo \"e $?\"\neval '[[ ab -pcre-match \"(a)b\" ]]; echo $?'; echo \"e $?\"\n[[ ab =~ b ]]; [[ ab -regex-match \"(a)b\" ]]; echo $? $match\n[[ ab -foo-match \"(a)b\" ]]; echo $?\necho here": [
+"e 2\ne 2\n0 a\n",
+2,
+"(eval):1: unknown condition: -regex-match\n(eval):1: unknown condition: -pcre-match\nzsh:4: unknown condition: -foo-match\n"
+],
+"# things around eval\nf() { eval 'return 3'; echo no; }; f; echo $?; eval 'return 4; echo no'; echo \"r $?\"\ng() { eval 'local x=1; typeset y=2'; echo $x $y; }; g; echo \"[$x]\"\nfor i in 1 2 3; do eval '[[ $i == 2 ]] && continue'; echo $i; done; eval break; for i in 1 2; do eval break; done; echo $i\neval 'x=(1 2'; echo $?; eval 'echo a; if'; echo $?; eval ''; echo $?; false; eval ''; echo $?; false; eval; echo $?\nset -e; eval 'false || true'; echo ok; f3() { eval 'false'; echo no; }; (f3; echo no); echo \"no $?\"": [
+"3\n",
+4,
+""
+],
+"trap 'echo zerr $LINENO $funcstack' ZERR; eval 'false'; f() { false; }; f; trap - ZERR\nTRAPZERR() { echo Z $funcstack; }; false; eval false; unfunction TRAPZERR\nh() { eval \"eval 'print -rl -- \\$funcstack \\$functrace \\$funcfiletrace \\$funcsourcetrace \\$zsh_eval_context'\"; }; h\neval 'i() { print $functrace; j; }; j() { print -l $funcfiletrace $funcsourcetrace; }'; i\n() { print $functrace $0 $funcfiletrace; eval 'print $functrace $0 $funcfiletrace'; } \nfpath=($PWD); print 'print $functrace $LINENO $0\neval \"print \\$functrace \\$LINENO \\$0\"' > auto1; autoload -U auto1; auto1; auto1": [
+"zerr 1 (eval)\nzerr 0 f\nZ TRAPZERR\nZ TRAPZERR (eval)\n(eval)\n(eval)\nh\n(eval):1\nh:0\nzsh:3\nzsh:3\nzsh:3\nzsh:3\nzsh:3\nzsh:3\nzsh:3\ncmdarg\nshfunc\neval\neval\nzsh:4\nzsh:5\nzsh:4\nzsh:5\nzsh:5\nzsh:5 (anon) zsh:5\n(anon):0 zsh:5 (anon) zsh:5 zsh:5\nzsh:7 1 auto1\nzsh:7 2 auto1\nzsh:7 1 auto1\nzsh:7 2 auto1\n",
 0,
 ""
 ]

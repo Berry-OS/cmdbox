@@ -79,7 +79,7 @@ const Compiler = struct {
                 o.push(.{ .not = p.seqUntilTilde(depth) });
                 continue;
             }
-            if (p.ext and ch == '~' and o.items.len > 0 and p.i + 1 < p.s.len and p.s[p.i + 1] != ')' and p.s[p.i + 1] != '/') {
+            if (p.ext and ch == '~' and o.items.len > 0 and p.i + 1 < p.s.len and p.s[p.i + 1] != ')' and p.s[p.i + 1] != '|' and p.s[p.i + 1] != '/') {
                 p.i += 1;
                 const base = p.a.dupe(Node, o.items) catch @panic("oom");
                 o.items.len = 0;
@@ -127,7 +127,10 @@ const Compiler = struct {
     fn flags(p: *Compiler, o: *u.Vec(Node)) bool {
         const end = std.mem.indexOfScalarPos(u8, p.s, p.i, ')') orelse return false;
         const text = p.s[p.i + 2 .. end];
-        if (text.len == 0) return false;
+        if (text.len == 0) {
+            p.i = end + 1;
+            return true;
+        }
         if (text[0] == 'c') {
             // (#c2,5): so many times
             if (o.items.len == 0) return false;
@@ -549,6 +552,13 @@ fn kshPattern(a: Allocator, s: []const u8) []const u8 {
 pub var no_match = false;
 pub var any_match = false;
 
+/// The first part of the text from `at` on that matches.
+pub fn search(a: Allocator, pat: []const u8, text: []const u8, at: usize) ?[2]usize {
+    var p = Pattern.init(a, pat);
+    var i = at;
+    while (i <= text.len) : (i += 1) if (p.matchEnd(text, i, 0, true)) |e| if (e > i) return .{ i, e };
+    return null;
+}
 pub fn test_(a: Allocator, pat: []const u8, text: []const u8) bool {
     var p = Pattern.init(a, pat);
     if (!p.matches(text)) return false;
@@ -794,7 +804,7 @@ const Quals = struct {
                 S.dropVar("reply");
                 const saved = S.last_status;
                 defer S.last_status = saved;
-                break :blk S.evalString(self.a.dupe(u8, q.text) catch "") == 0;
+                break :blk S.evalAs("globqual", self.a.dupe(u8, q.text) catch "") == 0;
             },
             else => false,
         };
@@ -874,7 +884,7 @@ const Walker = struct {
             return;
         }
         var ents = u.Vec(u.DirEnt).init(w.a);
-        if (!u.listDir(if (base.len == 0) "." else base, &ents)) return;
+        if (!u.listDirRaw(if (base.len == 0) "." else base, &ents)) return;
         for (ents.items) |en| {
             const name = std.mem.sliceTo(en.name, 0);
             if (name[0] == '.' and seg[0] != '.' and !w.dots) continue;
@@ -885,7 +895,7 @@ const Walker = struct {
     }
     fn below(w: *Walker, base: []const u8, rest: []const []const u8, links: bool) void {
         var ents = u.Vec(u.DirEnt).init(w.a);
-        if (!u.listDir(if (base.len == 0) "." else base, &ents)) return;
+        if (!u.listDirRaw(if (base.len == 0) "." else base, &ents)) return;
         for (ents.items) |en| {
             if (en.name[0] == '.' and !w.dots) continue;
             const next = w.join(base, std.mem.sliceTo(en.name, 0));
@@ -948,6 +958,15 @@ fn qualStart(f: S.Field) ?usize {
     return i;
 }
 
+/// A text that stands for itself in a pattern.
+pub fn quotedText(a: Allocator, s: []const u8) []const u8 {
+    var o = u.Vec(u8).init(a);
+    for (s) |ch| {
+        if (ch < 0x80 and !std.ascii.isAlphanumeric(ch) and ch != '/' and ch != '_') o.push('\\');
+        o.push(ch);
+    }
+    return o.items;
+}
 pub fn escaped(a: Allocator, f: S.Field) []const u8 {
     var o = u.Vec(u8).init(a);
     for (f.buf, f.q) |ch, q| {

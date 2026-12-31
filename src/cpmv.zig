@@ -16,7 +16,7 @@ const Sparse = enum { auto, always, never };
 const Reflink = enum { never, auto, always };
 const Deref = enum { undef, never, cmd, always };
 
-const Ctx = struct {
+pub const Ctx = struct {
     prog: []const u8 = "cp",
     recursive: bool = false,
     deref: Deref = .undef,
@@ -114,7 +114,10 @@ fn numberedName(path: []const u8, n: u64) []const u8 {
 }
 
 fn backupPath(ctx: *Ctx, path: []const u8) ?[]const u8 {
-    var kind = ctx.backup;
+    return backupOf(path, ctx.backup, ctx.suffix);
+}
+pub fn backupOf(path: []const u8, how: anytype, suffix: []const u8) ?[]const u8 {
+    var kind = how;
     if (kind == .none) return null;
     const dir = std.fs.path.dirname(path) orelse ".";
     const base = baseName(path);
@@ -138,7 +141,7 @@ fn backupPath(ctx: *Ctx, path: []const u8) ?[]const u8 {
         if (kind == .existing) kind = if (have_numbered) .numbered else .simple;
     }
     if (kind == .numbered) return numberedName(path, maxn + 1);
-    return u.allocPrint(u.alloc, "{s}{s}", .{ path, ctx.suffix }) catch null;
+    return u.allocPrint(u.alloc, "{s}{s}", .{ path, suffix }) catch null;
 }
 
 // ---------- file data ----------

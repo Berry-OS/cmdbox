@@ -10,26 +10,6 @@ const proc = @import("proc.zig");
 const datetime = @import("datetime.zig");
 const linux = std.os.linux;
 
-const usage =
-    \\Usage: watch [options] command
-    \\Run a command every two seconds and show its output on the whole screen.
-    \\
-    \\  -n, --interval=SECS          time between two runs
-    \\  -d, --differences[=permanent]  highlight what changed
-    \\  -t, --no-title               no header
-    \\  -b, --beep                   beep if the command fails
-    \\  -e, --errexit                stop if the command fails
-    \\  -g, --chgexit                stop when the output changes
-    \\  -q, --equexit=N              stop when the output stays the same N times
-    \\  -c, --color                  keep the colors of the output
-    \\  -C, --no-color               remove them (default)
-    \\  -p, --precise                the time the command takes is part of the interval
-    \\  -w, --no-wrap                cut long lines
-    \\  -x, --exec                   run the command directly, not with sh -c
-    \\
-    \\Keys: q quits, the space bar runs the command at once.
-    \\
-;
 var saved: linux.termios = undefined;
 var stop = false;
 fn onSignal(_: linux.SIG) callconv(.c) void {
@@ -89,7 +69,7 @@ pub fn run(args: []const []const u8) u8 {
         'w' => wrap = false,
         'x' => direct = true,
         'h' => {
-            u.out(usage);
+            u.out(u.helpText("watch"));
             return 0;
         },
         else => {
@@ -100,7 +80,7 @@ pub fn run(args: []const []const u8) u8 {
     every = std.math.clamp(every, 0.1, 2678400);
     const words = p.rest();
     if (words.len == 0) {
-        u.err(usage);
+        u.err(u.helpText("watch"));
         return 1;
     }
     var shown = u.Vec(u8).init(u.alloc);

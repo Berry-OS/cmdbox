@@ -8,37 +8,6 @@ const g = @import("getopt.zig");
 const bulk = @import("bulk.zig");
 const linux = std.os.linux;
 
-const usage =
-    \\Usage: split [OPTION]... [FILE [PREFIX]]
-    \\Output pieces of FILE to PREFIXaa, PREFIXab, ...;
-    \\default size is 1000 lines, and default PREFIX is 'x'.
-    \\
-    \\  -a, --suffix-length=N   use suffixes of length N (default 2, longer when needed)
-    \\      --additional-suffix=SUFFIX  append SUFFIX to the file names
-    \\  -b, --bytes=SIZE        put SIZE bytes into each file
-    \\  -C, --line-bytes=SIZE   put at most SIZE bytes of whole lines into each file
-    \\  -d                      use numbers as suffixes, starting at 0
-    \\      --numeric-suffixes[=FROM]  same as -d, but starting at FROM
-    \\  -x                      use hexadecimal suffixes, starting at 0
-    \\      --hex-suffixes[=FROM]  same as -x, but starting at FROM
-    \\  -e, --elide-empty-files  do not create empty files with '-n'
-    \\      --filter=COMMAND    write to a shell COMMAND; the file name is $FILE
-    \\  -l, --lines=NUMBER      put NUMBER lines into each file
-    \\  -n, --number=CHUNKS     make a number of files; see below
-    \\  -t, --separator=SEP     use SEP instead of newline as the line separator; '\0' is NUL
-    \\  -u, --unbuffered        copy at once from input to output with '-n r/...'
-    \\      --verbose           say when a file is opened
-    \\
-    \\CHUNKS may be:
-    \\  N       N files based on the size of the input
-    \\  K/N     only the Kth of N, to standard output
-    \\  l/N     N files without splitting lines
-    \\  l/K/N   only the Kth of N of these
-    \\  r/N     like 'l', but the lines are dealt out in turn
-    \\  r/K/N   only the Kth of N of these
-    \\
-;
-
 var kind: enum { letters, numeric, hex } = .letters;
 var prefix: []const u8 = "x";
 var extra: []const u8 = "";
@@ -269,7 +238,7 @@ pub fn run(given: []const []const u8) u8 {
                 sep = if (v.len > 1) 0 else v[0];
             },
             128 => {
-                u.out(usage);
+                u.out(u.helpText("split"));
                 return 0;
             },
             129 => {

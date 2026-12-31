@@ -64,8 +64,26 @@ pub const functions = std.StaticStringMap([]const u8).initComptime(.{
     \\fi
     \\zformat -f vcs_info_msg_0_ "$fmt" s:git b:$branch a:$action u:$unstaged c:$staged r:${dir:t} R:$dir S:${${PWD#$dir}#/} i: m:
     },
-    .{ "up-line-or-beginning-search", "zle .up-line-or-history" },
-    .{ "down-line-or-beginning-search", "zle .down-line-or-history" },
+    .{ "up-line-or-beginning-search", 
+    \\typeset -g __searching __savecursor
+    \\if [[ $LBUFFER == *$'\n'* ]]; then zle .up-line-or-history; __searching=
+    \\else
+    \\  [[ $LASTWIDGET = $__searching ]] && CURSOR=$__savecursor
+    \\  __savecursor=$CURSOR __searching=$WIDGET
+    \\  zle .history-beginning-search-backward
+    \\  zle .end-of-line
+    \\fi
+     },
+    .{ "down-line-or-beginning-search", 
+    \\typeset -g __searching __savecursor
+    \\if [[ $LBUFFER == *$'\n'* ]]; then zle .down-line-or-history; __searching=
+    \\else
+    \\  [[ $LASTWIDGET = $__searching ]] && CURSOR=$__savecursor
+    \\  __savecursor=$CURSOR __searching=$WIDGET
+    \\  zle .history-beginning-search-forward
+    \\  zle .end-of-line
+    \\fi
+     },
     .{ "edit-command-line", 
     \\local f=$(mktemp)
     \\print -rn -- "$BUFFER" > $f

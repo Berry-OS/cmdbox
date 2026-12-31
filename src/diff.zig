@@ -18,7 +18,6 @@ const c = @cImport({
     @cInclude("time.h");
 });
 
-const help_text = @embedFile("diff_help.txt");
 const version_text = @embedFile("diff_version.txt");
 
 const Style = enum { normal, context, unified, ed, rcs, sdiff };
@@ -1524,6 +1523,13 @@ const K_NOFOLLOW: u8 = 153;
 const K_IGNFN: u8 = 154;
 
 pub fn run(args: []const []const u8) u8 {
+    // a line is a write(2) of its own otherwise
+    const was = u.beginBuffer();
+    defer u.endBuffer(was);
+    return runDiff(args);
+}
+
+fn runDiff(args: []const []const u8) u8 {
     bulk.trouble = 2;
     o = Opts{};
     style_set = false;
@@ -1677,7 +1683,7 @@ pub fn run(args: []const []const u8) u8 {
             }) else .auto,
             K_PALETTE => palette = it.val.?,
             K_HELP => {
-                u.out(help_text);
+                u.out(u.helpText("diff"));
                 return 0;
             },
             '0'...'9' => {

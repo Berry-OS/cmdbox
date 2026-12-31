@@ -1,0 +1,20 @@
+Search for PATTERNS in each FILE.
+
+  -E, -F, -G, -P            extended, plain, basic or Perl-compatible patterns
+  -e, --regexp=PATTERNS     -f, --file=FILE           where patterns come from
+  -i, --ignore-case         --no-ignore-case
+  -w, --word-regexp         -x, --line-regexp         -z, --null-data
+  -v, --invert-match        -s, --no-messages         -V, --version
+Output:
+  -m, --max-count=NUM       -b, --byte-offset         -n, --line-number
+  -H, --with-filename       -h, --no-filename         --label=LABEL
+  -o, --only-matching       -q, --quiet, --silent     --line-buffered
+  -L, --files-without-match -l, --files-with-matches  -c, --count
+  -T, --initial-tab         -Z, --null                --color[=WHEN]
+  -B, -A, -C, -NUM          lines of context: before, after, both
+  --group-separator=SEP     --no-group-separator
+Files:
+  -a, --text                -I                        --binary-files=TYPE
+  -r, --recursive           -R, --dereference-recursive
+  -d, --directories=ACTION  -D, --devices=ACTION
+  --include=GLOB  --exclude=GLOB  --exclude-from=FILE  --exclude-dir=GLOB

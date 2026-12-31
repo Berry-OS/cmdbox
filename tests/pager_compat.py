@@ -12,7 +12,7 @@ def session(argv, keys, limit=0, stdin=None):
     """The screens (lists of lines) after the start and after every key."""
     pid, fd = pty.fork()
     if pid == 0:
-        for k in ('LESS', 'MORE'):
+        for k in ('LESS', 'MORE', 'LESSOPEN', 'LESSCLOSE'):
             os.environ.pop(k, None)
         os.environ['TERM'] = 'xterm'
         if stdin:

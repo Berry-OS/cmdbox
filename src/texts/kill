@@ -1,0 +1,27 @@
+
+Usage:
+ kill [options] <pid>|<name>...
+
+Forcibly terminate a process.
+
+Options:
+ -a, --all              do not restrict the name-to-pid conversion to processes
+                          with the same uid as the present process
+ -s, --signal <signal>  send this <signal> instead of SIGTERM
+ -q, --queue <value>    use sigqueue(2), not kill(2), and pass <value> as data
+     --timeout <milliseconds> <follow-up signal>
+                        wait up to timeout and send follow-up signal
+ -p, --pid              print pids without signaling them
+ -l, --list[=<signal>|=0x<sigmask>]
+                        list signal names, convert a signal number to a name,
+                         or convert a signal mask to names
+ -L, --table            list signal names and numbers
+ -r, --require-handler  do not send signal if signal handler is not present
+ -d, --show-process-state <pid>
+                        show signal related fields in /proc/<pid>/status
+     --verbose          print pids that will be signaled
+
+ -h, --help             display this help
+ -V, --version          display version
+
+For more details see kill(1).

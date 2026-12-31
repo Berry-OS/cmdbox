@@ -9,10 +9,10 @@ pub fn md5(args: []const []const u8) u8 {
     return run(std.crypto.hash.Md5, "MD5", args);
 }
 pub fn sha1(args: []const []const u8) u8 {
-    return run(std.crypto.hash.Sha1, "SHA1", args);
+    return run(@import("shani.zig").Sha1, "SHA1", args);
 }
 pub fn sha256(args: []const []const u8) u8 {
-    return run(std.crypto.hash.sha2.Sha256, "SHA256", args);
+    return run(@import("shani.zig").Sha256, "SHA256", args);
 }
 pub fn sha224(args: []const []const u8) u8 {
     return run(std.crypto.hash.sha2.Sha224, "SHA224", args);

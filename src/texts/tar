@@ -1,0 +1,39 @@
+Usage: tar [OPTION...] [FILE]...
+  tar -cf archive.tar foo bar  # create archive.tar from foo and bar
+  tar -tvf archive.tar         # list
+  tar -xf archive.tar          # extract; the compression is recognized
+
+Operation:
+  -c, --create  -t, --list  -x, --extract, --get  -r, --append
+  -u, --update  -d, --diff, --compare  -A, --concatenate  --delete
+Archive:
+  -f, --file=ARCHIVE         "-" is standard input or output
+  -z, --gzip  -j, --bzip2  -J, --xz  --lzma  --zstd
+  -a, --auto-compress        choose the compression by the name
+  -I, --use-compress-program=PROG
+  -b, --blocking-factor=N    N x 512 bytes per record (20)
+  -H, --format=FORMAT        gnu (default), pax (posix), ustar, v7
+  -i, --ignore-zeros         go on after blocks of zeros
+Files:
+  -C, --directory=DIR        change to DIR
+  -T, --files-from=FILE      names from FILE; --null: separated by NUL
+      --exclude=PATTERN  -X, --exclude-from=FILE  --exclude-vcs
+      --exclude-caches  --anchored  --wildcards (members to extract)
+      --strip-components=N   without the first N parts of the names
+      --transform=EXPR, --xform=EXPR   change names by a sed s/// command
+  -h, --dereference  --hard-dereference  --no-recursion
+      --one-file-system  --sort=name|none|inode  -P, --absolute-names
+  -S, --sparse               store holes of files as holes
+Attributes:
+      --owner=NAME[:UID]  --group=NAME[:GID]  --mode=CHANGES
+      --mtime=DATE-OR-FILE  --clamp-mtime  -N, --newer=DATE-OR-FILE
+  -p, --preserve-permissions  --no-same-permissions
+      --same-owner  -o, --no-same-owner  --numeric-owner  -m, --touch
+Extraction:
+  -O, --to-stdout  -k, --keep-old-files  --skip-old-files
+      --keep-newer-files  --overwrite  -U, --unlink-first
+      --keep-directory-symlink  --one-top-level[=DIR]
+Other:
+  -v, --verbose  --totals  --remove-files  --full-time  --utc
+      --index-file=FILE  -W, --verify (no effect)  -w, --interactive
+      --ignore-failed-read

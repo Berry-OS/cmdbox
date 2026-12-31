@@ -7,6 +7,7 @@ const u = @import("util.zig");
 const c = @cImport({
     @cInclude("regex.h");
 });
+pub const Span = struct { start: usize, end: usize };
 pub const Match = struct { start: usize, end: usize, groups: [10]?struct { start: usize, end: usize } };
 /// Patterns without any special character need no regex engine, just a substring search.
 pub fn isLiteral(pattern: []const u8) bool {
@@ -60,6 +61,14 @@ pub const Regex = struct {
         var m: [1]c.regmatch_t = undefined;
         if (c.regexec(&self.compiled, text, 1, &m, c.REG_NOTEOL | (if (offset == 0) 0 else c.REG_NOTBOL)) != 0) return null;
         return .{ .start = offset + @as(usize, @intCast(m[0].rm_so)), .end = offset + @as(usize, @intCast(m[0].rm_eo)) };
+    }
+    /// Every group of the pattern, however many; the first is the whole match.
+    pub fn parts(self: *const Regex, a: std.mem.Allocator, input: []const u8) ?[]?Span {
+        const m = a.alloc(c.regmatch_t, self.compiled.re_nsub + 1) catch @panic("oom");
+        if (c.regexec(&self.compiled, scratchZ(input), m.len, m.ptr, 0) != 0) return null;
+        const r = a.alloc(?Span, m.len) catch @panic("oom");
+        for (m, r) |x, *y| y.* = if (x.rm_so < 0) null else .{ .start = @intCast(x.rm_so), .end = @intCast(x.rm_eo) };
+        return r;
     }
     pub fn find(self: *const Regex, input: []const u8, offset: usize) ?Match {
         if (offset > input.len) return null;

@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
     const strip = b.option(bool, "strip", "Strip symbols (default: true)") orelse true;
 
     // no traces to print in a release build, so no tables for them (300 KB)
-    const small = optimize == .ReleaseSmall and strip;
+    const small = optimize == .ReleaseSmall;
 
     const exe = b.addExecutable(.{
         .name = "cmdbox",
@@ -37,6 +37,27 @@ pub fn build(b: *std.Build) void {
         exe.link_data_sections = true;
         exe.link_gc_sections = true;
     }
+    // the help texts, compressed
+    const host = b.graph.host.result;
+    const here = if (host.os.tag == .linux) b.resolveTargetQuery(.{ .cpu_arch = host.cpu.arch, .os_tag = .linux, .abi = .musl }) else b.graph.host;
+    const pack = b.addRunArtifact(b.addExecutable(.{
+        .name = "pack",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/texts/pack.zig"), .target = here }),
+    }));
+    exe.root_module.addAnonymousImport("texts", .{ .root_source_file = pack.addOutputFileArg("texts") });
+    var dir = b.build_root.handle.openDir(b.graph.io, "src/texts", .{ .iterate = true }) catch @panic("src/texts");
+    var it = dir.iterate();
+    var names: std.ArrayList([]const u8) = .empty;
+    while (it.next(b.graph.io) catch @panic("src/texts")) |f| {
+        if (!std.mem.eql(u8, f.name, "pack.zig")) names.append(b.allocator, b.dupe(f.name)) catch @panic("oom");
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    for (names.items) |name| pack.addFileArg(b.path(b.pathJoin(&.{ "src/texts", name })));
+
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);

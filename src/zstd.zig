@@ -8,30 +8,6 @@ const g = @import("getopt.zig");
 const z = @import("zstdcodec.zig");
 const linux = std.os.linux;
 
-const usage =
-    \\Usage: zstd [options] [file...]
-    \\Compress or decompress .zst files. The original file is kept.
-    \\
-    \\  -1 ... -19         compression level (3); --ultra: up to -22
-    \\  --fast[=N]         the fastest level
-    \\  -d, --decompress   decompress
-    \\  -t, --test         check compressed files
-    \\  -l, --list         sizes of the files inside
-    \\  -c, --stdout       write to standard output
-    \\  -o FILE            write to FILE
-    \\  -f, --force        overwrite; with -dc pass on what is not compressed
-    \\  -k, --keep         keep the original (default)
-    \\      --rm           remove the original
-    \\  -r                 files in directories
-    \\  -q, --quiet        no messages
-    \\  -v, --verbose      more messages
-    \\      --[no-]check   checksum of the contents (yes)
-    \\      --long[=N]     window of 2^N bytes (27)
-    \\  -D FILE            use FILE as a dictionary
-    \\      --patch-from=FILE  store the differences from FILE
-    \\  -T, -B, --adapt    accepted, no effect
-    \\
-;
 const Options = struct { mode: enum { compress, decompress, check, list } = .compress, stdout: bool = false, output: ?[]const u8 = null, force: bool = false, remove: bool = false, recursive: bool = false, quiet: u8 = 0, level: i32 = 3, checksum: bool = true, long: ?u5 = null, no_size: bool = false, dict: ?*z.Dict = null };
 var o = Options{};
 
@@ -85,6 +61,16 @@ fn run(args_in: []const []const u8) u8 {
         .{ .name = "no-progress", .key = 134 },
         .{ .name = "content-size", .key = 134 },
         .{ .name = "no-content-size", .key = 135 },
+        .{ .name = "no-dictID", .key = 134 },
+        .{ .name = "size-hint", .key = 137, .arg = .req },
+        .{ .name = "stream-size", .key = 137, .arg = .req },
+        .{ .name = "priority", .key = 137, .arg = .req },
+        .{ .name = "auto-threads", .key = 137, .arg = .req },
+        .{ .name = "target-compressed-block-size", .key = 137, .arg = .req },
+        .{ .name = "format", .key = 138, .arg = .req },
+        .{ .name = "filelist", .key = 139, .arg = .req },
+        .{ .name = "output-dir-flat", .key = 140, .arg = .req },
+        .{ .name = "exclude-compressed", .key = 141 },
         .{ .key = 'D', .arg = .req },
         .{ .name = "patch-from", .key = 136, .arg = .req },
         .{ .key = 'h' },
@@ -120,8 +106,10 @@ fn run(args_in: []const []const u8) u8 {
     }
     var p = g.Parser.init("zstd", args.items, &opts);
     var ultra = false;
+    var out_dir: ?[]const u8 = null;
+    var skip_packed = false;
     while (p.next() catch return 1) |it| {
-        if (g.common("zstd", it.key, usage)) |rc| return rc;
+        if (g.commonText("zstd", it.key)) |rc| return rc;
         switch (it.key) {
             'z' => o.mode = .compress,
             'd' => o.mode = .decompress,
@@ -140,6 +128,14 @@ fn run(args_in: []const []const u8) u8 {
             132 => o.level = 1,
             133 => ultra = true,
             135 => o.no_size = true,
+            138 => if (!u.same(it.val.?, "zstd")) return fail("--format={s} is not supported", .{it.val.?}),
+            139 => {
+                const list_text = @import("input.zig").read(it.val.?, false) orelse return 1;
+                var lines = std.mem.splitScalar(u8, list_text, '\n');
+                while (lines.next()) |line| if (line.len > 0) p.operands.push(line);
+            },
+            140 => out_dir = it.val.?,
+            141 => skip_packed = true,
             'D', 136 => {
                 const f = u.File.open(it.val.?, .{ .ACCMODE = .RDONLY }, 0) orelse return fail("can't stat {s} : {s} -- ignored", .{ it.val.?, "No such file or directory" });
                 defer f.close();
@@ -151,7 +147,7 @@ fn run(args_in: []const []const u8) u8 {
                 } else o.dict = z.Dict.create(data) catch return fail("{s}: Dictionary is corrupted", .{it.val.?});
             },
             'h', 'H' => {
-                u.out(usage);
+                u.out(u.helpText("zstd"));
                 return 0;
             },
             'V' => {
@@ -215,6 +211,16 @@ fn run(args_in: []const []const u8) u8 {
         if (u.stat(name, true) == null) {
             rc = fail("can't stat {s} : {s} -- ignored", .{ name, "No such file or directory" });
             continue;
+        }
+        if (skip_packed and o.mode == .compress) {
+            const packed_names = [_][]const u8{ ".zst", ".tzst", ".gz", ".tgz", ".bz2", ".xz", ".txz", ".lz4", ".lzma", ".zip", ".7z", ".jpg", ".jpeg", ".png", ".webp", ".mp4", ".webm", ".mp3", ".rar", ".br" };
+            if (for (packed_names) |x| {
+                if (std.mem.endsWith(u8, name, x)) break true;
+            } else false) continue;
+        }
+        if (out_dir) |d| {
+            _ = @import("arcutil.zig").mkdirp("", d, true);
+            target = u.joinPath(d, u.basename(target));
         }
         const fd = create(target, 0o600) orelse {
             rc = 1;

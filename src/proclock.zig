@@ -55,7 +55,7 @@ pub fn flock(args: []const []const u8) u8 {
         128 => ofd = true,
         129 => verbose = true,
         'h' => {
-            u.out("Usage: flock [options] FILE|DIRECTORY COMMAND [ARGUMENT...]\n       flock [options] FILE|DIRECTORY -c COMMAND\n       flock [options] FD\nHold a file lock while a command runs.\n\n  -s, --shared                  get a shared lock\n  -x, --exclusive               get an exclusive lock (default)\n  -u, --unlock                  remove a lock\n  -n, --nonblock                fail rather than wait\n  -w, --timeout=SECS            wait for a limited time\n  -E, --conflict-exit-code=N    exit code after a conflict or timeout (1)\n  -o, --close                   the command does not inherit the lock\n  -c, --command=COMMAND         run a string with the shell\n  -F, --no-fork                 run the command in this process\n      --fcntl                   use fcntl(F_OFD_SETLK)\n      --verbose                 say what happens\n");
+            u.out(u.helpText("flock"));
             return 0;
         },
         else => {

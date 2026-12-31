@@ -98,15 +98,15 @@ for name in ('tr/a/b/deep.txt', 'tr/a/z.c', 'tr/.hidden', 'tr/run.sh', 'tr/zz/é
 os.chmod(root + '/tr/run.sh', 0o755)
 os.symlink('a', root + '/tr/link')
 os.makedirs(root + '/tr/void')
-t.expect('tree', ['tr'], 'tr\n├── a\n│\u00a0\u00a0 ├── b\n│\u00a0\u00a0 │\u00a0\u00a0 └── deep.txt\n│\u00a0\u00a0 └── z.c\n├── link -> a\n├── run.sh\n├── void\n└── zz\n    └── é.txt\n\n5 directories, 5 files\n'.encode(), cwd=root)
-t.expect('tree', ['-a', '-L', '1', '--charset=ascii', '--noreport', '-F', '--dirsfirst', 'tr'], b'tr/\n|-- a/\n|-- void/\n|-- zz/\n|-- .hidden\n|-- link -> a\n`-- run.sh*\n', cwd=root)
+t.expect('tree', ['tr'], 'tr\n├── a\n│\u00a0\u00a0 ├── b\n│\u00a0\u00a0 │\u00a0\u00a0 └── deep.txt\n│\u00a0\u00a0 └── z.c\n├── link -> a\n├── run.sh\n├── void\n└── zz\n    └── é.txt\n\n6 directories, 4 files\n'.encode(), cwd=root)
+t.expect('tree', ['-a', '-L', '1', '--charset=ascii', '--noreport', '-F', '--dirsfirst', 'tr'], b'tr/\n|-- a/\n|-- link -> a\n|-- void/\n|-- zz/\n|-- .hidden\n`-- run.sh*\n', cwd=root)
 t.expect('tree', ['-d', '-i', '-f', '--noreport', 'tr'], b'tr\ntr/a\ntr/a/b\ntr/link -> a\ntr/void\ntr/zz\n', cwd=root)
 t.expect('tree', ['-P', '*.c', '--prune', '--noreport', 'tr'], 'tr\n└── a\n    └── z.c\n'.encode(), cwd=root)
 t.expect('tree', ['-I', 'a|v*|link', '-s', '--noreport', 'tr'], 'tr\n├── [          5]  run.sh\n└── [       4096]  zz\n    └── [          5]  é.txt\n'.encode().replace(b'[       4096]', b'[%11d]' % os.path.getsize(root + '/tr/zz')).replace(b'tr\n', b'[%11d]  tr\n' % os.path.getsize(root + '/tr'), 1), cwd=root)
 rc, out, _ = t.applet('tree', '-J', 'tr', cwd=root)
 try:
     doc = json.loads(out)
-    t.check([e['name'] for e in doc[0]['contents']] == ['a', 'link', 'run.sh', 'void', 'zz'] and doc[1] == {'type': 'report', 'directories': 5, 'files': 5}, 'tree -J', out)
+    t.check([e['name'] for e in doc[0]['contents']] == ['a', 'link', 'run.sh', 'void', 'zz'] and doc[1] == {'type': 'report', 'directories': 6, 'files': 4}, 'tree -J', out)
 except ValueError:
     t.check(False, 'tree -J is JSON', out)
 t.check(t.applet('tree', 'missing', cwd=root)[0] == 2, 'tree: missing directory')

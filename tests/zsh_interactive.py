@@ -1,6 +1,6 @@
 """Interactive zsh through a pseudo terminal: prompts, hooks, keys, widgets, history, startup files.
 usage: zsh_interactive.py <cmdbox> [--real ZSH [MODULES]]   (--real: check the expectations with the real zsh)"""
-import fcntl, os, pty, select, shutil, signal, struct, sys, tempfile, termios, time
+import fcntl, os, pty, select, shutil, signal, struct, sys, tarfile, tempfile, termios, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -17,6 +17,7 @@ class Sh:
         self.home = Path(tempfile.mkdtemp(dir=work))
         (self.home / '.zshrc').write_text(f"PS1='{MARK}'\nunsetopt promptsp\n" + rc)
         for name, text in files.items():
+            (self.home / name).parent.mkdir(exist_ok=True)
             (self.home / name).write_text(text)
         e = {'PATH': os.environ['PATH'], 'HOME': str(self.home), 'TERM': 'xterm', 'LC_ALL': 'C.UTF-8', **env}
         if modules:
@@ -61,6 +62,16 @@ class Sh:
         os.kill(self.pid, signal.SIGKILL)
         os.waitpid(self.pid, 0)
 
+
+# the functions of zsh 5.9, as the package installs them
+FUNCTIONS = None
+for f in (Path(__file__).parent.parent / 'packaging/zsh/functions.tar.xz',):
+    if f.exists():
+        with tarfile.open(f) as t:
+            t.extractall(work, filter='data')
+        FUNCTIONS = f'{work}/functions'
+FPATH = f'fpath=({FUNCTIONS})\n' if FUNCTIONS else ''
+ESC = '\x1b'
 
 # p prints <<...>>, but what is typed must not contain that
 P = "p() { printf '<%s' '<'; printf '[%s]' \"$@\"; printf '>%s\\n' '>'; }\n"
@@ -169,6 +180,40 @@ shows('completion of a file', ['cat uniq\t'], ['uniqname'], files={'uniqname': '
 shows('completion of a command', ['typeset -f uniqfunc_x >/dev/null; uniqf\t'], ['uniqfunc_x '], rc='uniqfunc_x() { : }\n')
 shows('vared', ['v=old; vared v; p $v\r', 'er\r'], ['[older]'])
 shows('read -q', ['read -q "?ok? " && p yes\r', 'y'], ['ok? ', '[yes]'])
+# vi mode
+VI = 'bindkey -v; KEYTIMEOUT=1\n'
+keys('vi: change words', [('p one two', ESC, 'b', 'cwthree', ESC, '0', 'w', 'x')], '[ne][three]', rc=VI)
+keys('vi: delete, put, repeat', [('p a b c', ESC, 'x', 'p', '.', 'u')], '[a][b][c]', rc=VI)
+keys('vi: text objects', [('p one two three', ESC, 'b', 'h', 'diw', 'i', 'x', ESC, 'w', 'daw')], '[one]', rc=VI)
+keys('vi: counts and registers', [('p a b c d', ESC, '"q2db', '"qp')], '[a][db][c]', rc=VI)
+keys('vi: visual mode', [('p abcdef', ESC, 'hvhd')], '[abcf]', rc=VI)
+keys('vi: history', ['true one', 'true x', (ESC, 'kk', '0cwp', ESC)], '[one]', rc=VI)
+keys('vi: surround', [('p "a b"', ESC, 'h', "cs\"'", 'A c')], '[a b][c]', rc=VI + 'autoload -Uz surround; zle -N change-surround surround; bindkey -a cs change-surround\n')
+# what widgets see and show
+keys('KEYMAP, WIDGET and NUMERIC', [('\x1b3', '\x0f')], '[w][main][3]', rc="w() { BUFFER=\"p $WIDGET $KEYMAP $NUMERIC\"; CURSOR=$#BUFFER }\nzle -N w\nbindkey '^O' w\n")
+keys('zle -F', ['p "$(<got)"'], '[ping]', rc='exec {fd}<> <(:); echo ping > q; exec {fd}< q; h() { read -u $1 l; echo $l > got; zle -F $1 }\nzle -F $fd h; precmd() { sleep 0.1 }\n')
+keys('fc -p', ['true x', 'fc -p', 'true y', 'fc -ln 1 > a', 'fc -P', 'fc -ln 1 > b', 'p $(<a) - $(<b)'], '[true][y][-][true][x][fc][-p]', rc='HISTSIZE=100\n')
+keys('undo in a widget', [('p a', '\x0f')], '[a]', rc="w() { local n=$UNDO_CHANGE_NO; BUFFER+=xx; zle undo $n }\nzle -N w\nbindkey '^O' w\n")
+keys('bracketed-paste-magic', [('p http://x/?a\\&b', '\x1b[200~=1\x1b[201~')], '[http://x/?a&b=1]', rc='setopt nonomatch; autoload -Uz bracketed-paste-magic url-quote-magic; zle -N bracketed-paste bracketed-paste-magic; zle -N self-insert url-quote-magic\n' + FPATH)
+shows('region_highlight', ['l'], ['\x1b[31ml'], rc="hl() { region_highlight=('0 2 fg=red') }\nautoload -Uz add-zle-hook-widget; zle -N zle-line-pre-redraw hl\n" + FPATH)
+shows('POSTDISPLAY', ['ec'], ['ho hello'], rc="pd() { [[ $BUFFER = ec ]] && POSTDISPLAY='ho hello' }\nzle -N zle-line-pre-redraw pd\n")
+shows('zle -M', ['\x0f'], ['note here'], rc="w() { zle -M 'note here' }\nzle -N w\nbindkey '^O' w\n")
+# the completion functions of zsh
+if FUNCTIONS:
+    C = FPATH + 'autoload -Uz compinit; compinit -D -u\n'
+    D = {'alpha.txt': '', 'beta file': '', 'sub/inner': ''}
+    keys('compinit: a file', [('p al', '\t')], '[alpha.txt]', rc=C, files=D)
+    keys('compinit: quoting', [('p be', '\t')], '[beta file]', rc=C, files=D)
+    keys('compinit: the middle of a path', [('p s/i', '\t')], '[sub/inner]', rc=C, files=D)
+    shows('compinit: descriptions', ['tar --excl', '\t'], ['exclude'], rc=C)
+    keys('compinit: a parameter', ['uniq_var=5', ('p $uniq_v', '\t')], '[5]', rc=C)
+    shows('compinit: a list', ['p ', '\t'], ['alpha.txt'], rc=C, files=D)
+    keys('compinit: menu selection', [('p ', '\t', '\t', '\x1b[C', '\r')], '[beta file]', rc=C + "zstyle ':completion:*' menu select\n", files=D)
+    keys('compinit: ignoring case', [('p AL', '\t')], '[alpha.txt]', rc=C + "zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'\n", files=D)
+    keys('compinit: correction', [('p alhpa.txt', '\t')], '[alpha.txt]', rc=C + "zstyle ':completion:*' completer _complete _approximate\n", files=D)
+    keys('compinit: compdef', [('uniqcmd th', '\t')], '[three]', rc=C + "uniqcmd() { p $@ }; _u() { compadd one two three }; compdef _u uniqcmd\n")
+    keys('compinit: _arguments', [('uniqcmd --na', '\t', 'x')], '[--name=x]', rc=C + "uniqcmd() { p $@ }; _u() { _arguments '--name=-[a name]:name:' '--other' }; compdef _u uniqcmd\n")
+    keys('compinit: bash completions', [('uniqcmd fo', '\t')], '[foobar]', rc=C + "autoload -Uz bashcompinit; bashcompinit; uniqcmd() { p $@ }; _u() { COMPREPLY=($(compgen -W 'foobar other' -- $2)) }; complete -F _u uniqcmd\n")
 # startup files
 F = {'.zshenv': 'echo env\n', '.zprofile': 'echo profile\n', '.zlogin': 'echo login\n', '.zlogout': 'echo logout\n'}
 shows('login shell', ['exit\r'], ['env', 'profile', 'login', MARK, 'logout'], files=F, args=('-zsh',), after='')

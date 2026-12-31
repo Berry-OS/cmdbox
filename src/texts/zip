@@ -1,0 +1,12 @@
+Usage: zip [-rjqyXDumd0-9e] [-P PASSWORD] [--aes256|--aes128] [-x PATTERN...] [-i PATTERN...] [--charset NAME] [-@] ZIPFILE [FILE...]
+  -P PASSWORD / -e  encrypt (ZipCrypto; --aes256/--aes128 select WinZip AES instead)
+  -r recurse into directories   -j junk directory names   -0..-9 compression level
+  -y store symlinks as links    -D no directory entries   -u update   -f freshen
+  -d delete entries             -m move files into archive  -q quiet
+  -R recurse from here, the operands are patterns   -FS make the archive match the files
+  -l, -ll  line ends to CRLF, to LF   -n SUFFIXES  store these   -t, -tt DATE  from, before
+  -T test   -o  time of the newest entry   -z, -c  comments   -O FILE  write elsewhere
+  -sf show the names only   -F, -FF  repair   -A, -J  self-extractor: adjust, remove
+  - as ZIPFILE or FILE is the standard output or input
+  --charset NAME  (alias -UN=NAME)  encoding of stored names: utf-8 (default),
+                  cp932/sjis, cp437, latin1   (non-UTF-8 names also get a Unicode Path field)

@@ -318,14 +318,17 @@ const State = struct {
     has_match: bool,
     accept_end: bool,
     kind: SKind,
-    next: [256]i16,
 };
+/// The transitions of a state, apart from the rest: 512 bytes apart, so that the next table
+/// is found with a shift instead of a multiplication in the loop over the bytes.
+const Next = [256]i16;
 
 pub const Dfa = struct {
     nodes: u.Vec(Node),
     sets: []Set,
     start: u16 = 0,
     states: u.Vec(State),
+    next: u.Vec(Next),
     init_cache: [5]i32 = .{ -1, -1, -1, -1, -1 },
     broken: bool = false,
     mark: []u32 = &.{},
@@ -447,7 +450,8 @@ pub const Dfa = struct {
             return -1;
         };
         const acc = matched or self.acceptsAtEnd(copy, kind == .un_init0 or kind == .an_init0);
-        self.states.push(.{ .nfa = copy, .has_match = matched, .accept_end = acc, .kind = kind, .next = @as([128]i16, @splat(t_todo)) ++ @as([128]i16, @splat(t_foreign)) });
+        self.states.push(.{ .nfa = copy, .has_match = matched, .accept_end = acc, .kind = kind });
+        self.next.push(@as([128]i16, @splat(t_todo)) ++ @as([128]i16, @splat(t_foreign)));
         return @intCast(self.states.items.len - 1);
     }
 
@@ -465,7 +469,7 @@ pub const Dfa = struct {
         if (!anchored) self.seeds.push(self.start);
         const matched = self.closure(false, false);
         const t = if (matched and !anchored) t_hit else if (anchored and self.out.items.len == 0) t_dead else self.intern(matched, if (anchored) .an else .un);
-        if (t != -1) self.states.items[s].next[b] = @intCast(t);
+        if (t != -1) self.next.items[s][b] = @intCast(t);
         return t;
     }
 
@@ -500,7 +504,7 @@ pub const Dfa = struct {
                 if (limit == line.len and st.accept_end) last = pos;
                 break;
             }
-            var t: i32 = st.next[line[pos]];
+            var t: i32 = self.next.items[s][line[pos]];
             if (t < 0) {
                 if (t == t_todo) t = self.step(s, line[pos]);
                 if (t == t_dead) break;
@@ -522,8 +526,9 @@ pub const Dfa = struct {
         while (st <= line.len) : (st += 1) {
             if (st > 0 and st < line.len and self.init_cache[@intFromEnum(SKind.an_init)] >= 0) {
                 // skip bytes that cannot start a match
-                const first = &self.states.items[@intCast(self.init_cache[@intFromEnum(SKind.an_init)])];
-                if (!first.has_match) while (st < line.len and first.next[line[st]] == t_dead) {
+                const id: usize = @intCast(self.init_cache[@intFromEnum(SKind.an_init)]);
+                const first = &self.next.items[id];
+                if (!self.states.items[id].has_match) while (st < line.len and first[line[st]] == t_dead) {
                     st += 1;
                 };
             }
@@ -545,13 +550,13 @@ pub const Dfa = struct {
         if (id0 < 0) return .unknown;
         var s: usize = @intCast(id0);
         if (self.states.items[s].has_match) return .yes;
-        var states = self.states.items;
+        var next = self.next.items;
         for (line) |b| {
-            var t: i32 = states[s].next[b];
+            var t: i32 = next[s][b];
             if (t < 0) {
                 if (t == t_todo) {
                     t = self.step(s, b);
-                    states = self.states.items; // may have moved
+                    next = self.next.items; // may have moved
                 }
                 if (t == t_hit) return .yes;
                 if (t < 0) return .unknown;
@@ -612,6 +617,7 @@ pub fn compileAny(patterns: []const []const u8, ere: bool, icase: bool) ?*Dfa {
         .nodes = u.Vec(Node).init(u.alloc),
         .sets = p.sets.items,
         .states = u.Vec(State).init(u.alloc),
+        .next = u.Vec(Next).init(u.alloc),
         .stack = u.Vec(u16).init(u.alloc),
         .seeds = u.Vec(u16).init(u.alloc),
         .out = u.Vec(u16).init(u.alloc),

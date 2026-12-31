@@ -10,7 +10,6 @@ const g = @import("getopt.zig");
 const dt = @import("datetime.zig");
 const color = @import("color.zig");
 
-const help_text = @embedFile("dmesg_help.txt");
 
 const Rec = struct { pri: u32, ts_us: u64, msg: []const u8, hexenc: bool = true };
 
@@ -388,7 +387,7 @@ pub fn dmesg(args: []const []const u8) u8 {
     while (p.next() catch return 1) |it| {
         switch (it.key) {
             'h' => {
-                u.out(help_text);
+                u.out(u.helpText("dmesg"));
                 return 0;
             },
             'V' => {

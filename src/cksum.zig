@@ -40,9 +40,9 @@ fn compute(algo: Algo, f: u.File, blen: usize) Digest {
     var d = Digest{};
     switch (algo) {
         .md5 => computeHash(crypto.hash.Md5, f, &d),
-        .sha1 => computeHash(crypto.hash.Sha1, f, &d),
+        .sha1 => computeHash(@import("shani.zig").Sha1, f, &d),
         .sha224 => computeHash(crypto.hash.sha2.Sha224, f, &d),
-        .sha256 => computeHash(crypto.hash.sha2.Sha256, f, &d),
+        .sha256 => computeHash(@import("shani.zig").Sha256, f, &d),
         .sha384 => computeHash(crypto.hash.sha2.Sha384, f, &d),
         .sha512 => computeHash(crypto.hash.sha2.Sha512, f, &d),
         .blake2b => switch (blen) {

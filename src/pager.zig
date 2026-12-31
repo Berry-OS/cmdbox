@@ -470,6 +470,35 @@ fn readOne(f: []const u8, o: *const Opts) ?bulk.Text {
     return t;
 }
 
+/// $LESSOPEN = "|command %s": show what the command prints for the file, unless that is nothing.
+fn preprocess(f: []const u8) ?input.Reader {
+    const env = u.getEnv("LESSOPEN") orelse return null;
+    if (env.len < 2 or env[0] != '|') return null;
+    const template = std.mem.trimStart(u8, env, "|-");
+    const at = std.mem.indexOf(u8, template, "%s") orelse return null;
+    var cmd = u.Vec(u8).init(u.alloc);
+    cmd.pushSlice(template[0..at]);
+    cmd.push('\'');
+    for (f) |ch| if (ch == '\'') cmd.pushSlice("'\\''") else cmd.push(ch);
+    cmd.push('\'');
+    cmd.pushSlice(template[at + 2 ..]);
+    const m = linux.memfd_create("less", linux.MFD.CLOEXEC);
+    if (!u.ok(m)) return null;
+    const fd: i32 = @intCast(m);
+    defer _ = linux.close(fd);
+    const pid = linux.fork();
+    if (!u.ok(pid)) return null;
+    if (pid == 0) {
+        _ = linux.dup2(fd, 1);
+        _ = linux.execve("/bin/sh", u.argvp(&.{ "sh", "-c", u.zstr(cmd.items) }), u.envp(&.{}));
+        linux.exit_group(127);
+    }
+    var status: u32 = 0;
+    while (u.errno(linux.waitpid(@intCast(pid), &status, 0)) == .INTR) {}
+    if ((u.File{ .fd = fd }).size() == 0) return null;
+    return input.Reader.open(u.allocPrint(u.alloc, "/proc/self/fd/{d}", .{fd}) catch return null, true, 0);
+}
+
 fn openOne(f: []const u8, o: *const Opts) ?input.Reader {
     const prog: []const u8 = if (o.is_less) "less" else "more";
     if (std.mem.eql(u8, f, "-")) return input.Reader.open("-", true, 0);
@@ -481,6 +510,7 @@ fn openOne(f: []const u8, o: *const Opts) ?input.Reader {
         if (o.is_less) u.errf("{s} is a directory\n", .{f}) else u.errf("\n*** {s}: directory ***\n\n", .{f});
         return null;
     }
+    if (o.is_less) if (preprocess(f)) |r| return r;
     return input.Reader.open(f, true, 0) orelse {
         if (o.is_less) u.errf("{s}: Permission denied\n", .{f}) else u.errf("{s}: cannot open {s}: Permission denied\n", .{ prog, f });
         return null;
@@ -517,7 +547,7 @@ fn pagerMain(args_in: []const []const u8, is_less: bool) u8 {
         if (std.mem.startsWith(u8, a, "--")) {
             const n = a[2..];
             if (std.mem.eql(u8, n, "help")) {
-                if (!is_less) u.out(@embedFile("more_help.txt")) else u.outf("Usage: {s} [options] file...\n", .{"less"});
+                if (!is_less) u.out(u.helpText("more")) else u.outf("Usage: {s} [options] file...\n", .{"less"});
                 return 0;
             } else if (std.mem.eql(u8, n, "version")) {
                 if (!is_less) u.out("more from util-linux 2.41.5\n") else u.outf("{s} (cmdbox)\n", .{"less"});
@@ -544,7 +574,7 @@ fn pagerMain(args_in: []const []const u8, is_less: bool) u8 {
                     return 0;
                 },
                 'h' => {
-                    if (!is_less) u.out(@embedFile("more_help.txt")) else u.outf("Usage: {s} [options] file...\n", .{"less"});
+                    if (!is_less) u.out(u.helpText("more")) else u.outf("Usage: {s} [options] file...\n", .{"less"});
                     return 0;
                 },
                 'n' => if (!is_less) {

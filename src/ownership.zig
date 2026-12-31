@@ -53,13 +53,19 @@ fn numId(s: []const u8) ?u32 {
     return std.fmt.parseInt(u32, s, 10) catch null;
 }
 
-fn nameOfUser(id: u32) []const u8 {
-    if (c.getpwuid(id)) |p| return std.mem.sliceTo(p.*.pw_name, 0);
-    return u.allocPrint(u.alloc, "{d}", .{id}) catch "?";
+/// The name of a user, or null.
+pub fn userName(id: u32) ?[]const u8 {
+    return if (c.getpwuid(id)) |p| std.mem.sliceTo(p.*.pw_name, 0) else null;
 }
-fn nameOfGroup(id: u32) []const u8 {
-    if (c.getgrgid(id)) |p| return std.mem.sliceTo(p.*.gr_name, 0);
-    return u.allocPrint(u.alloc, "{d}", .{id}) catch "?";
+pub fn groupName(id: u32) ?[]const u8 {
+    return if (c.getgrgid(id)) |p| std.mem.sliceTo(p.*.gr_name, 0) else null;
+}
+/// The number for those without a name.
+pub fn nameOfUser(id: u32) []const u8 {
+    return userName(id) orelse u.allocPrint(u.alloc, "{d}", .{id}) catch "?";
+}
+pub fn nameOfGroup(id: u32) []const u8 {
+    return groupName(id) orelse u.allocPrint(u.alloc, "{d}", .{id}) catch "?";
 }
 
 /// parse [OWNER][:[GROUP]] (also OWNER.GROUP). Returns false on error (message printed).

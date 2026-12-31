@@ -1,0 +1,36 @@
+Usage: tree [options] [directory ...]
+Show the contents of directories as a tree.
+
+  -a             hidden files too
+  -d             directories only
+  -l             follow symbolic links to directories
+  -f             full path of every file
+  -L level       at most so many levels deep
+  -P pattern     only files that match (a|b: one of them)
+  -I pattern     leave out what matches
+  --ignore-case  patterns ignore case
+  --prune        leave out empty directories
+  --filelimit n  do not enter directories with more than n entries
+  --noreport     no counts at the end
+  -p -u -g       permissions, owner, group
+  -s, -h         size in bytes, or like 1.5K
+  -D             time of the last change
+  -F             append / = * | like ls -F
+  -Q             names in double quotes
+  -t -v -U -r    sort by time, by version, not at all, in reverse
+  --sort=name|mtime|size|version|none
+  --dirsfirst    directories before files
+  -i             no lines
+  -C, -n         colors always, never
+  -A, --charset=ascii   draw the lines with |, ` and -
+  -J, -X         JSON, XML
+  -c             time of the last status change, sort by it
+  -x             stay on one file system
+  --inodes --device   number of the inode, of the device
+  --du           sizes of directories with what is in them
+  --timefmt f    time format as for strftime
+  --filesfirst   files before directories
+  --metafirst    sizes, times and so on in front of the lines
+  --matchdirs    -P applies to directories too
+  --gitignore, --gitfile f   leave out what git ignores
+  -o file        write to a file
