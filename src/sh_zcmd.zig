@@ -1405,7 +1405,7 @@ fn emulate(a: Allocator, name: []const u8, args: Args) u8 {
 }
 
 // ----- functions
-const embedded = @import("sh_zfunc.zig").functions;
+const embedded = @import("sh_zfunc.zig");
 
 /// The body of a function that `autoload` announced.
 pub fn load(a: Allocator, name: []const u8) ?*P.Node {
@@ -1741,6 +1741,11 @@ fn typeset(a: Allocator, name: []const u8, args: Args) u8 {
             if (eq) |e| S.seconds.set(x[e + 1 ..]);
             continue;
         }
+        if (local and !append and !given.isSet('h')) if (eq) |e| if (L.localValue(a, nm)) |old| {
+            if (!S.isLocalHere(nm)) S.makeEditorLocal(nm, old);
+            _ = L.set(nm, x[e + 1 ..]);
+            continue;
+        };
         const here = !local or S.isLocalHere(nm);
         const typed = for ("aAiEFLRZulrxUHhTt") |ch| {
             if (given.isSet(ch) or off.isSet(ch)) break true;
@@ -2903,9 +2908,31 @@ pub fn frameName(f: anytype) []const u8 {
 pub fn bring(module: []const u8) void {
     if (!loaded(module)) modules.push(S.own(module));
 }
-fn zmodload(_: Allocator, name: []const u8, args0: Args) u8 {
+/// zmodload -FL [-P NAME] MODULE: what the module has; only that of zsh/mathfunc is known.
+fn moduleFeatures(a: Allocator, name: []const u8, args0: Args) u8 {
+    var args = args0;
+    var to: ?[]const u8 = null;
+    while (option(&args)) {
+        if (std.mem.endsWith(u8, args[0], "P") and args.len > 1) {
+            to = args[1];
+            args = args[1..];
+        }
+        args = args[1..];
+    }
+    if (args.len == 0) return warn(name, "-F requires a module name", .{});
+    if (!loaded(args[0])) return warn(name, "module `{s}' is not yet loaded", .{args[0]});
+    var o = u.Vec([]const u8).init(a);
+    if (same(args[0], "zsh/mathfunc")) for (Z.math_functions) |f| o.push(std.mem.concat(a, u8, &.{ "f:", f }) catch return 1);
+    if (to) |t| return @intFromBool(!Z.setList(a, t, o.items));
+    if (o.items.len > 0) u.outf("zmodload -F {s}", .{args[0]});
+    for (o.items) |f| u.outf(" +{s}", .{f});
+    if (o.items.len > 0) u.out("\n");
+    return 0;
+}
+fn zmodload(a: Allocator, name: []const u8, args0: Args) u8 {
     var args = args0;
     var flags: std.StaticBitSet(256) = .initEmpty();
+    for (args) |x| if (x.len > 1 and x[0] == '-' and std.mem.indexOfScalar(u8, x, 'F') != null and std.mem.indexOfScalar(u8, x, 'L') != null) return moduleFeatures(a, name, args);
     while (option(&args)) : (args = args[1..]) for (args[0][1..]) |ch| flags.set(ch);
     if (args.len == 0) {
         for (modules.items) |m| u.outf("{s}\n", .{m});

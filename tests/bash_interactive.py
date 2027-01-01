@@ -138,6 +138,16 @@ try:
     shows('output before a wait', 'p start; sleep 20\r', '<<[start]>>')
     # history
     keys('up', ['p a', UP], '[a]')
+    PGUP, PGDN = '\x1b[5~', '\x1b[6~'
+    PAGE = """bind '"\\e[5~": history-search-backward'; bind '"\\e[6~": history-search-forward'\n""" if reference else ''  # as /etc/inputrc
+    OLD = [': abc', 'echo x', ': def', 'echo y']
+    for name, typed, want in (('', ':' + PGUP, '[:][def]'), (' twice', ':' + PGUP * 2, '[:][abc]'), (' and down', ':' + PGUP * 2 + PGDN, '[:][def]'),
+                              (' and back', ':' + PGUP + PGDN, '[:]'), (' no more', ':' + PGUP * 3, '[:][abc]'), (' nothing typed', PGUP * 2, '[:][def]')):
+        if not reference or name != ' and back':  # readline does not come back to what was typed
+            keys('page up' + name, [*OLD, typed + '\x01p '], want, rc=PAGE)
+    if not reference:  # there the cursor stays behind what was typed; here it goes to the end, as with zsh
+        keys('page up, then typing', [*OLD, ':' + PGUP * 2 + 'Z\x01p '], '[:][abcZ]', rc=PAGE)
+        keys('page up after a change', [': ab', ': ax', ': ac', ':' + PGUP + '\x7fb' + PGUP + '\x01p '], '[:][ab]', rc=PAGE)
     keys('ctrl-r', [': one', ': two', '\x12one\x05; p found'], '[found]')
     keys('!!', [': one', 'p "!!"'], '[: one]')
     keys('!$', [': one two', 'p !$'], '[two]')

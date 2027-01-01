@@ -512,7 +512,7 @@ const crc32c_table = blk: {
     break :blk t;
 };
 /// CRC-32C without the final inversion, as ext4 chains it.
-fn crc32c(seed: u32, data: []const u8) u32 {
+pub fn crc32c(seed: u32, data: []const u8) u32 {
     var c = seed;
     for (data) |b| c = (c >> 8) ^ crc32c_table[@as(u8, @truncate(c)) ^ b];
     return c;
@@ -536,9 +536,103 @@ fn pushRun(runs: *u.Vec(Run), start: u64, len: u64) void {
     runs.push(.{ .start = start, .len = len });
 }
 
+/// Blocks of a file that are next to each other on the disk; at most 32768, as one extent holds.
+const Piece = struct { logical: u64, start: u64, len: u32 };
+
+/// Append the runs as the contents from block `from` of a file on.
+fn pushPieces(pieces: *u.Vec(Piece), from: u64, runs: []const Run) void {
+    var logical = from;
+    for (runs) |r| {
+        var done: u64 = 0;
+        while (done < r.len) {
+            const len: u32 = @intCast(@min(r.len - done, 32768));
+            pieces.push(.{ .logical = logical, .start = r.start + done, .len = len });
+            logical += len;
+            done += len;
+        }
+    }
+}
+
+const Entry = struct { ino: u32, name: []const u8, typ: u8 = 2 };
+
+/// A file to be written. The first two are the root directory and lost+found; `path` is where the contents come from ("" = nowhere).
+const Node = struct {
+    ino: u32,
+    st: u.Stat,
+    path: []const u8 = "",
+    links: u32 = 1,
+    entries: u.Vec(Entry) = .{ .a = u.alloc }, // of a directory, "." and ".." included
+    min_blocks: u32 = 0,
+    target: []const u8 = "", // of a symbolic link
+    inline_attrs: []const u8 = "", // extended attributes: in the inode, and in a block of their own
+    attrs: []u8 = &.{},
+    attrs_at: u64 = 0,
+    pieces: u.Vec(Piece) = .{ .a = u.alloc },
+    map: []u64 = &.{}, // blocks that say where the contents are
+
+    fn kind(self: *const Node) u32 {
+        return self.st.mode & linux.S.IFMT;
+    }
+};
+
+/// Gives out the free blocks in ascending order; Ext.take() of `total` then marks them as used.
+const Cursor = struct {
+    e: *const Ext,
+    i: usize = 0,
+    at: u64,
+    total: u64 = 0,
+
+    fn next(self: *Cursor, want: u64, runs: *u.Vec(Run)) bool {
+        var left = want;
+        while (left > 0) {
+            const used = self.e.used.items;
+            const end = if (self.i < used.len) used[self.i].start else self.e.blocks;
+            const n = @min(left, end - self.at);
+            if (n > 0) {
+                pushRun(runs, self.at, n);
+                self.at += n;
+                self.total += n;
+                left -= n;
+            } else {
+                if (self.i == used.len) return false;
+                self.at = used[self.i].start + used[self.i].len;
+                self.i += 1;
+            }
+        }
+        return true;
+    }
+    /// `count` blocks for the contents from block `logical` on.
+    fn give(self: *Cursor, node: *Node, logical: u64, count: u64) bool {
+        var runs = u.Vec(Run).init(u.alloc);
+        defer runs.deinit();
+        if (!self.next(count, &runs)) return false;
+        pushPieces(&node.pieces, logical, runs.items);
+        return true;
+    }
+    /// What comes on top of the contents: the map to them, and attributes.
+    fn finish(self: *Cursor, node: *Node) bool {
+        var b: [60]u8 = undefined;
+        var runs = u.Vec(Run).init(u.alloc);
+        defer runs.deinit();
+        const n = self.e.mapSize(node.pieces.items, &b) orelse return false;
+        if (!self.next(n + @intFromBool(node.attrs.len > 0), &runs)) return false;
+        const map = u.alloc.alloc(u64, @intCast(n)) catch @panic("oom");
+        var i: usize = 0;
+        for (runs.items) |r| for (0..@intCast(r.len)) |k| {
+            if (i < map.len) map[i] = r.start + k else node.attrs_at = r.start + k;
+            i += 1;
+        };
+        node.map = map;
+        return true;
+    }
+};
+
 /// The file system being made: geometry, and the device it goes to. The first failed write is remembered.
 const Ext = struct {
+    const Group = struct { bb: u64, ib: u64, it: u64 }; // where its bitmaps and its inode table are
     fd: i32,
+    base: u64 = 0, // where on the device the file system starts
+    gi: []Group = &.{},
     f: ExtFeatures,
     bsize: u32,
     isize_: u32,
@@ -574,7 +668,7 @@ const Ext = struct {
         if (self.failed != null) return;
         var done: usize = 0;
         while (done < data.len) {
-            const r = linux.pwrite(self.fd, data.ptr + done, data.len - done, @intCast(off + done));
+            const r = linux.pwrite(self.fd, data.ptr + done, data.len - done, @intCast(self.base + off + done));
             if (u.errno(r) == .INTR) continue;
             if (!u.ok(r) or r == 0) {
                 self.failed = if (u.ok(r)) .NOSPC else u.errno(r);
@@ -586,7 +680,7 @@ const Ext = struct {
     fn zero(self: *Ext, off: u64, len: u64) void {
         if (self.failed != null or len == 0) return;
         // PUNCH_HOLE | KEEP_SIZE: a sparse file stays sparse, a disk may do it without the data transfer
-        if (u.ok(linux.fallocate(self.fd, 3, @intCast(off), @intCast(len)))) return;
+        if (u.ok(linux.fallocate(self.fd, 3, @intCast(self.base + off), @intCast(len)))) return;
         const buf = &u.zeros;
         var done: u64 = 0;
         while (done < len and self.failed == null) {
@@ -633,58 +727,213 @@ const Ext = struct {
     fn inodeSeed(self: *const Ext, ino: u32) u32 {
         return crc32cInt(crc32cInt(self.seed, ino), 0); // generation 0
     }
-    /// Write an inode; returns i_block and the size words, which the super block repeats for the journal.
-    fn inode(self: *Ext, table: u64, ino: u32, mode: u16, links: u16, runs: []const Run, leaf: ?u64) [68]u8 {
+    /// Seconds and, where the inode has room, the nanoseconds with two more bits of the seconds.
+    fn putTime(self: *const Ext, b: []u8, at: usize, more: usize, sec: i64, nsec: u32) void {
+        const v: u64 = @bitCast(sec);
+        le32(b, at, @truncate(v));
+        if (self.extra()) le32(b, more, nsec << 2 | (@as(u32, @truncate((v -% @as(u64, @bitCast(@as(i64, @as(i32, @truncate(sec)))))) >> 32)) & 3));
+    }
+    /// Inodes have the fields after the first 128 bytes.
+    fn extra(self: *const Ext) bool {
+        return self.has(.ro, RoCompat.extra_isize) and self.isize_ > 128;
+    }
+    fn sizeOf(self: *const Ext, node: *const Node) u64 {
+        return switch (node.kind()) {
+            linux.S.IFREG => node.st.size,
+            linux.S.IFLNK => node.target.len,
+            linux.S.IFDIR => blk: {
+                var n: u64 = 0;
+                for (node.pieces.items) |x| n += x.len;
+                break :blk n * self.bsize;
+            },
+            else => 0,
+        };
+    }
+    /// Write an inode and its map; returns i_block and the size words, which the super block repeats for the journal.
+    fn inode(self: *Ext, node: *const Node) [68]u8 {
         var b: [1024]u8 = @splat(0);
-        var count: u64 = 0;
-        for (runs) |r| count += r.len;
-        const size = count * self.bsize;
-        le16(&b, 0, mode);
+        const st = &node.st;
+        const ino = node.ino;
+        const size = self.sizeOf(node);
+        var count: u64 = node.map.len + @intFromBool(node.attrs.len > 0);
+        for (node.pieces.items) |x| count += x.len;
+        const sectors = count * (self.bsize / 512);
+        le16(&b, 0, @truncate(st.mode));
+        le16(&b, 2, @truncate(st.uid));
         le32(&b, 4, @truncate(size));
-        le32(&b, 8, self.now);
-        le32(&b, 12, self.now);
-        le32(&b, 16, self.now);
-        le16(&b, 26, links);
-        le32(&b, 28, @intCast((count + @intFromBool(leaf != null)) * (self.bsize / 512)));
+        if (self.extra()) le16(&b, 128, 32);
+        self.putTime(&b, 8, 140, st.atime, st.atime_nsec);
+        self.putTime(&b, 12, 132, self.now, 0);
+        self.putTime(&b, 16, 136, st.mtime, st.mtime_nsec);
+        if (self.extra()) self.putTime(&b, 144, 148, self.now, 0); // creation time
+        le16(&b, 24, @truncate(st.gid));
+        le16(&b, 26, if (node.links > 64999) 1 else @intCast(node.links)); // 1: a directory with more than can be counted
+        le32(&b, 28, @truncate(sectors));
+        le32(&b, 104, @truncate(node.attrs_at));
         le32(&b, 108, @intCast(size >> 32));
-        if (self.has(.incompat, Incompat.extents)) {
-            le32(&b, 32, 0x80000); // EXT4_EXTENTS_FL
-            if (leaf) |at| {
-                extentHeader(b[40..52], 1, 4, 1);
-                le32(&b, 56, @truncate(at));
-                le16(&b, 60, @intCast(at >> 32));
-                const blk = u.alloc.alloc(u8, self.bsize) catch @panic("oom");
-                defer u.alloc.free(blk);
-                @memset(blk, 0);
-                const max = (self.bsize - 12) / 12;
-                extentHeader(blk, @intCast(extents(blk[12..], runs)), @intCast(max), 0);
-                const tail = 12 + max * 12;
-                if (self.csum()) le32(blk, tail, crc32c(self.inodeSeed(ino), blk[0..tail]));
-                self.write(blk, at * self.bsize);
-            } else extentHeader(b[40..52], @intCast(extents(b[52..100], runs)), 4, 0);
-        } else {
-            var q: usize = 0;
-            for (runs) |r| for (0..@intCast(r.len)) |k| {
-                le32(&b, 40 + q * 4, @intCast(r.start + k));
-                q += 1;
-            };
+        le16(&b, 116, @intCast(sectors >> 32));
+        le16(&b, 118, @intCast(node.attrs_at >> 32));
+        le16(&b, 120, @intCast(st.uid >> 16));
+        le16(&b, 122, @intCast(st.gid >> 16));
+        const i_block = b[40..100];
+        switch (node.kind()) {
+            linux.S.IFCHR, linux.S.IFBLK => {
+                const major: u32 = @intCast(st.rdev >> 8 & 0xfff);
+                const minor: u32 = @intCast((st.rdev & 0xff) | (st.rdev >> 12 & 0xfff00));
+                if (major < 256 and minor < 256) le32(i_block, 0, major << 8 | minor) else le32(i_block, 4, (minor & 0xff) | major << 8 | (minor & ~@as(u32, 0xff)) << 12);
+            },
+            linux.S.IFREG, linux.S.IFDIR => {
+                if (self.has(.incompat, Incompat.extents)) le32(&b, 32, 0x80000); // EXT4_EXTENTS_FL
+                self.putMap(node, i_block);
+            },
+            linux.S.IFLNK => if (node.pieces.items.len == 0) @memcpy(i_block[0..node.target.len], node.target) else {
+                if (self.has(.incompat, Incompat.extents)) le32(&b, 32, 0x80000);
+                self.putMap(node, i_block);
+            },
+            else => {},
+        }
+        if (node.inline_attrs.len > 0) {
+            le32(&b, 160, 0xea020000);
+            @memcpy(b[164..][0..node.inline_attrs.len], node.inline_attrs);
         }
         const len: usize = if (self.has(.ro, RoCompat.extra_isize)) self.isize_ else 128;
-        if (len > 128) {
-            le16(&b, 128, 32);
-            le32(&b, 144, self.now); // creation time
-        }
         if (self.csum()) {
             const c = crc32c(self.inodeSeed(ino), b[0..self.isize_]);
             le16(&b, 124, @truncate(c));
             if (len > 128) le16(&b, 130, @intCast(c >> 16));
         }
-        self.write(b[0..len], table * self.bsize + @as(u64, ino - 1) * self.isize_);
+        self.write(b[0..len], self.gi[(ino - 1) / self.ipg].it * self.bsize + @as(u64, (ino - 1) % self.ipg) * self.isize_);
+        if (node.attrs.len > 0) {
+            if (self.csum()) {
+                var at: [8]u8 = undefined;
+                std.mem.writeInt(u64, &at, node.attrs_at, .little);
+                le32(node.attrs, 16, 0);
+                le32(node.attrs, 16, crc32c(crc32c(self.seed, &at), node.attrs));
+            }
+            self.write(node.attrs, node.attrs_at * self.bsize);
+        }
         var copy: [68]u8 = undefined;
-        @memcpy(copy[0..60], b[40..100]);
+        @memcpy(copy[0..60], i_block);
         le32(&copy, 60, @intCast(size >> 32));
         le32(&copy, 64, @truncate(size));
         return copy;
+    }
+    /// How many blocks the map to these pieces takes; null = such a file is too large.
+    fn mapSize(self: *const Ext, pieces: []const Piece, i_block: *[60]u8) ?u64 {
+        if (!self.has(.incompat, Incompat.extents)) return self.blockMap(null, pieces, &.{}, i_block);
+        if (pieces.len > 0 and pieces[pieces.len - 1].logical + 32768 > std.math.maxInt(u32)) return null;
+        const max = (self.bsize - 12) / 12;
+        var n: u64 = 0;
+        var level = pieces.len;
+        while (level > 4) {
+            level = (level + max - 1) / max;
+            n += level;
+        }
+        return n;
+    }
+    fn putMap(self: *Ext, node: *const Node, i_block: *[60]u8) void {
+        @memset(i_block, 0);
+        if (!self.has(.incompat, Incompat.extents)) {
+            _ = self.blockMap(self, node.pieces.items, node.map, i_block);
+            return;
+        }
+        const Index = struct { logical: u32, at: u64 };
+        const max = (self.bsize - 12) / 12;
+        const tail = 12 + max * 12;
+        var below = u.Vec(Index).init(u.alloc);
+        defer below.deinit();
+        var depth: u16 = 0;
+        var n = node.pieces.items.len;
+        var next: usize = 0; // of node.map
+        const blk = u.alloc.alloc(u8, self.bsize) catch @panic("oom");
+        defer u.alloc.free(blk);
+        while (true) : (depth += 1) {
+            const top = n <= 4;
+            var up = u.Vec(Index).init(u.alloc);
+            var i: usize = 0;
+            while (i < n or (top and i == 0)) {
+                const k = if (top) n else @min(n - i, max);
+                const b = if (top) i_block[0..] else blk;
+                @memset(b, 0);
+                extentHeader(b, @intCast(k), if (top) 4 else @intCast(max), depth);
+                for (0..k) |x| {
+                    const e = b[12 + x * 12 ..][0..12];
+                    if (depth == 0) {
+                        const piece = node.pieces.items[i + x];
+                        le32(e, 0, @intCast(piece.logical));
+                        le16(e, 4, @intCast(piece.len));
+                        le16(e, 6, @intCast(piece.start >> 32));
+                        le32(e, 8, @truncate(piece.start));
+                    } else {
+                        const one = below.items[i + x];
+                        le32(e, 0, one.logical);
+                        le32(e, 4, @truncate(one.at));
+                        le16(e, 8, @intCast(one.at >> 32));
+                    }
+                }
+                if (top) break;
+                up.push(.{ .logical = std.mem.readInt(u32, b[12..16], .little), .at = node.map[next] });
+                if (self.csum()) le32(blk, tail, crc32c(self.inodeSeed(node.ino), blk[0..tail]));
+                self.write(blk, node.map[next] * self.bsize);
+                next += 1;
+                i += k;
+            }
+            if (top) {
+                up.deinit();
+                return;
+            }
+            below.deinit();
+            below = up;
+            n = below.items.len;
+        }
+    }
+    /// The map of ext2: 12 blocks, then one, two and three levels of blocks with block numbers.
+    /// Returns how many of those it takes; with `to` they are written to `map`.
+    fn blockMap(self: *const Ext, to: ?*Ext, pieces: []const Piece, map: []const u64, i_block: *[60]u8) ?u64 {
+        const per: u64 = self.bsize / 4;
+        const none = std.math.maxInt(u64);
+        var open: [4]u64 = @splat(none); // which block is being filled, per level
+        var at: [4]u64 = @splat(0);
+        const bufs = u.alloc.alloc(u8, self.bsize * 4) catch @panic("oom");
+        defer u.alloc.free(bufs);
+        var n: u64 = 0;
+        for (pieces) |piece| for (0..piece.len) |k| {
+            const block: u32 = @intCast(piece.start + k);
+            var rel = piece.logical + k;
+            if (rel < 12) {
+                le32(i_block, @intCast(rel * 4), block);
+                continue;
+            }
+            rel -= 12;
+            var levels: usize = 1;
+            var span = per;
+            while (rel >= span) {
+                rel -= span;
+                span *= per;
+                levels += 1;
+                if (levels > 3) return null;
+            }
+            var depth = levels;
+            while (depth > 0) : (depth -= 1) {
+                span /= per; // what one number in a block of this level covers
+                const key = levels << 60 | rel / (span * per);
+                const buf = bufs[depth * self.bsize ..][0..self.bsize];
+                if (open[depth] != key) {
+                    if (to) |e| {
+                        if (open[depth] != none) e.write(buf, at[depth] * self.bsize);
+                        @memset(buf, 0);
+                        at[depth] = map[@intCast(n)];
+                        if (depth == levels) le32(i_block, 44 + levels * 4, @intCast(at[depth])) else
+                            le32(bufs[(depth + 1) * self.bsize ..], @intCast(rel / (span * per) % per * 4), @intCast(at[depth]));
+                    }
+                    open[depth] = key;
+                    n += 1;
+                }
+                if (depth == 1) le32(buf, @intCast(rel % per * 4), block);
+            }
+        };
+        if (to) |e| for (1..4) |depth| if (open[depth] != none) e.write(bufs[depth * self.bsize ..][0..self.bsize], at[depth] * self.bsize);
+        return n;
     }
     fn extentHeader(b: []u8, entries: u16, max: u16, depth: u16) void {
         le16(b, 0, 0xf30a);
@@ -692,33 +941,41 @@ const Ext = struct {
         le16(b, 4, max);
         le16(b, 6, depth);
     }
-    /// How many extents the runs need: one covers at most 32768 blocks.
-    fn extentCount(runs: []const Run) u64 {
-        var n: u64 = 0;
-        for (runs) |r| n += (r.len + 32767) / 32768;
-        return n;
-    }
-    fn extents(b: []u8, runs: []const Run) usize {
-        var n: usize = 0;
-        var logical: u32 = 0;
-        for (runs) |r| {
-            var done: u64 = 0;
-            while (done < r.len) {
-                const len = @min(r.len - done, 32768);
-                const e = b[n * 12 ..][0..12];
-                le32(e, 0, logical);
-                le16(e, 4, @intCast(len));
-                le16(e, 6, @intCast((r.start + done) >> 32));
-                le32(e, 8, @truncate(r.start + done));
-                logical += @intCast(len);
-                done += len;
-                n += 1;
-            }
+    /// How many of the entries fit into one directory block.
+    fn dirFit(self: *const Ext, entries: []const Entry) usize {
+        const end = self.bsize - @as(u32, if (self.csum()) 12 else 0);
+        var off: usize = 0;
+        for (entries, 0..) |e, i| {
+            off += (8 + e.name.len + 3) & ~@as(usize, 3);
+            if (off > end) return i;
         }
-        return n;
+        return entries.len;
+    }
+    fn dirBlocks(self: *const Ext, node: *const Node) u64 {
+        var left: []const Entry = node.entries.items;
+        var n: u64 = 0;
+        while (left.len > 0) : (n += 1) left = left[self.dirFit(left)..];
+        return @max(n, node.min_blocks);
+    }
+    /// The contents of a directory or a long symbolic link; those of files are copied by copyFile().
+    fn contents(self: *Ext, node: *const Node) void {
+        if (node.kind() == linux.S.IFLNK and node.pieces.items.len > 0) {
+            const blk = u.alloc.alloc(u8, self.bsize) catch @panic("oom");
+            defer u.alloc.free(blk);
+            @memset(blk, 0);
+            @memcpy(blk[0..node.target.len], node.target);
+            self.write(blk, node.pieces.items[0].start * self.bsize);
+        }
+        if (node.kind() != linux.S.IFDIR) return;
+        var left: []const Entry = node.entries.items;
+        for (node.pieces.items) |x| for (0..x.len) |k| {
+            const n = self.dirFit(left);
+            self.dirBlock(x.start + k, node.ino, left[0..n]);
+            left = left[n..];
+        };
     }
     /// One directory block; the last entry takes the rest. Without entries the block is empty but valid.
-    fn dirBlock(self: *Ext, at: u64, ino: u32, entries: []const struct { u32, []const u8 }) void {
+    fn dirBlock(self: *Ext, at: u64, ino: u32, entries: []const Entry) void {
         const blk = u.alloc.alloc(u8, self.bsize) catch @panic("oom");
         defer u.alloc.free(blk);
         @memset(blk, 0);
@@ -726,12 +983,12 @@ const Ext = struct {
         var off: u32 = 0;
         if (entries.len == 0) le16(blk, 4, @intCast(@min(end, 65535)));
         for (entries, 0..) |e, i| {
-            const len: u32 = if (i + 1 == entries.len) end - off else @intCast((8 + e[1].len + 3) & ~@as(usize, 3));
-            le32(blk, off, e[0]);
+            const len: u32 = if (i + 1 == entries.len) end - off else @intCast((8 + e.name.len + 3) & ~@as(usize, 3));
+            le32(blk, off, e.ino);
             le16(blk, off + 4, @intCast(len));
-            blk[off + 6] = @intCast(e[1].len);
-            blk[off + 7] = 2;
-            @memcpy(blk[off + 8 ..][0..e[1].len], e[1]);
+            blk[off + 6] = @intCast(e.name.len);
+            blk[off + 7] = e.typ;
+            @memcpy(blk[off + 8 ..][0..e.name.len], e.name);
             off += len;
         }
         if (self.csum()) {
@@ -742,6 +999,298 @@ const Ext = struct {
         self.write(blk, at * self.bsize);
     }
 };
+
+// ---- -d: fill it from a directory
+
+const Attr = struct {
+    index: u8,
+    name: []const u8,
+    value: []const u8,
+
+    fn less(_: void, a: Attr, b: Attr) bool {
+        if (a.index != b.index) return a.index < b.index;
+        if (a.name.len != b.name.len) return a.name.len < b.name.len;
+        return std.mem.lessThan(u8, a.name, b.name);
+    }
+    fn room(self: Attr) usize {
+        return ((16 + self.name.len + 3) & ~@as(usize, 3)) + ((self.value.len + 3) & ~@as(usize, 3));
+    }
+    fn hash(self: Attr) u32 {
+        var h: u32 = 0;
+        for (self.name) |c| h = (h << 5) ^ (h >> 27) ^ c;
+        var i: usize = 0;
+        while (i < self.value.len) : (i += 4) {
+            var w: [4]u8 = @splat(0);
+            const n = @min(4, self.value.len - i);
+            @memcpy(w[0..n], self.value[i..][0..n]);
+            h = (h << 16) ^ (h >> 16) ^ std.mem.readInt(u32, &w, .little);
+        }
+        return h;
+    }
+    /// Entries from `first` on, values from the end down. Returns the hash of them all.
+    fn put(list: []const Attr, b: []u8, first: usize) u32 {
+        var at = first;
+        var end = b.len;
+        var all: u32 = 0;
+        var unhashed = false;
+        for (list) |a| {
+            b[at] = @intCast(a.name.len);
+            b[at + 1] = a.index;
+            if (a.value.len > 0) {
+                end -= (a.value.len + 3) & ~@as(usize, 3);
+                @memcpy(b[end..][0..a.value.len], a.value);
+                le16(b, at + 2, @intCast(end));
+            }
+            le32(b, at + 8, @intCast(a.value.len));
+            const h = a.hash();
+            le32(b, at + 12, h);
+            unhashed = unhashed or h == 0;
+            all = (all << 16) ^ (all >> 16) ^ h;
+            @memcpy(b[at + 16 ..][0..a.name.len], a.name);
+            at += (16 + a.name.len + 3) & ~@as(usize, 3);
+        }
+        return if (unhashed) 0 else all;
+    }
+};
+
+fn sourceError(path: []const u8, what: []const u8) bool {
+    u.errf("mke2fs: {s}: {s}\n", .{ path, what });
+    return false;
+}
+
+/// An access control list as the disk has it: 2 bytes less per user and group, 6 less for the others.
+fn diskAcl(v: []const u8) ?[]const u8 {
+    if (v.len < 4 or (v.len - 4) % 8 != 0 or std.mem.readInt(u32, v[0..4], .little) != 2) return null;
+    var o = u.Vec(u8).init(u.alloc);
+    o.pushSlice(&.{ 1, 0, 0, 0 });
+    var i: usize = 4;
+    while (i < v.len) : (i += 8) {
+        const tag = std.mem.readInt(u16, v[i..][0..2], .little);
+        o.pushSlice(v[i..][0..if (tag == 2 or tag == 8) 8 else 4]);
+    }
+    return o.items;
+}
+
+fn readAttrs(e: *const Ext, node: *Node) bool {
+    const path = u.zstr(node.path);
+    defer u.alloc.free(path);
+    const names = u.alloc.alloc(u8, 65536) catch @panic("oom");
+    defer u.alloc.free(names);
+    const value = u.alloc.alloc(u8, 65536) catch @panic("oom");
+    defer u.alloc.free(value);
+    const got = linux.syscall3(.llistxattr, @intFromPtr(path.ptr), @intFromPtr(names.ptr), names.len);
+    if (u.errno(got) == .OPNOTSUPP or got == 0) return true;
+    if (!u.ok(got)) return sourceError(node.path, u.strerr(u.errno(got)));
+    const prefixes = [_]struct { []const u8, u8 }{
+        .{ "system.posix_acl_access", 2 }, .{ "system.posix_acl_default", 3 }, .{ "user.", 1 },
+        .{ "trusted.", 4 },                .{ "security.", 6 },                .{ "system.", 7 },
+    };
+    var list = u.Vec(Attr).init(u.alloc);
+    defer list.deinit();
+    var it = std.mem.tokenizeScalar(u8, names[0..got], 0);
+    while (it.next()) |name| {
+        const index, const short = for (prefixes) |x| {
+            if (std.mem.startsWith(u8, name, x[0])) break .{ x[1], name[x[0].len..] };
+        } else continue;
+        const z = u.zstr(name);
+        defer u.alloc.free(z);
+        const n = linux.syscall4(.lgetxattr, @intFromPtr(path.ptr), @intFromPtr(z.ptr), @intFromPtr(value.ptr), value.len);
+        if (!u.ok(n)) return sourceError(node.path, u.strerr(u.errno(n)));
+        const copy = if (index == 2 or index == 3)
+            diskAcl(value[0..n]) orelse return sourceError(node.path, "access control list not understood")
+        else
+            u.alloc.dupe(u8, value[0..n]) catch @panic("oom");
+        list.push(.{ .index = index, .name = u.alloc.dupe(u8, short) catch @panic("oom"), .value = copy });
+    }
+    defer for (list.items) |a| {
+        u.alloc.free(a.name);
+        if (a.value.len > 0) u.alloc.free(a.value);
+    };
+    u.sort(Attr, list.items, {}, Attr.less);
+    // the first ones that fit go into the inode, the others into a block
+    const space: usize = if (e.extra()) e.isize_ - 164 else 0;
+    var inside = u.Vec(Attr).init(u.alloc);
+    defer inside.deinit();
+    var outside = u.Vec(Attr).init(u.alloc);
+    defer outside.deinit();
+    var used: usize = 4;
+    var block: usize = 36;
+    for (list.items) |a| {
+        if (used + a.room() <= space) {
+            used += a.room();
+            inside.push(a);
+        } else {
+            block += a.room();
+            outside.push(a);
+        }
+    }
+    if (block > e.bsize) return sourceError(node.path, "the extended attributes do not fit into one block");
+    if (inside.items.len > 0) {
+        const b = u.alloc.alloc(u8, space) catch @panic("oom");
+        @memset(b, 0);
+        _ = Attr.put(inside.items, b, 0);
+        node.inline_attrs = b;
+    }
+    if (outside.items.len > 0) {
+        const b = u.alloc.alloc(u8, e.bsize) catch @panic("oom");
+        @memset(b, 0);
+        le32(b, 0, 0xea020000);
+        le32(b, 4, 1);
+        le32(b, 8, 1);
+        le32(b, 12, Attr.put(outside.items, b, 32));
+        node.attrs = b;
+    }
+    return true;
+}
+
+/// Everything about a file but its contents.
+fn readNode(e: *const Ext, node: *Node) bool {
+    if (node.kind() == linux.S.IFLNK) {
+        var buf: [4096]u8 = undefined;
+        const path = u.zstr(node.path);
+        defer u.alloc.free(path);
+        const n = linux.readlink(path.ptr, &buf, buf.len);
+        if (!u.ok(n)) return sourceError(node.path, u.strerr(u.errno(n)));
+        if (n >= @min(buf.len, e.bsize)) return sourceError(node.path, "the target of the symbolic link is too long for the block size");
+        node.target = u.alloc.dupe(u8, buf[0..n]) catch @panic("oom");
+    }
+    return readAttrs(e, node);
+}
+
+/// Find all files below `dir`, and give them inodes. `image` is the file being written: it cannot be one of them.
+fn readTree(e: *const Ext, dir: []const u8, nodes: *u.Vec(Node), image: ?u.Stat) bool {
+    var seen = std.AutoHashMap([2]u64, u32).init(u.alloc); // files with several names
+    defer seen.deinit();
+    nodes.items[0].path = dir;
+    var i: usize = 0;
+    while (i < nodes.items.len) : (i += 1) {
+        const path = nodes.items[i].path;
+        if (path.len == 0 or nodes.items[i].kind() != linux.S.IFDIR) continue;
+        var names = u.Vec(u.DirEnt).init(u.alloc);
+        defer u.freeDir(&names);
+        if (!u.listDir(path, &names)) return sourceError(path, "cannot be read as a directory");
+        for (names.items) |name| {
+            const full = u.joinPath(path, name.name);
+            const st = u.stat(full, false) orelse return sourceError(full, "cannot be examined");
+            const is_dir = st.mode & linux.S.IFMT == linux.S.IFDIR;
+            if (image) |im| if (im.dev == st.dev and im.ino == st.ino) return sourceError(full, "this is the file system being made");
+            if (i == 0 and is_dir and std.mem.eql(u8, name.name, "lost+found")) {
+                nodes.items[1].path = full;
+                nodes.items[1].st = st;
+                if (!readNode(e, &nodes.items[1])) return false;
+                continue;
+            }
+            const typ: u8 = switch (st.mode & linux.S.IFMT) {
+                linux.S.IFREG => 1,
+                linux.S.IFDIR => 2,
+                linux.S.IFCHR => 3,
+                linux.S.IFBLK => 4,
+                linux.S.IFIFO => 5,
+                linux.S.IFSOCK => 6,
+                linux.S.IFLNK => 7,
+                else => return sourceError(full, "unknown type of file"),
+            };
+            var to: u32 = @intCast(nodes.items.len);
+            if (!is_dir and st.nlink > 1) {
+                const known = seen.getOrPut(.{ st.dev, st.ino }) catch @panic("oom");
+                if (known.found_existing) to = known.value_ptr.* else known.value_ptr.* = to;
+            }
+            if (to < nodes.items.len) {
+                nodes.items[to].links += 1;
+                if (nodes.items[to].links > 64999) return sourceError(full, "too many links");
+            } else {
+                var node = Node{ .ino = 10 + to, .st = st, .path = full };
+                if (!readNode(e, &node)) return false;
+                if (is_dir) {
+                    node.links = 2;
+                    node.entries.push(.{ .ino = node.ino, .name = "." });
+                    node.entries.push(.{ .ino = nodes.items[i].ino, .name = ".." });
+                    nodes.items[i].links += 1;
+                    if (nodes.items[i].links > 64999 and !e.has(.ro, RoCompat.dir_nlink)) return sourceError(path, "too many directories in one");
+                }
+                nodes.push(node);
+            }
+            nodes.items[i].entries.push(.{ .ino = 10 + to, .name = u.alloc.dupe(u8, name.name) catch @panic("oom"), .typ = typ });
+        }
+    }
+    return true;
+}
+
+fn openSource(path: []const u8) ?i32 {
+    const z = u.zstr(path);
+    defer u.alloc.free(z);
+    const r = u.open(z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    if (u.ok(r)) return @intCast(r);
+    _ = sourceError(path, u.strerr(u.errno(r)));
+    return null;
+}
+
+const Placed = enum { yes, no_room, failed };
+
+/// Choose the blocks of a file. Holes stay holes.
+fn place(e: *const Ext, free: *Cursor, node: *Node) Placed {
+    const bsize: u64 = e.bsize;
+    switch (node.kind()) {
+        linux.S.IFDIR => if (!free.give(node, 0, e.dirBlocks(node))) return .no_room,
+        linux.S.IFLNK => if (node.target.len >= 60 and !free.give(node, 0, 1)) return .no_room,
+        linux.S.IFREG => {
+            const blocks = (node.st.size + bsize - 1) / bsize;
+            if (node.st.blocks * 512 >= node.st.size) {
+                if (!free.give(node, 0, blocks)) return .no_room;
+            } else {
+                const fd = openSource(node.path) orelse return .failed;
+                defer _ = linux.close(fd);
+                var next: u64 = 0;
+                while (next < blocks) {
+                    const data = u.seek(fd, @intCast(next * bsize), 3) orelse break; // SEEK_DATA: none left
+                    const end = u.seek(fd, @intCast(data), 4) orelse node.st.size; // SEEK_HOLE
+                    const from = @max(next, data / bsize);
+                    const to = @min(blocks, (end + bsize - 1) / bsize);
+                    if (to <= from) break;
+                    if (!free.give(node, from, to - from)) return .no_room;
+                    next = to;
+                }
+            }
+        },
+        else => {},
+    }
+    var b: [60]u8 = undefined;
+    var count: u64 = 0;
+    for (node.pieces.items) |x| count += x.len;
+    if (e.mapSize(node.pieces.items, &b) == null or (count * (bsize / 512) >> 32 != 0 and !e.has(.ro, RoCompat.huge_file))) {
+        _ = sourceError(node.path, "too large for this kind of file system");
+        return .failed;
+    }
+    return if (free.finish(node)) .yes else .no_room;
+}
+
+/// Copy the contents of a file to its blocks; false = the source could not be read.
+fn copyFile(e: *Ext, node: *const Node, buf: []u8) bool {
+    if (node.pieces.items.len == 0) return true;
+    const fd = openSource(node.path) orelse return false;
+    defer _ = linux.close(fd);
+    for (node.pieces.items) |x| {
+        const len = @as(u64, x.len) * e.bsize;
+        const from = x.logical * e.bsize;
+        var done: u64 = 0;
+        while (done < len) {
+            const part = buf[0..@intCast(@min(buf.len, len - done))];
+            const want: usize = @intCast(@min(part.len, node.st.size -| (from + done)));
+            var n: usize = 0;
+            while (n < want) {
+                const r = linux.pread(fd, part[n..].ptr, want - n, @intCast(from + done + n));
+                if (u.errno(r) == .INTR) continue;
+                if (!u.ok(r)) return sourceError(node.path, u.strerr(u.errno(r)));
+                if (r == 0) return sourceError(node.path, "became shorter while it was copied");
+                n += r;
+            }
+            @memset(part[want..], 0);
+            e.write(part, x.start * e.bsize + done);
+            done += part.len;
+        }
+    }
+    return true;
+}
 
 /// Journal length in blocks for a file system of this many blocks; 0 = too small for one.
 fn journalBlocks(blocks: u64) u32 {
@@ -784,6 +1333,7 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
         .{ .name = "", .key = 'j' }, .{ .name = "", .key = 'n' }, .{ .name = "", .key = 'M', .arg = .req }, .{ .name = "", .key = 'g', .arg = .req },
         .{ .name = "", .key = 'e', .arg = .req }, .{ .name = "", .key = 'l', .arg = .req }, .{ .name = "", .key = 'C', .arg = .req },
         .{ .name = "", .key = 'o', .arg = .req }, .{ .name = "", .key = 'S' }, .{ .name = "", .key = 'V' }, .{ .name = "", .key = 'J', .arg = .req },
+        .{ .name = "", .key = 'd', .arg = .req },
     };
     var p = g.Parser.init("mke2fs", args, &opts);
     var ext4 = ext4_default;
@@ -794,6 +1344,8 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
     var journal_mb: ?u64 = null;
     var features: []const u8 = "";
     var lazy = true;
+    var source: ?[]const u8 = null;
+    var base: u64 = 0;
     var label: []const u8 = "";
     var uuid: [16]u8 = undefined;
     _ = linux.getrandom(&uuid, 16, 0);
@@ -836,6 +1388,11 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
                 var words = std.mem.tokenizeScalar(u8, it.val.?, ',');
                 while (words.next()) |w| if (std.mem.eql(u8, w, "lazy_itable_init=0")) {
                     lazy = false;
+                } else if (std.mem.startsWith(u8, w, "offset=")) {
+                    base = extSize(w[7..], 1) orelse {
+                        u.errf("mke2fs: invalid offset: {s}\n", .{w[7..]});
+                        return 1;
+                    };
                 };
             },
             'U' => {
@@ -859,6 +1416,7 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
             'I' => isize_ = std.fmt.parseInt(u32, it.val.?, 10) catch 1,
             'q' => quiet = true,
             'n' => dry = true,
+            'd' => source = it.val.?,
             't' => {
                 ext4 = std.mem.eql(u8, it.val.?, "ext4");
                 if (!ext4 and !std.mem.eql(u8, it.val.?, "ext2")) {
@@ -881,6 +1439,10 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
         u.errf("mke2fs: invalid inode size {d} (min {d}/max 1024)\n", .{ isize_, @as(u32, if (ext4) 256 else 128) });
         return 1;
     }
+    if (source) |dir| if (!u.isDir(dir)) {
+        u.errf("mke2fs: {s}: not a directory\n", .{dir});
+        return 1;
+    };
     const target = ops[0];
     const frc = u.open(u.zstr(target), .{ .ACCMODE = .RDWR }, 0);
     if (!u.ok(frc)) {
@@ -891,7 +1453,8 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
     defer _ = linux.close(fd);
     var dev_bytes: u64 = 0;
     var regular = true;
-    if (u.statFd(fd)) |st| {
+    const target_st = u.statFd(fd);
+    if (target_st) |st| {
         if (st.mode & linux.S.IFMT == linux.S.IFBLK) {
             var sz: u64 = 0;
             _ = linux.ioctl(fd, u.BLKGETSIZE64, @intFromPtr(&sz));
@@ -899,6 +1462,7 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
             regular = false;
         } else dev_bytes = st.size;
     }
+    dev_bytes -|= base;
     var fs_bytes = dev_bytes;
     if (ops.len > 1) {
         fs_bytes = extSize(ops[1], if (bsize == 0) 1024 else bsize) orelse {
@@ -911,7 +1475,7 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
         }
     }
     if (bsize == 0) bsize = if (fs_bytes < 512 * 1024 * 1024) 1024 else 4096;
-    var e = Ext{ .fd = fd, .f = f, .bsize = bsize, .isize_ = isize_, .blocks = fs_bytes / bsize, .used = u.Vec(Run).init(u.alloc) };
+    var e = Ext{ .fd = fd, .base = base, .f = f, .bsize = bsize, .isize_ = isize_, .blocks = fs_bytes / bsize, .used = u.Vec(Run).init(u.alloc) };
     if (e.blocks < 64) {
         u.err("mke2fs: Device size reported to be zero or too small. Invalid partition specified, or\n\tpartition table wasn't reread after running fdisk, due to\n\ta modified partition being busy and in use.\n");
         return 1;
@@ -947,11 +1511,35 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
         break;
     }
     const total_inodes: u32 = e.ipg * e.groups;
+    // ---- what goes into it
+    e.now = @truncate(@as(u64, @intCast(u.nowSecs())));
+    var made = std.mem.zeroes(u.Stat);
+    made.atime = e.now;
+    made.mtime = e.now;
+    var nodes = u.Vec(Node).init(u.alloc);
+    made.mode = 0o40755;
+    nodes.push(.{ .ino = 2, .st = made, .links = 3 });
+    if (ext4) made.mode = 0o40700;
+    nodes.push(.{ .ino = 11, .st = made, .links = 2, .min_blocks = @min(@max(@as(u32, 16 * 1024 / bsize), 4), 12) });
+    nodes.items[0].entries.pushSlice(&.{ .{ .ino = 2, .name = "." }, .{ .ino = 2, .name = ".." }, .{ .ino = 11, .name = "lost+found" } });
+    nodes.items[1].entries.pushSlice(&.{ .{ .ino = 11, .name = "." }, .{ .ino = 2, .name = ".." } });
+    if (source) |dir| {
+        if (!readTree(&e, dir, &nodes, if (regular) target_st else null)) return 1;
+        for (nodes.items) |x| {
+            if (x.attrs.len > 0 or x.inline_attrs.len > 0) e.f.compat |= Compat.ext_attr;
+            if (x.kind() == linux.S.IFREG and x.st.size >> 31 != 0) e.f.ro |= RoCompat.large_file;
+        }
+    }
+    if (nodes.items.len > total_inodes - 9) {
+        u.errf("mke2fs: {d} inodes are too few for the {d} files; use more (-N, -i)\n", .{ total_inodes, nodes.items.len - 2 });
+        return 1;
+    }
+    const used_total: u32 = @intCast(nodes.items.len + 9);
     const resv_blocks: u64 = @intFromFloat(@as(f64, @floatFromInt(e.blocks)) * resv_pct / 100.0);
     if (!quiet) u.err("mke2fs 1.47.3 (8-Jul-2025)\n");
     // ---- place bitmaps and inode tables: per group, or together at the start of every 16 groups
-    const Group = struct { bb: u64, ib: u64, it: u64 };
-    const gi = u.alloc.alloc(Group, e.groups) catch return 1;
+    const gi = u.alloc.alloc(Ext.Group, e.groups) catch return 1;
+    e.gi = gi;
     const flex: u32 = if (e.has(.incompat, Incompat.flex_bg)) 16 else 1;
     const too_small = "mke2fs: the inode tables do not fit; use fewer inodes (-i, -N)\n";
     var meta = u.Vec(Run).init(u.alloc);
@@ -978,40 +1566,45 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
         if (e.prefix(group) > 0) pushRun(&e.used, e.groupStart(group), e.prefix(group));
     }
     while (m < meta.items.len) : (m += 1) pushRun(&e.used, meta.items[m].start, meta.items[m].len);
-    // ---- root directory, lost+found, journal
-    const lpf_blocks: u32 = @min(@max(@as(u32, 16 * 1024 / bsize), 4), 12);
-    const root = e.take(1);
-    const lpf = e.take(lpf_blocks);
-    if (root == null or lpf == null or (ext4 and Ext.extentCount(lpf.?.items) > 4)) {
-        u.err(too_small);
-        return 1;
-    }
-    var journal: ?u.Vec(Run) = null;
-    var leaf: ?u64 = null;
+    // ---- blocks of the root directory, lost+found, the journal and the other files
+    var free_blocks = Cursor{ .e = &e, .at = e.first_data };
+    made.mode = 0o100600;
+    var journal: ?Node = null;
     var journal_len: u64 = 0;
-    if (e.has(.compat, Compat.has_journal)) {
+    for (nodes.items, 0..) |*node, i| {
+        switch (place(&e, &free_blocks, node)) {
+            .yes => {},
+            .failed => return 1,
+            .no_room => {
+                if (i < 2) u.err(too_small) else u.errf("mke2fs: {s}: no space left in the file system of {d} KiB\n", .{ node.path, e.blocks * bsize / 1024 });
+                return 1;
+            },
+        }
+        if (i != 1 or !e.has(.compat, Compat.has_journal)) continue;
         journal_len = if (journal_mb) |mb| (mb << 20) / bsize else journalBlocks(e.blocks);
         if (journal_mb != null and (journal_len < 1024 or journal_len > 10240000 or journal_len > e.blocks / 2)) {
             u.errf("mke2fs: the journal must have 1024 to 10240000 blocks and fill at most half of the file system (requested: {d})\n", .{journal_len});
             return 1;
         }
-        if (journal_len > 0) journal = e.take(journal_len);
-        if (journal) |j| {
-            if (Ext.extentCount(j.items) > 4) leaf = if (e.take(1)) |one| one.items[0].start else null;
-            if (Ext.extentCount(j.items) > if (leaf == null) 4 else (bsize - 12) / 12) {
-                u.err("mke2fs: no room for the journal in few enough pieces; choose a smaller one (-J size=)\n");
-                return 1;
-            }
-        } else {
+        const before = free_blocks;
+        var j = Node{ .ino = 8, .st = made };
+        j.st.size = journal_len * bsize;
+        if (journal_len > 0 and free_blocks.give(&j, 0, journal_len) and free_blocks.finish(&j)) journal = j else {
+            free_blocks = before;
             u.err("mke2fs: file system too small for a journal\n");
             e.f.compat &= ~@as(u32, Compat.has_journal);
         }
     }
+    if (e.take(free_blocks.total) == null) return 1;
+    const dirs = u.alloc.alloc(u32, e.groups) catch return 1; // directories per group
+    @memset(dirs, 0);
+    for (nodes.items) |x| if (x.kind() == linux.S.IFDIR) {
+        dirs[(x.ino - 1) / e.ipg] += 1;
+    };
     if (dry) return 0;
-    e.now = @truncate(@as(u64, @intCast(u.nowSecs())));
     e.seed = crc32c(~@as(u32, 0), &uuid);
     if (regular and dev_bytes < e.blocks * bsize) {
-        const r = linux.ftruncate(fd, @intCast(e.blocks * bsize));
+        const r = linux.ftruncate(fd, @intCast(base + e.blocks * bsize));
         if (!u.ok(r)) e.failed = u.errno(r);
     }
     // what an earlier file system left where others look for their signatures
@@ -1029,7 +1622,7 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
         const start = e.groupStart(group);
         const n = e.groupBlocks(group);
         const d = gd[@as(usize, group) * desc_size ..][0..desc_size];
-        const used_inodes: u32 = if (group == 0) 11 else 0;
+        const used_inodes: u32 = @intCast(@min(used_total -| @as(u64, group) * e.ipg, e.ipg));
         @memset(bm, 0);
         var free = n;
         while (m < e.used.items.len) : (m += 1) {
@@ -1062,7 +1655,7 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
         }
         le16(d, 12, @intCast(free));
         le16(d, 14, @intCast(e.ipg - used_inodes));
-        le16(d, 16, if (group == 0) 2 else 0);
+        le16(d, 16, @intCast(dirs[group]));
         if (uninit) {
             le16(d, 18, @as(u16, if (used_inodes == 0) 1 else 0) | @as(u16, if (later) 0 else 4)); // INODE_UNINIT, INODE_ZEROED
             le16(d, 28, @intCast(e.ipg - used_inodes));
@@ -1081,7 +1674,7 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
     le32(&sb, 4, @truncate(e.blocks));
     le32(&sb, 8, @truncate(resv_blocks));
     le32(&sb, 12, @truncate(total_free));
-    le32(&sb, 16, total_inodes - 11);
+    le32(&sb, 16, total_inodes - used_total);
     le32(&sb, 20, e.first_data);
     le32(&sb, 24, std.math.log2_int(u32, bsize / 1024));
     le32(&sb, 28, std.math.log2_int(u32, bsize / 1024));
@@ -1123,25 +1716,22 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
         if (flex > 1) sb[372] = std.math.log2_int(u32, flex);
         if (e.csum()) sb[373] = 1; // crc32c
     }
-    // ---- root directory, lost+found, journal
-    const table = gi[0].it;
-    const root_run = root.?.items;
-    _ = e.inode(table, 2, 0x41ed, 3, root_run, null);
-    _ = e.inode(table, 11, if (ext4) 0x41c0 else 0x41ed, 2, lpf.?.items, null);
-    e.dirBlock(root_run[0].start, 2, &.{ .{ 2, "." }, .{ 2, ".." }, .{ 11, "lost+found" } });
-    var dir_head = true;
-    for (lpf.?.items) |r| for (0..@intCast(r.len)) |k| {
-        if (dir_head) e.dirBlock(r.start + k, 11, &.{ .{ 11, "." }, .{ 2, ".." } }) else e.dirBlock(r.start + k, 11, &.{});
-        dir_head = false;
-    };
+    // ---- the files and the journal
+    const buf = u.alloc.alloc(u8, 1 << 20) catch return 1;
+    for (nodes.items) |*node| {
+        _ = e.inode(node);
+        e.contents(node);
+        // without the super block, which comes last, a file system that lacks files cannot be mounted
+        if (node.kind() == linux.S.IFREG and e.failed == null and !copyFile(&e, node, buf)) return 1;
+    }
     if (journal) |j| {
-        for (j.items) |r| e.zero(r.start * bsize, r.len * bsize);
-        const copy = e.inode(table, 8, 0x8180, 1, j.items, leaf);
+        for (j.pieces.items) |x| e.zero(x.start * bsize, @as(u64, x.len) * bsize);
+        const copy = e.inode(&j);
         var js: [1024]u8 = @splat(0);
         for ([_]struct { usize, u32 }{ .{ 0, 0xc03b3998 }, .{ 4, 4 }, .{ 12, bsize }, .{ 16, @intCast(journal_len) }, .{ 20, 1 }, .{ 24, 1 }, .{ 64, 1 } }) |x|
             std.mem.writeInt(u32, js[x[0]..][0..4], x[1], .big);
         @memcpy(js[48..64], &uuid);
-        e.write(&js, j.items[0].start * bsize);
+        e.write(&js, j.pieces.items[0].start * bsize);
         le32(&sb, 224, 8);
         sb[253] = 1; // the copy below is the journal's i_block and size
         @memcpy(sb[268..336], &copy);
@@ -1175,6 +1765,7 @@ fn makeExt(args: []const []const u8, ext4_default: bool) u8 {
         };
         u.out("\n\nAllocating group tables: done\nWriting inode tables: done\n");
         if (journal != null) u.outf("Creating journal ({d} blocks): done\n", .{journal_len});
+        if (source != null) u.out("Copying files into the device: done\n");
         u.out("Writing superblocks and filesystem accounting information: done\n\n");
     }
     return 0;

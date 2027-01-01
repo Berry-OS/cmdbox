@@ -103,7 +103,7 @@ cmdbox zsh -c 'a=(b c); echo ${(U)a[1]} **/*.zig(.om[1])'
 usermod -s /bin/zsh "$USER"              # with the RPM: make it your login shell
 ```
 
-`zsh` has the expansion flags, glob qualifiers, `zstyle`, `zparseopts`, `autoload`, hooks, options and `emulate` of zsh 5.9, and is compared with it. The line editor has the Emacs and the vi keys, and completion runs the functions of zsh 5.9 (`compinit`) unchanged; they come in a package of their own, `cmdbox-zsh-functions`, which may be left out. Oh My Zsh, powerlevel10k, pure, zsh-autosuggestions and zsh-syntax-highlighting draw the same screen as with the real zsh.
+`zsh` has the expansion flags, glob qualifiers, `zstyle`, `zparseopts`, `autoload`, hooks, options and `emulate` of zsh 5.9, and is compared with it. The line editor has the Emacs and the vi keys, and completion runs the functions of zsh 5.9 (`compinit`) unchanged; they come in a package of their own, `cmdbox-zsh-functions`, which may be left out. 58 small functions (`history-search-end`, `edit-command-line`, `select-word-style`, `surround`, `cdr`, `zmv`, `zargs`, `zcalc`, ...) are in the program itself: `autoload` is enough. Page Up and Page Down go through the commands in the history that begin with what is typed, and Home, End and Delete work without a setup (`bindkey` changes that). The `/etc/zshrc` of the RPM keeps the history in `~/.zsh_history` for the next shell. Oh My Zsh, powerlevel10k, pure, zsh-autosuggestions and zsh-syntax-highlighting draw the same screen as with the real zsh.
 
 The RPM replaces the `bash` and `zsh` packages: `/bin/sh`, `/bin/bash` and `/bin/zsh` are cmdbox. New accounts get zsh; existing ones keep their shell until you change it.
 

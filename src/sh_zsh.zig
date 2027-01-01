@@ -2280,6 +2280,12 @@ fn listWords(a: Allocator, body: []const u8) ShErr![]const []const u8 {
 }
 
 /// name=value, name=(...), name[sub]=value, and all of them with +=
+/// What zsh/mathfunc brings.
+pub const math_functions = [_][]const u8{
+    "abs",   "acos",  "acosh", "asin",  "asinh", "atan", "atanh", "cbrt",  "ceil", "copysign", "cos",    "cosh", "erf",  "exp",
+    "expm1", "float", "floor", "fmod",  "gamma", "hypot", "int",  "log",   "log10", "log1p",   "log2",   "rand48", "rint", "sin",
+    "sinh",  "sqrt",  "tan",   "tanh",
+};
 pub fn assign(a: Allocator, as: P.Assign) bool {
     return assignOrFail(a, as) catch false;
 }

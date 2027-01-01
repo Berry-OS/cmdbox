@@ -563,9 +563,10 @@ fn insert(s: []const u8) void {
 }
 fn setText(s: []const u8, at: usize) void {
     marks.items.len = 0;
+    const m = mark;
     replace(0, buf.items.len, s);
     cs = @min(at, buf.items.len);
-    mark = @min(mark, buf.items.len);
+    mark = @min(m, buf.items.len);
 }
 fn setOwned(p: *[]const u8, s: []const u8) void {
     const new = S.own(s);
@@ -716,6 +717,12 @@ pub fn get(a: Allocator, name: []const u8) ?[]const u8 {
     if (eq(name, "SUFFIX_ACTIVE")) return num(a, @intFromBool(suffix_len > 0));
     return null;
 }
+/// The value of a parameter of the editor that a function may have as a local one.
+pub fn localValue(a: Allocator, name: []const u8) ?[]const u8 {
+    const t = Z.localType(name) orelse return null;
+    if (!owns(name) or t[0] == 'a' or std.mem.indexOf(u8, t, "-readonly") != null) return null;
+    return get(a, name);
+}
 /// An assignment inside of a widget; false: no parameter of the editor.
 pub fn set(name: []const u8, val: []const u8) bool {
     if (!owns(name)) return false;
@@ -727,7 +734,9 @@ pub fn set(name: []const u8, val: []const u8) bool {
     }
     if (eq(name, "BUFFER")) {
         const at = cs;
+        const m = mark;
         replace(0, buf.items.len, val);
+        mark = @min(m, buf.items.len);
         cs = @min(at, buf.items.len);
         while (cs > 0 and cs < buf.items.len and buf.items[cs] & 0xC0 == 0x80) cs -= 1;
     } else if (eq(name, "LBUFFER")) {
@@ -2302,6 +2311,28 @@ fn beginningSearchBackward(args: Args) u8 {
 fn beginningSearchForward(args: Args) u8 {
     return historySearch(false, true, args);
 }
+/// As the function history-search-end of zsh: the cursor goes to the end of the line, and the
+/// next search still looks for what was before it at first.
+fn beginningSearchEnd(back: bool, args: Args) u8 {
+    const at = cs;
+    const old = mark;
+    if (starts(last_widget, "history-beginning-search-") and std.mem.endsWith(u8, last_widget, "-end")) cs = @min(mark, buf.items.len) else mark = cs;
+    if (historySearch(back, true, args) == 0) {
+        const m = mult;
+        mult = 1;
+        defer mult = m;
+        return endOfLine(&.{});
+    }
+    cs = at;
+    mark = old;
+    return 1;
+}
+fn beginningSearchBackwardEnd(args: Args) u8 {
+    return beginningSearchEnd(true, args);
+}
+fn beginningSearchForwardEnd(args: Args) u8 {
+    return beginningSearchEnd(false, args);
+}
 fn beginningOfHistory(_: Args) u8 {
     if (histEnd() == 0) return 1;
     goHist(0);
@@ -3356,7 +3387,12 @@ fn operand(me: []const u8) ?Range {
             mult *= outer[2];
             have_mult = true;
         }
+        // a widget of the user may say with MARK where the text begins
+        const nowhere = std.math.maxInt(usize) / 2;
+        const user = if (findWidget(w)) |x| x == .user else false;
+        if (user) mark = nowhere;
         st = run(w, &.{});
+        if (user and mark <= buf.items.len) text_object = true;
         break;
     }
     if (hist != start_hist or ending != .no) return null;
@@ -3994,7 +4030,9 @@ const table = std.StaticStringMap(Fn).initComptime(.{
     .{ "get-line", getLine },
     .{ "gosmacs-transpose-chars", gosmacsTranspose },
     .{ "history-beginning-search-backward", beginningSearchBackward },
+    .{ "history-beginning-search-backward-end", beginningSearchBackwardEnd },
     .{ "history-beginning-search-forward", beginningSearchForward },
+    .{ "history-beginning-search-forward-end", beginningSearchForwardEnd },
     .{ "history-incremental-pattern-search-backward", isearchPatternBack },
     .{ "history-incremental-pattern-search-forward", isearchPatternForward },
     .{ "history-incremental-search-backward", isearchBack },

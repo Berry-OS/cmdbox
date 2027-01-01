@@ -183,7 +183,7 @@ fn utabOpts(target: []const u8) ?[]const u8 {
     return null;
 }
 
-fn mergedOpts(m: MI) []const u8 {
+pub fn mergedOpts(m: MI) []const u8 {
     var o = u.Vec(u8).init(u.alloc);
     var sb_ro = false;
     var sit = std.mem.splitScalar(u8, m.sup, ',');
@@ -286,7 +286,7 @@ fn labelOf(dev: []const u8) ?[]const u8 {
     return null;
 }
 
-fn unescapeX(s: []const u8) []const u8 {
+pub fn unescapeX(s: []const u8) []const u8 {
     if (std.mem.indexOf(u8, s, "\\x") == null) return s;
     var o = u.Vec(u8).init(u.alloc);
     var i: usize = 0;
@@ -613,7 +613,7 @@ const Cfg = struct {
     target_flag: ?[]const u8 = null,
 };
 
-fn typeMatches(types: []const u8, fst: []const u8) bool {
+pub fn typeMatches(types: []const u8, fst: []const u8) bool {
     var t = types;
     var neg = false;
     if (std.mem.startsWith(u8, t, "no")) {
@@ -630,7 +630,7 @@ fn typeMatches(types: []const u8, fst: []const u8) bool {
     return any != neg;
 }
 
-fn optsMatch(filter: []const u8, opts: []const u8) bool {
+pub fn optsMatch(filter: []const u8, opts: []const u8) bool {
     // -O: every listed option must be present; "no" prefixed entries must be absent
     var it = std.mem.splitScalar(u8, filter, ',');
     while (it.next()) |f| {

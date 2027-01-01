@@ -103,7 +103,7 @@ cmdbox zsh -c 'a=(b c); echo ${(U)a[1]} **/*.zig(.om[1])'
 usermod -s /bin/zsh "$USER"              # RPMを入れた後、ログインシェルにする
 ```
 
-zsh 5.9の展開フラグ、グロブ修飾子、`zstyle`、`zparseopts`、`autoload`、フック、オプション、`emulate`が使え、動作は本物のzshと比較しています。行編集はEmacsとviのキーに対応し、補完はzsh 5.9付属の関数（`compinit`）をそのまま動かします（別パッケージ`cmdbox-zsh-functions`。入れなくても動きます）。Oh My Zsh、powerlevel10k、pure、zsh-autosuggestions、zsh-syntax-highlightingも、本物と同じ画面になることを確認しています。
+zsh 5.9の展開フラグ、グロブ修飾子、`zstyle`、`zparseopts`、`autoload`、フック、オプション、`emulate`が使え、動作は本物のzshと比較しています。行編集はEmacsとviのキーに対応し、補完はzsh 5.9付属の関数（`compinit`）をそのまま動かします（別パッケージ`cmdbox-zsh-functions`。入れなくても動きます）。小さくて便利な関数（`history-search-end`・`edit-command-line`・`select-word-style`・`surround`・`cdr`・`zmv`・`zargs`・`zcalc`など58個）は本体に入っているので、`autoload`だけで使えます。Page Up / Page Downは、入力済みの文字で始まる履歴をさかのぼる・戻るキーです。Home / End / Deleteもそのまま使えます（`bindkey`で変更できます）。履歴はRPMの`/etc/zshrc`の設定で`~/.zsh_history`に残り、次に開いたシェルでも使えます。Oh My Zsh、powerlevel10k、pure、zsh-autosuggestions、zsh-syntax-highlightingも、本物と同じ画面になることを確認しています。
 
 RPMは`bash`と`zsh`のパッケージを置き換え、`/bin/sh`・`/bin/bash`・`/bin/zsh`はcmdboxになります。新しいアカウントのシェルはzshです。既存のアカウントは、変更するまで今のシェルのままです。
 

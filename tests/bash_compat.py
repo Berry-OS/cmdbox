@@ -1,16 +1,14 @@
 """Bash-extension conformance: runs each script through `cmdbox sh`, `cmdbox bash` and `bash` and compares
-stdout and exit status (stderr wording differs by design).  Skipped when bash is missing.
+stdout and exit status (stderr wording differs by design).
+Without the real bash, with its recorded results (bash_reference.py).
 usage: bash_compat.py <cmdbox>"""
 import os, shutil, subprocess, sys, tempfile
 from pathlib import Path
+sys.dont_write_bytecode = True
+from bash_reference import Reference
 
 binary = str(Path(sys.argv[1]).resolve())
-if shutil.which('bash') and b'cmdbox' in subprocess.run(['bash', '--version'], capture_output=True).stdout:
-    print('skipped: bash is cmdbox itself, there is nothing to compare with')
-    sys.exit(0)
-if not shutil.which('bash'):
-    print('bash not available: bash comparison skipped')
-    sys.exit(0)
+ref = Reference('bash_compat')
 
 cases = [
 # brace expansion
@@ -57,6 +55,10 @@ cases = [
 'set -- a b; x="$@"; echo "[$x]"; x=$@; echo "[$x]"; a=(p "" q); x="${a[@]}"; echo "[$x]"; cat <<< "-$@-"; case "$@" in "a b") echo y;; esac',
 'IFS=:; set -- 1 "" 2:3 4; printf "<%s>" $*; echo; printf "<%s>" a$@b; echo; x=$*; echo "$x"; x=$@; echo "$x"; IFS=; printf "<%s>" $*; echo; x=$*; echo "$x"',
 'set -- ab cb; echo "${@^}" "${*^^}" ${@%b} "${*#a}" ${@/b/x}; printf "<%s>" "${@#ab}" "${@~}"; echo; set -- ""; echo "${@:-d}"; set -- "" ""; printf "<%s>" "${@:-d}"',
+# what is written in the word of ${x:+word} and ${x:-word} is split too, except where it is quoted
+'p(){ printf "<%s>" "$@"; echo; }; set -- a "x y"; u="m  n"; p ${2:+-p "$2"} ${2:+pre"$2"post t} ${9:-"q r" s} A${2:+ -p "$2" }B; p ${2:+"" x} ${2:+a\\ b c} ${2:+"*" "$u" $u}; p "${2:+-p $2}" ${9:+x "y"}',
+'p(){ printf "<%s>" "$@"; echo; }; w="a:b c"; IFS=:; p ${w:+a:b "c:d":e f} ${w:+$w "$w"} ${z:-:x::y:}; IFS=; p ${w:+a b "c d"}; unset IFS; p ${w:+$(echo 1 2) "$(echo 3 4)"} ${w:+/et[c] "/et[c]"}',
+'p(){ printf "<%s>" "$@"; echo; }; set -- a "x y"; x=${2:+a "b  c"  d}; p "$x"; for i in ${2:+-p "$2"}; do p "$i"; done; b=(${2:+-p "$2"}); p "${b[@]}"; p ${@:+-n "$@"}; p ${nn:=a "b c" d}; [[ ${2:+a  b} == "a  b" ]] && echo same',
 'x=aBc; echo ${x~} ${x~~} ${x~~[a-z]}; q=(aB cD); echo "${q[@]~~}"',
 'export LC_ALL=C.UTF-8; IFS=、; x="a、b、、c。あ"; printf "<%s>" $x; echo; set -- 1 2; echo "$*"; IFS=、 read p q r <<< "い、ろ、は、に"; echo "$p|$q|$r"; x=éa; echo "${x~}"',
 'for s in a: a:b: a:b:: :a : "" "a : b " "a\\:b:"; do for i in : " :" " "; do IFS=$i read p <<< "$s"; IFS=$i read p2 q <<< "$s"; IFS=$i read -a z <<< "$s"; echo "[$p][$p2][$q]${#z[@]}"; done; done',
@@ -131,23 +133,28 @@ cases = [
 ]
 
 failures = []
+
+
+def run(argv, c):
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            r = subprocess.run(argv + ['-c', c], capture_output=True, timeout=10, input=b'', cwd=d,
+                               env={**os.environ, 'LC_ALL': 'C', 'TMPDIR_T': d})
+        except subprocess.TimeoutExpired:
+            return 'TIMEOUT', None
+        return r.stdout.replace(d.encode(), b'@D'), r.returncode
+
+
 for c in cases:
-    c = c.replace('\\n', '\n') if False else c
-    outs = []
-    for argv in (['bash'], [binary, 'sh'], [binary, 'bash']):
-        with tempfile.TemporaryDirectory() as d:
-            try:
-                r = subprocess.run(argv + ['-c', c], capture_output=True, timeout=10, input=b'', cwd=d,
-                                   env={**os.environ, 'LC_ALL': 'C', 'TMPDIR_T': d})
-            except subprocess.TimeoutExpired:
-                outs.append(('TIMEOUT',))
-                continue
-            outs.append((r.stdout, r.returncode))
-    for name, got in zip(('sh', 'bash'), outs[1:]):
-        if got != outs[0]:
-            failures.append((name, c, outs[0], got))
+    want = ref.want(c, lambda: run([ref.real], c))
+    if want is None:
+        continue
+    for name in 'sh', 'bash':
+        got = run([binary, name], c)
+        if got != want:
+            failures.append((name, c, want, got))
 if failures:
     for f in failures[:20]:
         print('FAIL', f)
     sys.exit(1)
-print(f'{len(cases)} bash extension checks passed')
+print(f'{len(cases) - ref.skipped} bash extension checks passed' + ref.done())

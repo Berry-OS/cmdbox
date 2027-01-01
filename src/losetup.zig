@@ -207,7 +207,7 @@ fn allLoops(devs: *u.Vec([]const u8), infos: *u.Vec(LoopInfo64)) void {
     }
 }
 
-fn parseSize(s: []const u8) ?u64 {
+pub fn parseSize(s: []const u8) ?u64 {
     var end: usize = 0;
     while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
     if (end == 0) return null;

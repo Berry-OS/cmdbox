@@ -175,7 +175,8 @@ Compatibility is tested against GNU coreutils, grep, sed, diffutils and sh.
 See COMPATIBILITY.md for implemented interfaces and remaining differences.
 This package also replaces bash and zsh: /bin/sh, /bin/bash and /bin/zsh are
 links to it, and zsh is the login shell of accounts that are created later.
-The functions of zsh 5.9 (completion, prompts, widgets) are in the package
+The small functions of zsh 5.9 (history search, zmv, zargs, zcalc, cdr, ...) are
+in the program; all of them, with the completions, are in the package
 cmdbox-zsh-functions.
 The commands of bzip2, cpio, curl, findutils, gawk, grep, gzip, jq, netcat,
 patch, ripgrep, sed, tar, telnet, time, tree, unrar, unzip, which, xxd, xz, zip
@@ -192,8 +193,8 @@ Requires: zsh
 %description zsh-functions
 The shell functions that come with zsh 5.9, unchanged: compinit and the
 completions of about 900 commands, vcs_info, prompt themes and widgets.
-The zsh of cmdbox works without them, but then it completes only the names of
-files, commands and variables. Four files under the GPL are left out
+The zsh of cmdbox works without them and has the small ones itself, but then it
+completes only the names of files, commands and variables. Four files under the GPL are left out
 (_darcs, _osc, _qdbus and _zypper).
 
 %prep
@@ -295,6 +296,7 @@ python3 tests/temp_compat.py rpm-out/bin/cmdbox
 python3 tests/sh_compat.py rpm-out/bin/cmdbox
 python3 tests/bash_applet.py rpm-out/bin/cmdbox
 python3 tests/zsh_compat.py rpm-out/bin/cmdbox
+python3 tests/zsh_functions.py rpm-out/bin/cmdbox
 python3 tests/gawk_compat.py rpm-out/bin/cmdbox
 python3 tests/replace_compat.py rpm-out/bin/cmdbox
 python3 tests/curl_options.py rpm-out/bin/cmdbox

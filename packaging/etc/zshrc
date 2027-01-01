@@ -2,6 +2,14 @@
 
 [[ $PROMPT = '%m%# ' ]] && PROMPT='[%n@%m %1~]%# '
 
+# The history is kept for the next shell, where Page Up looks for it.
+if [[ -z $HISTFILE ]]; then
+    HISTFILE=~/.zsh_history
+    HISTSIZE=10000
+    SAVEHIST=10000
+    setopt appendhistory histignoredups
+fi
+
 # Shells that are not login shells have not seen /etc/profile.d yet.
 if [[ ! -o login ]]; then
     pathmunge() {

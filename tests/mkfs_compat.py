@@ -1,6 +1,6 @@
 """mkfs.vfat / mke2fs: images must pass the real checkers (fsck.fat -n, e2fsck -fn) and carry the requested
 parameters; with root and unshare they are also loop-mounted and written to.  usage: mkfs_compat.py <cmdbox>"""
-import os, re, shutil, struct, subprocess, sys, tempfile
+import hashlib, inspect, os, pickle, random, re, shutil, socket, stat, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 binary = str(Path(sys.argv[1]).resolve())
@@ -114,6 +114,111 @@ with tempfile.TemporaryDirectory() as d:
                 check(f'ext4 filled {cmd[2:]} e2fsck', c.returncode == 0, c.stdout[-400:])
             back = os.path.join(d, 'back'); subprocess.run([debugfs, '-R', f'dump /a/big {back}', img], capture_output=True, env=env)
             check('ext4 contents', os.path.exists(back) and Path(back).read_bytes() == rubbish * 40)
+# -d: a directory becomes the contents.  Compared as the kernel reads it where it may be mounted, else with debugfs.
+def describe(top, lost=True):
+    """Everything about the files below `top` that a copy has to keep."""
+    out = {}; names = {}
+    for where, dirs, files in os.walk(top):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            full = os.path.join(where, name); rel = os.path.relpath(full, top); st = os.lstat(full)
+            if not lost and rel == 'lost+found': continue
+            what = [oct(st.st_mode), st.st_uid, st.st_gid, st.st_mtime_ns]
+            if not os.path.isdir(full) or os.path.islink(full): what += [st.st_nlink, st.st_size, names.setdefault(st.st_ino, rel)]
+            else: what.append(st.st_nlink if os.stat(top).st_dev != tmp_dev else None)
+            if os.path.islink(full): what.append(os.readlink(full))
+            elif os.path.isfile(full): what.append(hashlib.sha256(open(full, 'rb').read()).hexdigest())
+            what.append((st.st_rdev, sorted((n, os.getxattr(full, n, follow_symlinks=False)) for n in os.listxattr(full, follow_symlinks=False))))
+            out[rel] = what
+    return out
+def same(a, b):
+    strip = lambda t: {k: [x for i, x in enumerate(v) if not (i == 4 and len(v) == 6)] for k, v in t.items()}
+    a, b = strip(a), strip(b)
+    return [(k, a.get(k), b.get(k)) for k in sorted(a.keys() | b.keys()) if a.get(k) != b.get(k)][:3]
+with tempfile.TemporaryDirectory() as d:
+    tmp_dev = os.stat(d).st_dev
+    src = Path(d, 'src'); src.mkdir(); random.seed(5)
+    for size in (0, 1, 1023, 1024, 1025, 4096, 12 * 1024, 12 * 1024 + 1, 300000, 5 << 20): (src / f'f{size}').write_bytes(random.randbytes(size))
+    with open(src / 'holes', 'wb') as f:                                        # also holes at the start and the end
+        for at in (1 << 20, 70 << 20, 400 << 20, 1 << 30): f.seek(at); f.write(random.randbytes(5000))
+        f.truncate((1 << 30) + (9 << 20) + 77)
+    with open(src / 'pieces', 'wb') as f:                                       # more extents than one block describes
+        for i in range(3000): f.seek(i * 16384); f.write(b'%04d' % i)
+    with open(src / 'only-hole', 'wb') as f: f.truncate(12345678)
+    (src / 'many').mkdir(); (src / 'd/e/f').mkdir(parents=True); (src / 'lost+found').mkdir(mode=0o711); (src / 'lost+found/x').write_text('x')
+    for i in range(3000): (src / 'many' / (f'{i}-' + 'n' * (i % 250))).write_text(str(i))
+    for i in range(40): (src / f'd/sub{i}').mkdir()
+    os.link(src / 'f300000', src / 'd/e/again'); os.link(src / 'f300000', src / 'a-first')
+    for n in (1, 59, 60, 61, 1000): os.symlink('t' * n, src / f'link{n}')
+    os.symlink('t', src / 'd/linked'); os.link(src / 'd/linked', src / 'd/linked2', follow_symlinks=False)
+    os.mkfifo(src / 'fifo', 0o640); s_ = socket.socket(socket.AF_UNIX); s_.bind(str(src / 'sock'))
+    os.utime(src / 'f1', ns=(1, 1)); os.utime(src / 'f1023', ns=(4 * 10**18, 5 * 10**18 + 123456789)); os.chmod(src / 'f1024', 0o6751)
+    os.utime(src / 'd/e', ns=(-5 * 10**17, -5 * 10**17 + 7))
+    def attr(name, key, value):
+        try: os.setxattr(src / name, key, value, follow_symlinks=False)
+        except OSError: pass
+    for name in ('f1', 'd', 'many'):
+        for key, value in (('user.small', b'v'), ('user.empty', b''), ('user.longer.name', b'w' * 55), ('user.big', b'z' * 500)): attr(name, key, value)
+    attr('f1025', 'user.\xe3\x81\x82', b'\xff' * 7)
+    root = os.geteuid() == 0
+    if root:
+        for major, minor in ((1, 3), (8, 300), (300, 1048000)): os.mknod(src / f'dev{major}', 0o620 | stat.S_IFBLK, os.makedev(major, minor))
+        os.mknod(src / 'chr', 0o666 | stat.S_IFCHR, os.makedev(5, 1))
+        os.lchown(src / 'f1', 70000, 80000); os.lchown(src / 'link59', 3, 4); os.lchown(src / 'd', 1000, 100)
+        attr('link1', 'trusted.t', b'1'); attr('f0', 'security.capability', b'\x01\x00\x00\x02\x00\x20' + b'\0' * 14)
+        acl = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *x) for x in ((1, 6, 0xffffffff), (2, 4, 5), (4, 4, 0xffffffff), (8, 1, 70000), (16, 5, 0xffffffff), (32, 4, 0xffffffff)))
+        attr('f4096', 'system.posix_acl_access', acl); attr('d', 'system.posix_acl_default', acl)
+    want = describe(src)
+    # the time stamps of ext2 are whole seconds from 1901 to 2038
+    def seconds(t): return {k: v[:3] + [((v[3] // 10**9 + 2**31) % 2**32 - 2**31) * 10**9] + v[4:] for k, v in t.items()}
+    can_mount = root and subprocess.run(['unshare', '-m', 'true'], capture_output=True).returncode == 0 and os.path.exists('/dev/loop-control')
+    def filled(name, args, offset=0):
+        img = os.path.join(d, name + '.img')
+        with open(img, 'wb') as f:
+            for _ in range(20): f.write(rubbish)                                # what was there before must not show through
+            f.truncate((200 << 20) + offset)
+        head = open(img, 'rb').read(offset)
+        r = run('mke2fs', ['-q', '-d', str(src), *args, img])
+        check(f'-d {name}', r.returncode == 0, r.stderr[-300:])
+        check(f'-d {name}: nothing before the offset', open(img, 'rb').read(offset) == head)
+        if e2fsck:
+            plain = img
+            if offset:
+                plain = img + '.part'; subprocess.run(['dd', 'if=' + img, 'of=' + plain, 'bs=1M', f'skip={offset >> 20}', 'conv=sparse'], capture_output=True)
+            c = subprocess.run([e2fsck, '-fn', plain], capture_output=True, env=env)
+            check(f'-d {name} e2fsck', c.returncode == 0, c.stdout[-700:])
+        if can_mount:
+            # the child mounts it where nobody else sees it, and describes what it finds
+            at = os.path.join(d, name + '.mnt'); os.mkdir(at)
+            code = subprocess.run(['unshare', '-m', sys.executable, '-c', MOUNTED, img, at, str(offset), str(tmp_dev)], capture_output=True)
+            got = pickle.loads(code.stdout) if code.returncode == 0 else {'mount': [code.stderr[-300:]]}
+            check(f'-d {name} contents', not same(seconds(want) if 'ext2' in name else want, got), same(seconds(want) if 'ext2' in name else want, got))
+        elif shutil.which('debugfs') and not offset:
+            at = os.path.join(d, name + '.out'); os.mkdir(at)
+            subprocess.run(['debugfs', '-R', f'rdump / {at}', img], capture_output=True, env=env)
+            for f in src.rglob('f[0-9]*'): check(f'-d {name} {f.name}', f.read_bytes() == Path(at, f.relative_to(src)).read_bytes())
+        os.unlink(img)
+    MOUNTED = 'import ctypes, hashlib, os, pickle, subprocess, sys\nimg, top, offset, tmp_dev = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])\n' \
+        + 'subprocess.run(["mount", "-o", "loop,ro,offset=" + offset, img, top], check=True)\n' + inspect.getsource(describe) \
+        + 'sys.stdout.buffer.write(pickle.dumps(describe(top)))\nsys.stdout.flush()\nsubprocess.run(["umount", top])\n'
+    rubbish = os.urandom(1 << 20)
+    with ThreadPoolExecutor(4) as pool:
+        for job in [pool.submit(filled, *x) for x in (('ext4', ['-t', 'ext4']), ('ext4-4k', ['-t', 'ext4', '-b', '4096', '-N', '5000']), ('ext4-plain', ['-t', 'ext4', '-b', '2048', '-O', '^metadata_csum,^64bit,^flex_bg']),
+                ('ext4-no-journal', ['-t', 'ext4', '-O', '^has_journal', '-I', '1024']), ('ext2', []), ('ext2-4k', ['-b', '4096', '-N', '6000']), ('ext4-offset', ['-t', 'ext4', '-E', 'offset=3145728'], 3 << 20))]: job.result()
+    # refused before anything is written
+    img = os.path.join(d, 'small.img')
+    def refused(name, size, args, text):
+        Path(img).write_bytes(b'x' * size)
+        r = run('mke2fs', ['-q', '-t', 'ext4', *args, img])
+        check(f'-d {name} refused', r.returncode == 1 and text in r.stderr and open(img, 'rb').read() == b'x' * size, r.stderr)
+    refused('too small', 8 << 20, ['-N', '4000', '-d', str(src)], b'no space left')
+    refused('too few inodes', 64 << 20, ['-N', '100', '-d', str(src)], b'inodes are too few')
+    refused('not there', 8 << 20, ['-d', str(src / 'nope')], b'not a directory')
+    refused('a file', 8 << 20, ['-d', str(src / 'f1')], b'not a directory')
+    refused('bad offset', 8 << 20, ['-E', 'offset=x'], b'invalid offset')
+    inside = src / 'd/own.img'; inside.write_bytes(b'x' * (1 << 20))
+    r = run('mke2fs', ['-q', '-d', str(src), str(inside)])
+    check('-d with the image inside refused', r.returncode == 1 and inside.read_bytes() == b'x' * (1 << 20), r.stderr)
 if fails:
     for f in fails: print('FAIL', f)
     sys.exit(1)

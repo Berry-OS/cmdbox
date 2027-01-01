@@ -48,7 +48,7 @@ count = 0
 def compare(job):
     i, files, patch, args = job
     b = go(None, files, patch, args, f'{base}/b{i}')
-    a = go(real, files, patch, args, f'{base}/a{i}') if real else b
+    a = go(real, files, patch, args, f'{base}/a{i}') if real else (*b[:3], dict(b[3]))
     return a, b
 
 
@@ -110,6 +110,8 @@ for args in ([], ['-p1'], ['-p0'], ['-p2'], ['f'], ['-R'], ['-p1', '-b'], ['-p1'
              ['-s'], ['--dry-run'], ['-d', '.', '-p1'], ['-f', '-R'], ['-t', '-R'], ['-N', '-R'], ['nothere']):
     case(F, U, *args)
 case(F, b'some text\nIndex: f\n\n' + U)
+case(F, b'Index: f\n' + U.replace(b'x/f', b'x/g').replace(b'y/f', b'y/g'))
+case(F, b'Index: f\n' + U.split(b'\n', 2)[2])
 case(F, b'From: a\n\n' + U + b'-- \n2.1\n')
 case(F, U.replace(b'\n', b'\r\n'))
 case(F, U.replace(b'\n', b'\r\n'), '--binary')
@@ -135,6 +137,9 @@ case(F, U + U.replace(b'x/f', b'x/g').replace(b'y/f', b'y/g'), '-p1')
 case(dict(F, g=old), U + U.replace(b'x/f', b'x/g').replace(b'y/f', b'y/g'), '-p1')
 case(F, U.replace(b'x/f', b'../f').replace(b'y/f', b'../f'), '-p0')
 case(F, U.replace(b'x/f', b'/etc/f').replace(b'y/f', b'/etc/f'), '-p0')
+for a, b in ((b'../a', b'../b'), (b'../a', b'f'), (b'f', b'../b'), (b'nofile', b'/c'), (b'nofile', b'nofile')):
+    for args in (['-p0'], ['-p0', '-s'], ['-p0', '-f', '-R']):
+        case(F, U.replace(b'x/f', a).replace(b'y/f', b), *args)
 case({'x/f': old, 'l': 'x'}, U.replace(b'x/f', b'l/f').replace(b'y/f', b'l/f'), '-p0')
 case({'f': 'g', 'g': old}, U, '-p1')
 case({'f': 'g', 'g': old}, U, '-p1', '--follow-symlinks')

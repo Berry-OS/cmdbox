@@ -193,6 +193,7 @@ pub fn run(all_args: []const []const u8) u8 {
     var failed = false;
     while (true) {
         const before = arg_index;
+        var most: usize = 0; // the highest N of %N$
         var i: usize = 0;
         while (i < format.len) {
             if (format[i] == '\\') {
@@ -228,6 +229,18 @@ pub fn run(all_args: []const []const u8) u8 {
             }
             var spec = u.Vec(u8).init(scratch);
             spec.push('%');
+            var chosen: ?usize = null; // %N$: the Nth argument, not the next one
+            if (!bash_mode or @import("sh.zig").zsh_mode) {
+                var e = i;
+                while (e < format.len and std.ascii.isDigit(format[e])) e += 1;
+                if (e > i and e < format.len and format[e] == '$') {
+                    const n = std.fmt.parseInt(usize, format[i..e], 10) catch return bad();
+                    if (n == 0) return bad();
+                    most = @max(most, n);
+                    chosen = @min(before +| (n - 1), args.len);
+                    i = e + 1;
+                }
+            }
             while (i < format.len and std.mem.indexOfScalar(u8, "#0- +I'", format[i]) != null) : (i += 1) spec.push(format[i]);
             if (i < format.len and format[i] == '*') {
                 const width = std.fmt.parseInt(i32, argument(args, &arg_index), 10) catch blk: {
@@ -277,7 +290,7 @@ pub fn run(all_args: []const []const u8) u8 {
             }
             const conversion = format[i];
             i += 1;
-            const value = argument(args, &arg_index);
+            const value = argument(args, if (chosen) |*k| k else &arg_index);
             switch (conversion) {
                 's', 'b' => {
                     spec.push('s');
@@ -338,6 +351,7 @@ pub fn run(all_args: []const []const u8) u8 {
                 else => return bad(),
             }
         }
+        arg_index = @max(arg_index, @min(before +| most, args.len));
         if (arg_index == before or arg_index == args.len) break;
     }
     return @intFromBool(failed);

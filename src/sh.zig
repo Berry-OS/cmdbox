@@ -1274,6 +1274,8 @@ pub fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!voi
     var dq_start_have = e.have;
     var dq_added = false;
     var saw_at_zero = false;
+    // ${x:+-p "$x"}: what is written in the word is split at $IFS as well, not only what its expansions give
+    const splits_literal = e.in_brace and e.split and !zsh_mode;
     if (!dq and raw.len > 0 and raw[0] == '~') {
         // tilde prefix
         var j: usize = 1;
@@ -1398,7 +1400,7 @@ pub fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!voi
                 i = @min(j + 1, raw.len);
             },
             ':' => {
-                e.addQ(":", dq);
+                if (splits_literal and !dq) e.addSplit(":") else e.addQ(":", dq);
                 if (dq) dq_added = true;
                 i += 1;
                 if (assign and !dq and i < raw.len and raw[i] == '~') {
@@ -1411,6 +1413,12 @@ pub fn expandInto(e: *Exp, raw: []const u8, dq_in: bool, assign: bool) ShErr!voi
                 }
             },
             else => {
+                if (splits_literal and !dq) {
+                    const n = @min(charLen(raw, i, true), raw.len - i);
+                    e.addSplit(raw[i..][0..n]);
+                    i += n;
+                    continue;
+                }
                 // plain literal: quoted flag false unless inside double quotes
                 e.cur.push(ch);
                 e.curq.push(dq);
@@ -5838,7 +5846,7 @@ pub fn traceText(text: []const u8) void {
     u.err(o.items);
 }
 
-const LocalSave = struct { name: []const u8, old: ?Var };
+const LocalSave = struct { name: []const u8, old: ?Var, editor: bool = false };
 var locals = u.Vec(LocalSave).init(A);
 
 var trap_return: ?[]const u8 = null;
@@ -5847,6 +5855,10 @@ var trap_return_depth: u32 = 0;
 pub fn isLocalHere(name: []const u8) bool {
     for (locals.items[local_base..]) |l| if (std.mem.eql(u8, l.name, name)) return true;
     return false;
+}
+/// A parameter of the line editor stays what it is, and has its old value again after the function.
+pub fn makeEditorLocal(name: []const u8, value: []const u8) void {
+    locals.push(.{ .name = own(name), .old = .{ .val = own(value) }, .editor = true });
 }
 /// zsh: a new parameter that goes away with the function; tied ones stay what they are.
 pub fn makeLocal(name0: []const u8) void {
@@ -5977,6 +5989,12 @@ pub fn callFunction(body0: *Node, argv: []const []const u8) u8 {
     while (locals.items.len > base) {
         const l = locals.items[locals.items.len - 1];
         locals.pop();
+        if (l.editor) {
+            _ = L.set(l.name, l.old.?.val);
+            freeVar(l.old.?);
+            A.free(l.name);
+            continue;
+        }
         restoreVar(l.name, l.old);
         if (l.old) |o| if (o.exported) u.setEnv(l.name, o.val);
         A.free(l.name);
@@ -6118,6 +6136,13 @@ fn execSimple(n: *Node, in_place: bool) u8 {
         var st: u8 = cmdsub_status;
         var shown: []const u8 = "";
         defer if (shown.len > 0) traceText(shown);
+        // zsh has the redirections in place while it assigns: x= 2>/dev/null
+        var early = u.Vec(Saved).init(A);
+        defer if (zsh_mode) restoreFds(&early);
+        if (zsh_mode and n.redirs.len > 0 and !applyRedirs(a, n.redirs, &early)) {
+            errCheck(1);
+            return 1;
+        }
         for (n.assigns) |as| {
             const plain = isPlainAssign(as) and !zsh_mode;
             const value = if (plain) expandOne(a, as.value, true) catch return if (last_status == 0) 1 else last_status else as.value;
@@ -6130,7 +6155,7 @@ fn execSimple(n: *Node, in_place: bool) u8 {
                 if (posix) giveUp(fatalCode()) else giveUpLine(1);
             }
         }
-        if (n.redirs.len > 0) {
+        if (n.redirs.len > 0 and !zsh_mode) {
             var saves = u.Vec(Saved).init(A);
             if (!applyRedirs(a, n.redirs, &saves)) st = 1;
             restoreFds(&saves);

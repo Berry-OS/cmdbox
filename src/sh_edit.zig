@@ -62,6 +62,8 @@ const Editor = struct {
     pos: usize = 0,
     row: usize = 0, // of the cursor, from the start of the prompt
     cols: usize = 80,
+    found: []const u8 = "", // what Page Up and Page Down showed last, and how much of it was typed
+    typed: usize = 0,
     at: usize = 0, // in the history; its length: the new line
     stash: []const u8 = "",
     tabbed: bool = false, // the last key was a Tab that did not help
@@ -497,8 +499,8 @@ const Editor = struct {
                             1, 7 => self.pos = 0,
                             4, 8 => self.pos = self.buf.items.len,
                             3 => self.remove(self.pos, self.next(self.pos)),
-                            5 => self.go(0),
-                            6 => self.go(self.host.historyCount()),
+                            5 => self.page(true),
+                            6 => self.page(false),
                             200 => self.paste(),
                             else => {},
                         }
@@ -545,6 +547,20 @@ const Editor = struct {
         self.insert(std.mem.trimEnd(u8, text.items, "\n"));
     }
 
+    /// Page Up and Page Down: the lines of the history that start like what was typed, with the cursor at the end.
+    fn page(self: *Editor, up: bool) void {
+        const at = self.pos;
+        const again = at == self.buf.items.len and self.typed <= at and std.mem.eql(u8, self.found, self.buf.items);
+        if (again) self.pos = self.typed else self.typed = at;
+        const old = self.at;
+        self.sameStart(up);
+        if (self.at == old) {
+            self.pos = at;
+            return;
+        }
+        self.pos = self.buf.items.len;
+        self.found = self.a.dupe(u8, self.buf.items) catch "";
+    }
     /// Lines of the history that start like the text before the cursor.
     fn sameStart(self: *Editor, up: bool) void {
         const pos = self.pos;

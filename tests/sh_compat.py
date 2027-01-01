@@ -1,16 +1,14 @@
 """Shell conformance: runs each script through `cmdbox sh` and `bash --posix` (as -c string,
-script file and stdin) and compares stdout and exit status.  Skipped when bash is missing.
+script file and stdin) and compares stdout and exit status.
+Without the real bash, with its recorded results (bash_reference.py).
 usage: sh_compat.py <cmdbox>"""
 import os, shutil, subprocess, sys, tempfile
 from pathlib import Path
+sys.dont_write_bytecode = True
+from bash_reference import Reference
 
 binary = str(Path(sys.argv[1]).resolve())
-if shutil.which('bash') and b'cmdbox' in subprocess.run(['bash', '--version'], capture_output=True).stdout:
-    print('skipped: bash is cmdbox itself, there is nothing to compare with')
-    sys.exit(0)
-if not shutil.which('bash'):
-    print('bash not available: shell comparison skipped')
-    sys.exit(0)
+ref = Reference('sh_compat')
 
 cases1 = [
 "cat <<EOF2\nhello $HOME\nEOF2\n",
@@ -297,18 +295,25 @@ def run(argv, text, mode, d):
 for c in cases:
     for mode in ('c', 'file', 'stdin'):
         checks += 1
-        with tempfile.TemporaryDirectory() as d:
-            r = run(['bash', '--posix'], c, mode, d)
+
+        def real():
+            with tempfile.TemporaryDirectory() as d:
+                r = run([ref.real, '--posix'], c, mode, d)
+                return r.stdout.replace(d.encode(), b'@D'), r.returncode
+        want = ref.want(mode + ':' + c, real)
+        if want is None:
+            continue
         with tempfile.TemporaryDirectory() as d:
             try:
                 b = run([binary, 'sh'], c, mode, d)
+                out = b.stdout.replace(d.encode(), b'@D')
             except subprocess.TimeoutExpired:
                 failures.append((mode, c, 'TIMEOUT'))
                 continue
-        if (r.stdout, r.returncode) != (b.stdout, b.returncode):
-            failures.append((mode, c, (r.returncode, r.stdout[:120]), (b.returncode, b.stdout[:120], b.stderr[:100])))
+        if want != (out, b.returncode):
+            failures.append((mode, c, (want[1], want[0][:120]), (b.returncode, out[:120], b.stderr[:100])))
 if failures:
     for f in failures[:20]:
         print('FAIL', f)
     sys.exit(1)
-print(f'{checks} shell conformance checks passed')
+print(f'{checks - ref.skipped} shell conformance checks passed' + ref.done())

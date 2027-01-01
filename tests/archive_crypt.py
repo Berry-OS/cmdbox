@@ -14,6 +14,9 @@ import tempfile
 import zlib
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+from reftools import reference
+
 try:
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 except ImportError:
@@ -24,6 +27,43 @@ binary = str(Path(sys.argv[1]).resolve())
 env = dict(os.environ, LC_ALL='C.UTF-8', TZ='UTC')
 checks = 0
 failures = []
+
+
+def split_zip(whole, stem, size):
+    """What `zip -s` makes of an archive: a mark, then the archive in pieces, with the number of the piece in the directory.
+    No header is cut in two."""
+    data = whole.read_bytes()
+    end = data.rindex(b'PK\5\6')
+    count, length, at = struct.unpack_from('<HII', data, end + 10)
+    entries, i = [], at
+    for _ in range(count):
+        n = 46 + sum(struct.unpack_from('<3H', data, i + 28))
+        entries.append(bytearray(data[i:i + n]))
+        i += n
+    disks = [bytearray(b'PK\7\x08')]
+    starts = [struct.unpack_from('<I', e, 42)[0] for e in entries] + [at]
+    for e, a, b in zip(entries, starts, starts[1:]):
+        head = 30 + sum(struct.unpack_from('<2H', data, a + 26))
+        if len(disks[-1]) + head > size:
+            disks.append(bytearray())
+        struct.pack_into('<H', e, 34, len(disks) - 1)
+        struct.pack_into('<I', e, 42, len(disks[-1]))
+        disks[-1] += data[a:a + head]
+        a += head
+        while a < b:
+            if len(disks[-1]) == size:
+                disks.append(bytearray())
+            part = data[a:min(b, a + size - len(disks[-1]))]
+            disks[-1] += part
+            a += len(part)
+    central = b''.join(entries)
+    if len(disks[-1]) + len(central) + 22 > size:
+        disks.append(bytearray())
+    last, offset = len(disks) - 1, len(disks[-1])
+    disks[-1] += central + struct.pack('<4s4H2IH', b'PK\5\6', last, last, count, count, len(central), offset, 0)
+    for k, disk in enumerate(disks):
+        Path(f'{stem}.zip' if k == last else f'{stem}.z{k + 1:02}').write_bytes(disk)
+    check(last > 1, 'several pieces')
 
 
 def run(*args, cwd=None, data=None):
@@ -264,7 +304,7 @@ def build_all(d):
     (src / 'a.txt').write_bytes(b'hello ' * 100)
     (src / 'rnd.bin').write_bytes(os.urandom(250000))
     (src / 'seq.txt').write_text(''.join(f'{i}\n' for i in range(40000)))
-    if shutil.which('zip'):
+    if reference('zip'):
         subprocess.run(['zip', '-q', '-r', '-P', 'secret', 'zc.zip', 'src'], cwd=d, check=True)
         r = run('unzip', '-q', '-P', 'secret', '-d', 'o_zc', 'zc.zip', cwd=d)
         check(r.returncode == 0 and subprocess.run(['diff', '-r', 'src', 'o_zc/src'], cwd=d).returncode == 0, ('zipcrypto extract', r.stderr))
@@ -272,9 +312,15 @@ def build_all(d):
         check(r.returncode == 82, ('zipcrypto wrong password', r.returncode))
         r = run('unzip', '-t', 'zc.zip', cwd=d)
         check(r.returncode == 82 and b'password required' in r.stdout, ('zipcrypto without password', r.returncode))
-        check(subprocess.run(['unzip', '-tqq', '-P', 'secret', 'zc.zip'], cwd=d, capture_output=True).returncode == 0, 'Info-ZIP agrees on the sample')
+        if reference('unzip'):
+            check(subprocess.run(['unzip', '-tqq', '-P', 'secret', 'zc.zip'], cwd=d, capture_output=True).returncode == 0, 'Info-ZIP agrees on the sample')
         subprocess.run(['zip', '-q', '-r', '-s', '100k', 'sp.zip', 'src'], cwd=d, check=True)
         check((d / 'sp.z01').exists(), 'zip -s produced volumes')
+    else:
+        r = run('zip', '-q', '-r', 'whole.zip', 'src', cwd=d)
+        check(r.returncode == 0, ('zip', r.stderr))
+        split_zip(d / 'whole.zip', d / 'sp', 100 * 1024)
+    if (d / 'sp.zip').exists():
         r = run('unzip', '-q', '-d', 'o_sp', 'sp.zip', cwd=d)
         check(r.returncode == 0 and subprocess.run(['diff', '-r', 'src', 'o_sp/src'], cwd=d).returncode == 0, ('split zip extract', r.stderr))
         r = run('unzip', '-t', 'sp.zip', cwd=d)
@@ -286,7 +332,7 @@ def build_all(d):
         check(r.returncode == 0, ('zip -P ' + name, r.stderr))
         r = run('unzip', '-q', '-P', 'secret', '-d', 'o_' + name, name, cwd=d)
         check(r.returncode == 0 and subprocess.run(['diff', '-r', 'src', f'o_{name}/src'], cwd=d).returncode == 0, ('roundtrip ' + name, r.stderr))
-        if not opt and shutil.which('unzip'):
+        if not opt and reference('unzip'):
             check(subprocess.run(['unzip', '-tqq', '-P', 'secret', name], cwd=d, capture_output=True).returncode == 0, 'Info-ZIP reads cmdbox ZipCrypto')
         if opt and shutil.which('7z'):
             check(subprocess.run(['7z', 't', '-psecret', name], cwd=d, capture_output=True).returncode == 0, '7-Zip reads cmdbox ' + name)

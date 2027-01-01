@@ -18,6 +18,7 @@ bzip2 bunzip2 bzcat bzgrep bzegrep bzfgrep bzcmp bzdiff bzless bzmore bzip2recov
 xzfgrep xzcmp xzdiff xzless xzmore zstd zstdcat zstdmt zstdgrep zstdless zip unzip zipinfo zipgrep funzip tar gtar time
 curl wget less more cmp diff tree cpio sed""".split()
 
+RECORDED = 1798718400  # 2026-12-31 12:00 UTC
 
 def tree(root):
     os.makedirs(root + '/t/sub/.git'); os.makedirs(root + '/t/empty'); os.makedirs(root + '/t/a b')
@@ -27,6 +28,12 @@ def tree(root):
             f.write(text)
     os.symlink('../a.c', root + '/t/sub/link'); os.symlink('nowhere', root + '/t/dead'); os.symlink('..', root + '/t/sub/up'); os.symlink('sub', root + '/t/dirlink')
     os.link(root + '/t/a.c', root + '/t/hard'); os.mkfifo(root + '/t/fifo')
+    # the day the answers were recorded: dates show in the output of find, zipinfo and tree
+    # (folders stay new: some cases ask for those of today)
+    for folder, dirs, files in os.walk(root):
+        for path in (f'{folder}/{name}' for name in files + dirs):
+            if os.path.islink(path) or not os.path.isdir(path):
+                os.utime(path, (RECORDED, RECORDED), follow_symlinks=False)
     for name, when in {'t/a.c': 1700000000, 't/a.h': 1600000000, 't/sub/b.c': 1650000000, 't/a b/d.txt': 1500000000}.items():
         os.utime(f'{root}/{name}', (when, when))
     os.chmod(root + '/t/a.h', 0o600)

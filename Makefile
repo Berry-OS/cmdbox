@@ -64,9 +64,11 @@ check: build
 	python3 tests/bash_applet.py zig-out/bin/cmdbox
 	python3 tests/bash_interactive.py zig-out/bin/cmdbox
 	python3 tests/zsh_compat.py zig-out/bin/cmdbox -e
+	python3 tests/zsh_functions.py zig-out/bin/cmdbox
 	python3 tests/zsh_interactive.py zig-out/bin/cmdbox
 	python3 tests/gawk_compat.py zig-out/bin/cmdbox
 	python3 tests/replace_compat.py zig-out/bin/cmdbox
+	python3 tests/blk_compat.py zig-out/bin/cmdbox
 	python3 tests/curl_options.py zig-out/bin/cmdbox
 	python3 tests/jobctl_compat.py zig-out/bin/cmdbox
 	python3 tests/jobctl_compat.py zig-out/bin/cmdbox bash

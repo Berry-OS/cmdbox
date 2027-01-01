@@ -1633,8 +1633,9 @@ pub const Parser = struct {
     fn isAssignWord(w: []const u8) ?usize {
         var i: usize = 0;
         if (zsh and w.len > 1 and std.ascii.isDigit(w[0])) {
-            // 0=name, 1=x
+            // 0=name, 1=x, 1+=y
             while (i < w.len and std.ascii.isDigit(w[i])) i += 1;
+            if (i + 1 < w.len and w[i] == '+') i += 1;
             return if (i < w.len and w[i] == '=') i else null;
         }
         if (w.len == 0 or !(std.ascii.isAlphabetic(w[0]) or w[0] == '_')) return null;

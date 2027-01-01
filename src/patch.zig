@@ -1036,12 +1036,12 @@ fn choose(p: *const Patch, rev: usize) ?[]const u8 {
     const old = &p.side[rev];
     const new = &p.side[1 - rev];
     if (p.rename or p.copy) return if (old.name != null and u.stat(old.name.?, false) == null and new.name != null and u.stat(new.name.?, false) != null) new.name else old.name;
-    var names = [3]?[]const u8{ old.name, new.name, p.index };
+    // "Index:" counts only without the other two
+    var names = [3]?[]const u8{ old.name, new.name, if (old.name == null and new.name == null) p.index else null };
     var there: [3]bool = @splat(false);
     var all: [3]bool = @splat(false);
     for (&names, 0..) |*n, i| if (n.*) |x| {
         if (dangerous(x)) {
-            if (o.verbose or !(i == 1 and names[0] != null and u.same(x, names[0].?)) and false) say("Ignoring potentially dangerous file name {s}\n", .{quoted(x)});
             n.* = null;
             continue;
         }
@@ -1052,6 +1052,8 @@ fn choose(p: *const Patch, rev: usize) ?[]const u8 {
         there[i] = u.stat(x, false) != null;
         all[i] = true;
     };
+    // the original says so of the last name of the header only, also with -s
+    if (p.side[1].name orelse p.side[0].name) |x| if (dangerous(x)) tell("Ignoring potentially dangerous file name {s}\n", .{quoted(x)});
     if (best(&names, &there)) |i| return names[i];
     if (old.absent > 0) { // a new file: where most of the directories are there already
         var least: usize = 1 << 30;
@@ -1168,15 +1170,15 @@ fn one(p: *Patch, given: ?[]const u8) bool {
     const total = p.hunks.items.len;
     const r: usize = @intFromBool(rev);
     var name = given orelse choose(p, r) orelse {
-        tell("can't find file to patch at input line {d}\n", .{p.line});
-        tell("Perhaps you {s} -p or --strip option?\n", .{if (o.strip == null) "should have used the" else "used the wrong"});
+        say("can't find file to patch at input line {d}\n", .{p.line});
+        say("Perhaps you {s} -p or --strip option?\n", .{if (o.strip == null) "should have used the" else "used the wrong"});
         tell("The text leading up to this was:\n--------------------------\n", .{});
         for (text[p.header .. p.line - 1]) |l| tell("|{s}", .{l});
         tell("--------------------------\n", .{});
         if (o.force or o.batch) u.out("No file to patch.  Skipping patch.\n") else {
             _ = ask("File to patch: ");
             _ = ask("Skip this patch? [y] ");
-            tell("Skipping patch.\n", .{});
+            say("Skipping patch.\n", .{});
         }
         if (total > 0) tell("{d} out of {d} hunk{s} ignored\n", .{ total, total, plural(total) });
         return total == 0;

@@ -140,6 +140,41 @@ keys('hist_ignore_dups', ['true', 'true', 'true', 'fc -l 1 > f', 'p $(wc -l < f)
 keys('hist_ignore_space', [' true a', 'true b', 'fc -ln 1 > f', 'read -r x < f; p $x'], '[true b]', rc='HISTSIZE=100; setopt histignorespace\n')
 keys('up-line-or-search', ['true abc', 'echo x', ('tr', '\x1bOA', '\x01', 'p ')], '[true][abc]', rc="bindkey '^[OA' up-line-or-beginning-search\nautoload -U up-line-or-beginning-search; zle -N up-line-or-beginning-search\n")
 keys('history-beginning-search', ['true abc', 'echo x', ('true', '\x10', '\x01', 'p ')], '[true][abc]', rc="bindkey '^P' history-beginning-search-backward\n")
+PGUP, PGDN = ESC + '[5~', ESC + '[6~'
+OLD = ['true abc', 'echo x', 'true def', 'echo y']
+# history-search-end from the shell itself, without the directory of functions
+END = ("fpath=(); autoload -Uz history-search-end\nfor i in back for; do zle -N history-beginning-search-${i}ward-end history-search-end; done\n"
+       "bindkey '^[[5~' history-beginning-search-backward-end '^[[6~' history-beginning-search-forward-end\n")
+for what, rc in [('history-search-end', END)] + ([] if real else [('page up', ''), ('page up in vi mode', 'bindkey -v\n')]):
+    if real:
+        rc = rc.replace('fpath=(); ', '')
+    P0 = "bindkey '^A' beginning-of-line\n" + rc if 'vi' not in what else rc + "bindkey '^A' beginning-of-line\n"
+    keys(what, [*OLD, ('tr', PGUP, '\x01', 'p ')], '[true][def]', rc=P0)
+    keys(what + ': twice, cursor at the end', [*OLD, ('tr', PGUP, PGUP, 'Z', '\x01', 'p ')], '[true][abcZ]', rc=P0)
+    keys(what + ': and down', [*OLD, ('tr', PGUP, PGUP, PGDN, '\x01', 'p ')], '[true][def]', rc=P0)
+    keys(what + ': back to what was typed', [*OLD, ('tr', PGUP, PGDN, '\x01', 'p ')], '[tr]', rc=P0)
+    keys(what + ': no more', [*OLD, ('tr', PGUP, PGUP, PGUP, '\x01', 'p ')], '[true][abc]', rc=P0)
+    keys(what + ': nothing typed', [*OLD, (PGUP, PGUP, '\x01', 'p ')], '[true][def]', rc=P0)
+if not real:
+    for a, b in ((ESC + '[H', ESC + '[F'), (ESC + 'OH', ESC + 'OF'), (ESC + '[1~', ESC + '[4~')):
+        keys('home and end ' + a[1:], [(' ab', a, 'p', b, 'c')], '[abc]')
+        keys('home and end in vi mode ' + a[1:], [(' ab', a, 'p', b, 'c')], '[abc]', rc='bindkey -v\n')
+        keys('home and end in vi command mode ' + a[1:], [('xp ab', ESC, a, 'x', b, 'ac')], '[abc]', rc='bindkey -v; KEYTIMEOUT=1\n')
+    keys('delete', [('p abc', LEFT, LEFT, DEL)], '[ac]')
+    keys('delete in vi mode', [('p abc', LEFT, LEFT, DEL)], '[ac]', rc='bindkey -v\n')
+    keys('page up: a binding of the user', [('p a', PGUP)], '[ab]', rc="w() { LBUFFER+=b }\nzle -N w\nbindkey '^[[5~' w\n")
+    # functions of zsh that the shell has itself
+    N = 'fpath=()\n'
+    keys('own select-word-style', [('p a/b/c', '\x17', 'd')], '[a/b/d]', rc=N + 'autoload -Uz select-word-style; select-word-style bash\n')
+    keys('own edit-command-line', [('x', '\x0f')], '[edited]', rc=N + "autoload -Uz edit-command-line; zle -N edit-command-line; bindkey '^O' edit-command-line\ned() { echo p edited > $1 }; EDITOR=ed\n")
+    keys('own bracketed-paste-magic', [('p http://x/?a\\&b', '\x1b[200~=1\x1b[201~')], '[http://x/?a&b=1]', rc=N + 'setopt nonomatch; autoload -Uz bracketed-paste-magic url-quote-magic; zle -N bracketed-paste bracketed-paste-magic; zle -N self-insert url-quote-magic\n')
+    keys('own url-quote-magic', ['true', ('p http://x/?a&b',)], '[http://x/?a&b]', rc=N + 'setopt nonomatch; autoload -Uz url-quote-magic; zle -N self-insert url-quote-magic\n')
+    keys('own surround', [('p "a b"', ESC, 'h', "cs\"'", 'A c')], '[a b][c]', rc='bindkey -v; KEYTIMEOUT=1\n' + N + 'autoload -Uz surround; zle -N change-surround surround; bindkey -a cs change-surround\n')
+    keys('own select-quoted', [('p "a b"', ESC, 'h', 'ci"', 'z')], '[z]', rc='bindkey -v; KEYTIMEOUT=1\n' + N + "autoload -Uz select-quoted; zle -N select-quoted; bindkey -M viopp 'i\"' select-quoted\n")
+    keys('own smart-insert-last-word', ['true word 1', ('p ', '\x0f')], '[word]', rc=N + "autoload -Uz smart-insert-last-word; zle -N smart-insert-last-word; bindkey '^O' smart-insert-last-word\n")
+    keys('own cdr', ['cd /usr; cd /tmp; cd /', 'cdr 2; p $PWD'], '[/usr]', rc=N + "autoload -Uz chpwd_recent_dirs cdr add-zsh-hook; add-zsh-hook chpwd chpwd_recent_dirs; zstyle ':chpwd:*' recent-dirs-file $HOME/recent\n")
+keys('MARK stays with the history', ['true abc', ('p x', '\x0f', UP, '\x18\x18')], '[3]', rc="m() { MARK=CURSOR }; w() { BUFFER=\"p $MARK\" }\nzle -N m; zle -N w\nbindkey '^O' m '^X^X' w\n")
+keys('local MARK and CURSOR', [('p abc', LEFT, '\x0f')], '[abc][0][4]', rc="g() { MARK=1 CURSOR=2 }; f() { local MARK=$MARK CURSOR=$CURSOR; g; CURSOR=MARK; BUFFER[CURSOR+2]='' }\nw() { f; BUFFER=\"p abc $MARK $CURSOR\" }\nzle -N w\nbindkey '^O' w\n")
 # keys and widgets
 keys('bindkey -s', [('\x0f',)], '[macro]', rc="bindkey -s '^O' 'p macro'\n")
 keys('widget with BUFFER', [('abc', '\x18\x18')], '[abc]', rc="w() { BUFFER=\"p $BUFFER\"; CURSOR=$#BUFFER }\nzle -N w\nbindkey '^X^X' w\n")
