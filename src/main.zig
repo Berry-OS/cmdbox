@@ -154,6 +154,7 @@ pub const applets = [_]Applet{
     a("lsusb", @import("pci.zig").lsusb),
     a("passwd", @import("passwd.zig").passwd),
     a("chpasswd", @import("passwd.zig").chpasswd),
+    a("su", @import("su.zig").su),
     a("arping", @import("nettools3.zig").arping),
     a("rdate", @import("nettools3.zig").rdate),
     a("whois", @import("nettools3.zig").whois),
@@ -349,9 +350,17 @@ pub fn findApplet(name: []const u8) ?*const fn (args: []const []const u8) u8 {
 pub fn main(init: std.process.Init.Minimal) u8 {
     util.raw_argv = init.args.vector;
     util.raw_env = init.environ.block.slice;
-    _ = locale.setlocale(locale.LC_ALL, "");
     const argv = util.raw_argv;
+    if (argv.len == 0) return 127;
     var self_name = util.basename(std.mem.sliceTo(argv[0], 0));
+    // A copy that is setuid is for su alone, whatever name it is started by.
+    const linux = std.os.linux;
+    if ((linux.geteuid() != linux.getuid() or linux.getegid() != linux.getgid()) and !std.mem.eql(u8, self_name, "su")) {
+        const gid = linux.getgid();
+        const uid = linux.getuid();
+        if (linux.setresgid(gid, gid, gid) != 0 or linux.setresuid(uid, uid, uid) != 0) return 126;
+    }
+    _ = locale.setlocale(locale.LC_ALL, "");
     // a login shell is started as "-bash"
     if (self_name.len > 1 and self_name[0] == '-') self_name = self_name[1..];
 

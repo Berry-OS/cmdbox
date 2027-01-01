@@ -14,7 +14,7 @@ const c = @cImport({
     @cInclude("time.h");
 });
 
-extern fn crypt(key: [*:0]const u8, salt: [*:0]const u8) ?[*:0]u8;
+pub extern fn crypt(key: [*:0]const u8, salt: [*:0]const u8) ?[*:0]u8;
 
 // ---------------------------------------------------------------- files
 
@@ -23,14 +23,14 @@ fn rootPath(root: []const u8, p: []const u8) []const u8 {
     return u.allocPrint(u.alloc, "{s}{s}", .{ root, p }) catch p;
 }
 
-fn splitFields(line: []const u8) [][]const u8 {
+pub fn splitFields(line: []const u8) [][]const u8 {
     var out = u.Vec([]const u8).init(u.alloc);
     var it = std.mem.splitScalar(u8, line, ':');
     while (it.next()) |f| out.push(f);
     return out.items;
 }
 
-fn joinFields(f: []const []const u8) []const u8 {
+pub fn joinFields(f: []const []const u8) []const u8 {
     var o = u.Vec(u8).init(u.alloc);
     for (f, 0..) |x, i| {
         if (i > 0) o.push(':');
@@ -39,7 +39,7 @@ fn joinFields(f: []const []const u8) []const u8 {
     return o.items;
 }
 
-fn writeAtomic(path: []const u8, data: []const u8) bool {
+pub fn writeAtomic(path: []const u8, data: []const u8) bool {
     const tmp = u.allocPrint(u.alloc, "{s}+", .{path}) catch return false;
     const st = u.stat(path, true);
     const fd_rc = u.open(u.zstr(tmp), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, if (st) |s0| @intCast(s0.mode & 0o7777) else 0o600);
@@ -64,14 +64,14 @@ fn writeAtomic(path: []const u8, data: []const u8) bool {
     return true;
 }
 
-const Acct = struct {
+pub const Acct = struct {
     root: []const u8 = "",
     passwd_data: []const u8 = "",
     shadow_data: []const u8 = "",
     shadow_exists: bool = false,
 };
 
-fn loadAcct(root: []const u8) Acct {
+pub fn loadAcct(root: []const u8) Acct {
     var a = Acct{ .root = root };
     a.passwd_data = mnt.readFile(rootPath(root, "/etc/passwd")) orelse "";
     if (mnt.readFile(rootPath(root, "/etc/shadow"))) |d| {
@@ -81,7 +81,7 @@ fn loadAcct(root: []const u8) Acct {
     return a;
 }
 
-fn findLine(data: []const u8, name: []const u8) ?[]const u8 {
+pub fn findLine(data: []const u8, name: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |l| {
         if (l.len == 0 or l[0] == '#') continue;
@@ -91,7 +91,7 @@ fn findLine(data: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn replaceLine(data: []const u8, name: []const u8, new_line: []const u8) []const u8 {
+pub fn replaceLine(data: []const u8, name: []const u8, new_line: []const u8) []const u8 {
     var o = u.Vec(u8).init(u.alloc);
     var found = false;
     var it = std.mem.splitScalar(u8, data, '\n');
@@ -114,7 +114,7 @@ fn replaceLine(data: []const u8, name: []const u8, new_line: []const u8) []const
     return o.items;
 }
 
-fn today() i64 {
+pub fn today() i64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.REALTIME, &ts);
     return @divTrunc(@as(i64, @intCast(ts.sec)), 86400);
@@ -131,7 +131,7 @@ fn randomSalt(n: usize) []const u8 {
     return buf;
 }
 
-const Algo = enum { des, md5, sha256, sha512, blowfish };
+pub const Algo = enum { des, md5, sha256, sha512, blowfish };
 
 fn parseAlgo(s: []const u8) ?Algo {
     var up: [16]u8 = undefined;
@@ -146,7 +146,7 @@ fn parseAlgo(s: []const u8) ?Algo {
     return null;
 }
 
-fn hashPassword(pw: []const u8, algo: Algo, rounds: ?u32) ?[]const u8 {
+pub fn hashPassword(pw: []const u8, algo: Algo, rounds: ?u32) ?[]const u8 {
     var salt: []const u8 = undefined;
     switch (algo) {
         .des => salt = randomSalt(2),
@@ -162,7 +162,7 @@ fn hashPassword(pw: []const u8, algo: Algo, rounds: ?u32) ?[]const u8 {
 }
 
 // ---------------------------------------------------------------- terminal input
-fn readPassword(prompt: []const u8) ?[]const u8 {
+pub fn readPassword(prompt: []const u8) ?[]const u8 {
     var fd: i32 = 0;
     var tty_open = false;
     if (c.isatty(0) != 0) {
