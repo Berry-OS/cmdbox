@@ -10,6 +10,7 @@ const Crc64 = @import("crc32.zig").Crc64;
 const g = @import("getopt.zig");
 const lz = @import("lzmacodec.zig");
 const bulk = @import("bulk.zig");
+const processors = @import("rgpool.zig").processors;
 
 const CheckKind = enum(u8) { none = 0, crc32 = 1, crc64 = 4, sha256 = 10 };
 
@@ -294,23 +295,22 @@ fn isLzmaAlone(h: []const u8) bool {
 }
 
 // ---------------------------------------------------------------- compression
-const Level = struct { dict: u32, nice: usize, depth: usize, lazy: bool };
-
-fn levelParams(level: u8, extreme: bool) Level {
+fn levelParams(level: u8, extreme: bool) lz.EncOptions {
     const dicts = [_]u32{ 256 << 10, 1 << 20, 2 << 20, 4 << 20, 4 << 20, 8 << 20, 8 << 20, 16 << 20, 32 << 20, 64 << 20 };
-    var l = Level{ .dict = dicts[@min(level, 9)], .nice = 32, .depth = 8, .lazy = false };
-    switch (level) {
-        0, 1 => l = .{ .dict = l.dict, .nice = 16, .depth = 4, .lazy = false },
-        2 => l = .{ .dict = l.dict, .nice = 32, .depth = 8, .lazy = false },
-        3 => l = .{ .dict = l.dict, .nice = 48, .depth = 16, .lazy = true },
-        4, 5, 6 => l = .{ .dict = l.dict, .nice = 64, .depth = 32, .lazy = true },
-        else => l = .{ .dict = l.dict, .nice = 128, .depth = 64, .lazy = true },
-    }
+    const dict = dicts[@min(level, 9)];
     if (extreme) {
-        l.nice = @min(l.nice * 2, 273);
-        l.depth *= 4;
+        const nice: usize = if (level == 3 or level == 5) 192 else 273;
+        return .{ .dict_size = dict, .nice_len = nice, .depth = if (nice == 192) 112 else 512, .optimal = true };
     }
-    return l;
+    return switch (level) {
+        0, 1 => .{ .dict_size = dict, .nice_len = 128, .depth = if (level == 0) 4 else 8, .lazy = true },
+        2 => .{ .dict_size = dict, .nice_len = 273, .depth = 24, .lazy = true },
+        3 => .{ .dict_size = dict, .nice_len = 273, .depth = 48, .lazy = true },
+        else => blk: {
+            const nice: usize = if (level == 4) 16 else if (level == 5) 32 else 64;
+            break :blk .{ .dict_size = dict, .nice_len = nice, .depth = 16 + nice / 2, .optimal = true };
+        },
+    };
 }
 
 /// What goes in and out during compression.
@@ -352,35 +352,194 @@ const Pipe = struct {
     }
 };
 
-fn compressXz(pipe: *Pipe, level: Level) XzError!void {
+/// The input in blocks that do not depend on each other, each one compressed by its own process.
+const Blocks = struct {
+    const Slot = struct { in: []align(std.heap.page_size_min) u8, out: []align(std.heap.page_size_min) u8, len: usize = 0, pid: i32 = 0 };
+    /// At the start of `out`: where the finished block is, and its entry for the index.
+    const Result = extern struct { start: u64, end: u64, unpadded: u64 };
+    const room = 64; // for the result and the block header
+
+    fn sizeFor(opt: lz.EncOptions) usize {
+        return @max(3 * @as(usize, opt.dict_size), 1 << 20);
+    }
+    /// How many blocks to work on at a time; 1 = better no blocks at all.
+    fn workers(wanted: usize, opt: lz.EncOptions) usize {
+        const n = if (wanted == 0) processors() else wanted;
+        if (n == 1) return 1;
+        const each = 2 * sizeFor(opt) + 12 * @as(usize, opt.dict_size);
+        return std.math.clamp(bulk.budget() / each, 1, n);
+    }
+
+    const Out = struct {
+        buf: []u8,
+        at: usize,
+        fn put(ctx: *anyopaque, data: []const u8) lz.Error!void {
+            const self: *Out = @ptrCast(@alignCast(ctx));
+            if (data.len > self.buf.len - self.at) return error.Io;
+            @memcpy(self.buf[self.at..][0..data.len], data);
+            self.at += data.len;
+        }
+    };
+    fn pack(s: *const Slot, options: lz.EncOptions, kind: CheckKind) XzError!void {
+        var opt = options;
+        if (s.len < opt.dict_size) opt.dict_size = @max(4096, std.math.ceilPowerOfTwoAssert(u32, @intCast(s.len)));
+        const data = s.in[0..s.len];
+        var enc = try lz.Encoder.initBlock(data, opt);
+        defer enc.deinit();
+        try enc.begin();
+        var out = Out{ .buf = s.out, .at = room };
+        try lz.lzma2Encode(&enc, &out, Out.put);
+        const packed_len = out.at - room;
+        try Out.put(&out, u.zeros[0 .. (4 - packed_len % 4) % 4]);
+        var check = Check{ .kind = kind };
+        check.update(data);
+        var cb: [32]u8 = undefined;
+        try Out.put(&out, cb[0..check.final(&cb)]);
+        // with the sizes, so that a decoder can work on several blocks too
+        var h = u.Vec(u8).init(u.alloc);
+        defer h.deinit();
+        h.pushSlice(&.{ 0, 0xC0 });
+        pushVli(&h, packed_len);
+        pushVli(&h, s.len);
+        h.pushSlice(&.{ 0x21, 1, dictToProp(opt.dict_size) });
+        h.pushN(0, (4 - h.items.len % 4) % 4);
+        h.items[0] = @intCast(h.items.len / 4);
+        var c: [4]u8 = undefined;
+        std.mem.writeInt(u32, &c, Crc32.hash(h.items), .little);
+        h.pushSlice(&c);
+        const start = room - h.items.len;
+        @memcpy(s.out[start..room], h.items);
+        const res: *Result = @ptrCast(s.out.ptr);
+        res.* = .{ .start = start, .end = out.at, .unpadded = h.items.len + packed_len + Check.size(kind) };
+    }
+
+    fn launch(s: *Slot, opt: lz.EncOptions, kind: CheckKind) XzError!void {
+        const parent = linux.getpid();
+        const pid = linux.fork();
+        if (!u.ok(pid)) return pack(s, opt, kind);
+        if (pid == 0) {
+            partial = null; // the file is not ours to remove
+            _ = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.KILL), 0, 0, 0);
+            if (linux.getppid() != parent) linux.exit_group(1);
+            pack(s, opt, kind) catch linux.exit_group(1);
+            linux.exit_group(0);
+        }
+        s.pid = @intCast(pid);
+    }
+    /// Wait for the block, and write it.
+    fn collect(s: *Slot, pipe: *Pipe, index: *u.Vec(u8)) XzError!void {
+        if (s.pid != 0) {
+            var status: u32 = 0;
+            while (u.errno(linux.waitpid(s.pid, &status, 0)) == .INTR) {}
+            s.pid = 0;
+            if (status != 0) return error.NoMem;
+        }
+        const res: *const Result = @ptrCast(s.out.ptr);
+        try Pipe.sink(pipe, s.out[@intCast(res.start)..@intCast(res.end)]);
+        pushVli(index, res.unpadded);
+        pushVli(index, s.len);
+        s.len = 0;
+    }
+    fn map(len: usize) XzError![]align(std.heap.page_size_min) u8 {
+        const rc = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
+        if (!u.ok(rc)) return error.NoMem;
+        return @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(rc))[0..len];
+    }
+
+    /// Returns the number of blocks.
+    fn run(pipe: *Pipe, opt: lz.EncOptions, n: usize, index: *u.Vec(u8)) XzError!u64 {
+        const size = sizeFor(opt);
+        const kind = pipe.check.kind;
+        pipe.check.kind = .none; // the blocks have their own
+        var slots = u.Vec(Slot).init(u.alloc);
+        defer {
+            for (slots.items) |s| {
+                if (s.pid != 0) { // after an error
+                    _ = linux.kill(s.pid, .KILL);
+                    var status: u32 = 0;
+                    while (u.errno(linux.waitpid(s.pid, &status, 0)) == .INTR) {}
+                }
+                _ = linux.munmap(s.in.ptr, s.in.len);
+                _ = linux.munmap(s.out.ptr, s.out.len);
+            }
+            slots.deinit();
+        }
+        var count: u64 = 0;
+        var eof = false;
+        while (!eof) {
+            const at: usize = @intCast(count % n);
+            if (at == slots.items.len) {
+                const in = try map(size);
+                // what does not get smaller is stored, with 3 bytes for 64 KiB at most
+                slots.push(.{ .in = in, .out = map(size + size / 4096 + 4096) catch |e| {
+                    _ = linux.munmap(in.ptr, in.len);
+                    return e;
+                } });
+            }
+            const s = &slots.items[at];
+            if (s.len > 0) try collect(s, pipe, index);
+            var len: usize = 0;
+            while (len < size) {
+                const k = try Pipe.source(pipe, s.in[len..]);
+                if (k == 0) {
+                    eof = true;
+                    break;
+                }
+                len += k;
+            }
+            if (len == 0) break;
+            s.len = len;
+            count += 1;
+            if (eof and count == 1) try pack(s, opt, kind) else try launch(s, opt, kind);
+        }
+        // the oldest first
+        for (0..slots.items.len) |i| {
+            const s = &slots.items[@intCast((count + i) % slots.items.len)];
+            if (s.len > 0) try collect(s, pipe, index);
+        }
+        return count;
+    }
+};
+
+/// All of the input as one block, read bit by bit. Returns the number of blocks: 0 without input.
+fn oneBlock(pipe: *Pipe, opt: lz.EncOptions, index: *u.Vec(u8)) XzError!u64 {
     const kind = pipe.check.kind;
-    var enc = try lz.Encoder.init(.{ .ctx = pipe, .read = Pipe.source }, .{ .dict_size = level.dict, .nice_len = level.nice, .depth = level.depth, .lazy = level.lazy });
+    var enc = try lz.Encoder.init(.{ .ctx = pipe, .read = Pipe.source }, opt);
     defer enc.deinit();
+    if (enc.data.len == 0) return 0;
+    const dict = if (enc.eof and enc.data.len < opt.dict_size) std.math.ceilPowerOfTwoAssert(u32, @intCast(enc.data.len)) else opt.dict_size;
+    const dprop = dictToProp(@max(dict, 4096));
+    var bh = [_]u8{ 2, 0, 0x21, 1, dprop, 0, 0, 0, 0, 0, 0, 0 };
+    std.mem.writeInt(u32, bh[8..12], Crc32.hash(bh[0..8]), .little);
+    try Pipe.sink(pipe, &bh);
+    const start = pipe.written;
+    enc.opt.dict_size = @intCast(dictFromProp(dprop).?);
+    try enc.begin();
+    try lz.lzma2Encode(&enc, pipe, Pipe.sink);
+    const comp_len = pipe.written - start;
+    try Pipe.sink(pipe, u.zeros[0..@intCast((4 - (comp_len % 4)) % 4)]);
+    var cb: [32]u8 = undefined;
+    const n = pipe.check.final(&cb);
+    try Pipe.sink(pipe, cb[0..n]);
+    pushVli(index, bh.len + comp_len + Check.size(kind));
+    pushVli(index, pipe.read);
+    return 1;
+}
+
+fn compressXz(pipe: *Pipe, opt: lz.EncOptions, threads: usize) XzError!void {
+    const kind = pipe.check.kind;
     var hdr = [_]u8{ 0xFD, '7', 'z', 'X', 'Z', 0, 0, @intFromEnum(kind), 0, 0, 0, 0 };
     std.mem.writeInt(u32, hdr[8..12], Crc32.hash(hdr[6..8]), .little);
     try Pipe.sink(pipe, &hdr);
+    var entries = u.Vec(u8).init(u.alloc);
+    defer entries.deinit();
+    const n = Blocks.workers(threads, opt);
+    const count = if (n > 1) try Blocks.run(pipe, opt, n, &entries) else try oneBlock(pipe, opt, &entries);
     var index = u.Vec(u8).init(u.alloc);
+    defer index.deinit();
     index.push(0);
-    pushVli(&index, @intFromBool(enc.data.len > 0));
-    if (enc.data.len > 0) {
-        // block header
-        const dict = if (enc.eof and enc.data.len < level.dict) std.math.ceilPowerOfTwoAssert(u32, @intCast(enc.data.len)) else level.dict;
-        const dprop = dictToProp(@max(dict, 4096));
-        var bh = [_]u8{ 2, 0, 0x21, 1, dprop, 0, 0, 0, 0, 0, 0, 0 };
-        std.mem.writeInt(u32, bh[8..12], Crc32.hash(bh[0..8]), .little);
-        try Pipe.sink(pipe, &bh);
-        const start = pipe.written;
-        enc.opt.dict_size = @intCast(dictFromProp(dprop).?);
-        try enc.begin();
-        try lz.lzma2Encode(&enc, pipe, Pipe.sink);
-        const comp_len = pipe.written - start;
-        try Pipe.sink(pipe, u.zeros[0..@intCast((4 - (comp_len % 4)) % 4)]);
-        var cb: [32]u8 = undefined;
-        const n = pipe.check.final(&cb);
-        try Pipe.sink(pipe, cb[0..n]);
-        pushVli(&index, bh.len + comp_len + Check.size(kind));
-        pushVli(&index, pipe.read);
-    }
+    pushVli(&index, count);
+    index.pushSlice(entries.items);
     index.pushN(0, (4 - (index.items.len % 4)) % 4);
     var c: [4]u8 = undefined;
     std.mem.writeInt(u32, &c, Crc32.hash(index.items), .little);
@@ -397,14 +556,13 @@ fn compressXz(pipe: *Pipe, level: Level) XzError!void {
     try pipe.flush();
 }
 
-fn compressLzma(pipe: *Pipe, level: Level) XzError!void {
-    const props = lz.Props{};
-    var enc = try lz.Encoder.init(.{ .ctx = pipe, .read = Pipe.source }, .{ .dict_size = level.dict, .nice_len = level.nice, .depth = level.depth, .lazy = level.lazy, .props = props });
+fn compressLzma(pipe: *Pipe, opt: lz.EncOptions) XzError!void {
+    var enc = try lz.Encoder.init(.{ .ctx = pipe, .read = Pipe.source }, opt);
     defer enc.deinit();
     try enc.begin();
     var h: [13]u8 = undefined;
-    h[0] = props.byte();
-    std.mem.writeInt(u32, h[1..5], level.dict, .little);
+    h[0] = opt.props.byte();
+    std.mem.writeInt(u32, h[1..5], opt.dict_size, .little);
     std.mem.writeInt(u64, h[5..13], std.math.maxInt(u64), .little);
     try Pipe.sink(pipe, &h);
     try lz.lzmaEncode(&enc, pipe, Pipe.sink);
@@ -423,6 +581,7 @@ const Cfg = struct {
     verbose: bool = false,
     level: u8 = 6,
     extreme: bool = false,
+    threads: usize = 0, // 0 = as many as there are processors
     format: Format = .auto,
     check: CheckKind = .crc64,
     suffix: ?[]const u8 = null,
@@ -440,7 +599,6 @@ fn wmsg(cfg: *const Cfg, comptime fmt: []const u8, args: anytype) void {
     if (cfg.quiet > 0) return;
     u.errf("{s}: " ++ fmt ++ "\n", .{cfg.prog} ++ args);
 }
-
 
 /// Decode everything readable from `in_fd` to `out_fd` (or discard). Returns error on bad data.
 fn decodeAll(cfg: *const Cfg, in_fd: i32, out_fd: i32, discard: bool, info_out: ?*StreamInfo) XzError!void {
@@ -719,7 +877,7 @@ fn processFile(cfg: *const Cfg, name: []const u8) u8 {
             defer pipe.buf.deinit();
             const dest = u.allocPrint(u.alloc, "{s}{s}", .{ name, suffix }) catch return 1;
             if (!to_stdout) pipe.out = create(cfg, dest) orelse return 1;
-            const r = if (fmt == .lzma) compressLzma(&pipe, lvl) else compressXz(&pipe, lvl);
+            const r = if (fmt == .lzma) compressLzma(&pipe, lvl) else compressXz(&pipe, lvl, cfg.threads);
             r catch |e| {
                 msg(cfg, "{s}: {s}", .{ if (pipe.trouble.len > 0 and pipe.trouble[0] == 'W') (if (to_stdout) "(stdout)" else dest) else disp, if (pipe.trouble.len > 0) pipe.trouble else errText(e) });
                 if (!to_stdout) abandon(pipe.out);
@@ -963,7 +1121,14 @@ fn runAs(args: []const []const u8, prog_name: []const u8) u8 {
             'q' => cfg.quiet += 1,
             'v' => cfg.verbose = true,
             'e' => cfg.extreme = true,
-            'T', 'M', 'Q' => {},
+            'T' => {
+                const v = it.val.?;
+                cfg.threads = std.fmt.parseInt(u16, if (std.mem.startsWith(u8, v, "+")) v[1..] else v, 10) catch {
+                    u.errf("{s}: {s}: Value is not a non-negative decimal integer\n", .{ name, v });
+                    return 1;
+                };
+            },
+            'M', 'Q' => {},
             'h', 'H' => {
                 u.outf("Usage: {s} [OPTION]... [FILE]...\nCompress or decompress .xz and .lzma files.\n", .{name});
                 return 0;

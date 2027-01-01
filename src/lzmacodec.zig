@@ -5,17 +5,18 @@
 const std = @import("std");
 const u = @import("util.zig");
 const bulk = @import("bulk.zig");
+const opti = @import("lzmaopt.zig");
 
 pub const Error = error{ Corrupt, Truncated, Unsupported, NoMem, Io };
 
 // ---------------------------------------------------------------- shared model
 const PROB_INIT: u16 = 1024;
 const NUM_STATES = 12;
-const POS_STATES_MAX = 16;
+pub const POS_STATES_MAX = 16;
 const MATCH_MIN = 2;
-const MATCH_MAX = 273;
+pub const MATCH_MAX = 273;
 
-const LenProbs = struct {
+pub const LenProbs = struct {
     choice: u16 = PROB_INIT,
     choice2: u16 = PROB_INIT,
     low: [POS_STATES_MAX][8]u16 = [_][8]u16{[_]u16{PROB_INIT} ** 8} ** POS_STATES_MAX,
@@ -41,7 +42,7 @@ pub const Props = struct {
     }
 };
 
-const Model = struct {
+pub const Model = struct {
     props: Props,
     literal: []u16,
     is_match: [NUM_STATES][POS_STATES_MAX]u16,
@@ -70,6 +71,12 @@ const Model = struct {
         m.props = props;
         m.literal = u.alloc.alloc(u16, @as(usize, 0x300) << @intCast(props.lc + props.lp)) catch return error.NoMem;
         m.reset();
+    }
+
+    pub inline fn literalProbs(m: *const Model, pos_in_dict: u64, prev: u8) []u16 {
+        const lc: u5 = @intCast(m.props.lc);
+        const lp_mask = (@as(u64, 1) << @intCast(m.props.lp)) - 1;
+        return m.literal[0x300 * ((@as(usize, @intCast(pos_in_dict & lp_mask)) << lc) + (prev >> @intCast(8 - lc))) ..][0..0x300];
     }
 
     fn reset(m: *Model) void {
@@ -625,10 +632,21 @@ const RangeEnc = struct {
     }
 };
 
-fn distSlot(dist: u32) u32 {
+pub fn distSlot(dist: u32) u32 {
     if (dist < 4) return dist;
     const hb: u32 = 31 - @clz(dist);
     return (hb << 1) | ((dist >> @intCast(hb - 1)) & 1);
+}
+
+/// How many bytes are the same at `a` and `b`, at most `max`.
+pub inline fn common(d: []const u8, a: usize, b: usize, max: usize) usize {
+    var n: usize = 0;
+    while (n + 8 <= max) : (n += 8) {
+        const x = std.mem.readInt(u64, d[a + n ..][0..8], .little) ^ std.mem.readInt(u64, d[b + n ..][0..8], .little);
+        if (x != 0) return n + @ctz(x) / 8;
+    }
+    while (n < max and d[a + n] == d[b + n]) n += 1;
+    return n;
 }
 
 // ---------------------------------------------------------------- encoder
@@ -637,6 +655,7 @@ pub const EncOptions = struct {
     nice_len: usize = 64,
     depth: usize = 32,
     lazy: bool = true,
+    optimal: bool = false, // binary trees and the cheapest way (lzmaopt.zig); `lazy` is not used then
     props: Props = .{},
 };
 
@@ -660,9 +679,10 @@ pub const Encoder = struct {
     hash_shift: u5 = 0,
     prev_mask: usize = 0,
     inserted: usize = 0,
+    parser: ?*opti.Parser = null,
 
     /// What has to be there from the current position on: an LZMA2 chunk.
-    const ahead = (1 << 21) + 16;
+    const ahead = (1 << 21) + opti.reach;
 
     /// Reads the first part of the input. The dictionary may still be made smaller after that,
     /// if this was all; then comes begin().
@@ -672,7 +692,15 @@ pub const Encoder = struct {
         try self.fill();
         return self;
     }
+    /// All of the input is there already.
+    pub fn initBlock(data: []const u8, opt: EncOptions) Error!Encoder {
+        return .{ .opt = opt, .m = try Model.init(opt.props), .rc = RangeEnc.init(), .src = undefined, .buf = &.{}, .data = data, .eof = true };
+    }
     pub fn begin(self: *Encoder) Error!void {
+        if (self.opt.optimal) {
+            self.parser = try opti.Parser.create(self.opt.nice_len, self.opt.depth, self.data.len, self.opt.dict_size);
+            return;
+        }
         const len = @min(self.data.len, self.opt.dict_size);
         var hbits: u5 = 16;
         while (hbits < 24 and (@as(usize, 1) << hbits) < len) hbits += 1;
@@ -698,12 +726,17 @@ pub const Encoder = struct {
     /// Make sure that enough input follows `pos`; returns where that position is now.
     fn slide(self: *Encoder, pos: usize) Error!usize {
         if (self.eof or self.data.len - pos >= ahead) return pos;
-        self.insertUpTo(pos);
+        if (self.parser == null) self.insertUpTo(pos);
         const delta = pos - self.opt.dict_size;
         const rest = self.data[delta..];
         u.move(u8, self.buf, rest);
         self.data = self.buf[0..rest.len];
         self.base += delta;
+        if (self.parser) |p| {
+            p.slide(delta);
+            try self.fill();
+            return pos - delta;
+        }
         self.prev_base = (self.prev_base + delta) & self.prev_mask;
         self.inserted -= delta;
         const d: i32 = @intCast(delta);
@@ -715,6 +748,7 @@ pub const Encoder = struct {
     }
 
     pub fn deinit(self: *Encoder) void {
+        if (self.parser) |p| p.destroy();
         u.alloc.free(self.head);
         u.alloc.free(self.prev);
         u.alloc.free(self.buf);
@@ -738,17 +772,6 @@ pub const Encoder = struct {
 
     const Match = struct { len: usize = 0, dist: usize = 0 }; // dist is 0-based
 
-    fn matchLen(self: *const Encoder, a: usize, b: usize, max: usize) usize {
-        var n: usize = 0;
-        const d = self.data;
-        while (n + 8 <= max) : (n += 8) {
-            const x = std.mem.readInt(u64, d[a + n ..][0..8], .little) ^ std.mem.readInt(u64, d[b + n ..][0..8], .little);
-            if (x != 0) return n + @ctz(x) / 8;
-        }
-        while (n < max and d[a + n] == d[b + n]) n += 1;
-        return n;
-    }
-
     fn findMatch(self: *Encoder, pos: usize) Match {
         var best = Match{};
         const remaining = self.data.len - pos;
@@ -765,7 +788,7 @@ pub const Encoder = struct {
             const c: usize = @intCast(cand);
             if (c >= pos or @as(isize, cand) < lowest) break;
             if (self.data[c + best.len] == self.data[pos + best.len] or best.len == 0) {
-                const l = self.matchLen(c, pos, max);
+                const l = common(self.data, c, pos, max);
                 if (l > best.len) {
                     best = .{ .len = l, .dist = pos - c - 1 };
                     if (l >= self.opt.nice_len or l == max) break;
@@ -780,15 +803,12 @@ pub const Encoder = struct {
 
     fn encLiteral(self: *Encoder, pos: usize, pos_in_dict: u64) void {
         const m = self.m;
-        const lc: u5 = @intCast(m.props.lc);
-        const lp_mask: u64 = (@as(u64, 1) << @intCast(m.props.lp)) - 1;
         const pb_mask: u64 = (@as(u64, 1) << @intCast(m.props.pb)) - 1;
         const pos_state: usize = @intCast(pos_in_dict & pb_mask);
         const st: usize = m.state;
         self.rc.bit(&m.is_match[st][pos_state], 0);
-        const prev: u32 = if (pos_in_dict == 0) 0 else self.data[pos - 1];
-        const base: usize = 0x300 * ((@as(usize, @intCast(pos_in_dict & lp_mask)) << lc) + (prev >> @intCast(8 - @as(u5, lc))));
-        const probs = m.literal[base .. base + 0x300];
+        const prev: u8 = if (pos_in_dict == 0) 0 else self.data[pos - 1];
+        const probs = m.literalProbs(pos_in_dict, prev);
         const byte: u32 = self.data[pos];
         var sym: u32 = 1;
         if (st >= 7) {
@@ -872,10 +892,28 @@ pub const Encoder = struct {
         m.state = if (st < 7) 8 else 11;
     }
 
+    /// One byte, the same as at the last distance.
+    fn encShortRep(self: *Encoder, pos_in_dict: u64) void {
+        const m = self.m;
+        const pos_state: usize = @intCast(pos_in_dict & ((@as(u64, 1) << @intCast(m.props.pb)) - 1));
+        const st: usize = m.state;
+        self.rc.bit(&m.is_match[st][pos_state], 1);
+        self.rc.bit(&m.is_rep[st], 1);
+        self.rc.bit(&m.is_rep_g0[st], 0);
+        self.rc.bit(&m.is_rep0_long[st][pos_state], 0);
+        m.state = if (st < 7) 9 else 11;
+    }
+
     /// Encode one symbol at `pos`; returns bytes consumed.
     fn encodeStep(self: *Encoder, pos: usize, limit: usize) usize {
         const m = self.m;
         const pid = self.base + pos;
+        if (self.parser) |p| {
+            const s = p.symbol(m, self.data, pos, self.base, self.opt.dict_size);
+            p.wrote(s, @intCast(pid & ((@as(u64, 1) << @intCast(m.props.pb)) - 1)));
+            if (s.back == opti.literal) self.encLiteral(pos, pid) else if (s.back >= 4) self.encMatch(s.back - 4, s.len, pid) else if (s.len == 1) self.encShortRep(pid) else self.encRep(s.back, s.len, pid);
+            return s.len;
+        }
         const remaining = limit - pos;
         const max = @min(MATCH_MAX, remaining);
         // rep candidates
@@ -887,7 +925,7 @@ pub const Encoder = struct {
                 const d = @as(usize, m.reps[i]) + 1;
                 if (d > pid or d > self.opt.dict_size) continue;
                 if (max < 2) continue;
-                const l = self.matchLen(pos - d, pos, max);
+                const l = common(self.data, pos - d, pos, max);
                 if (l > best_rep_len) {
                     best_rep_len = l;
                     best_rep_idx = i;
@@ -921,14 +959,7 @@ pub const Encoder = struct {
         if (pid > 0 and m.state >= 7) {
             const d = @as(usize, m.reps[0]) + 1;
             if (d <= pid and self.data[pos - d] == self.data[pos]) {
-                const pb_mask: u64 = (@as(u64, 1) << @intCast(m.props.pb)) - 1;
-                const pos_state: usize = @intCast(pid & pb_mask);
-                const st: usize = m.state;
-                self.rc.bit(&m.is_match[st][pos_state], 1);
-                self.rc.bit(&m.is_rep[st], 1);
-                self.rc.bit(&m.is_rep_g0[st], 0);
-                self.rc.bit(&m.is_rep0_long[st][pos_state], 0);
-                m.state = if (st < 7) 9 else 11;
+                self.encShortRep(pid);
                 return 1;
             }
         }
@@ -996,6 +1027,7 @@ pub fn lzma2Encode(enc: *Encoder, ctx: *anyopaque, out: OutFn) Error!void {
                 first = false;
             }
             enc.m.reset();
+            if (enc.parser) |x| x.forget();
             need_state_reset = true;
         }
     }
@@ -1009,7 +1041,7 @@ pub fn lzmaEncode(enc: *Encoder, ctx: *anyopaque, out: OutFn) Error!void {
     while (true) {
         pos = try enc.slide(pos);
         if (pos == enc.data.len) break;
-        const stop = if (enc.eof) enc.data.len else enc.data.len - 2 * MATCH_MAX;
+        const stop = if (enc.eof) enc.data.len else enc.data.len - opti.reach;
         while (pos < stop) {
             pos += enc.encodeStep(pos, enc.data.len);
             if (enc.rc.out.items.len > 1 << 16) {

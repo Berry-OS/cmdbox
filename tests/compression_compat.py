@@ -72,6 +72,19 @@ for k in range(600):
     process=run([binary,'xz'],['-dc'],lzma.compress(data,format=lzma.FORMAT_ALONE))
     checks+=1
     if process.returncode or process.stdout!=data:failures.append(('lzma',k,process))
+# compression: what comes out has to be right, and about as small as what liblzma makes of it
+here=Path(__file__).resolve().parent.parent/'src'
+source=b''.join(f.read_bytes() for f in sorted(here.glob('*.zig')))[:3000000]
+mixed=source[:400000]+rnd.randbytes(300000)+bytes(200000)+source[:1000000]+b'ab'*100000
+for level in ['-0','-1','-2','-3','-4','-5','-6','-9','-3e','-6e']:
+    preset=int(level[1])|(lzma.PRESET_EXTREME if level[2:] else 0)
+    for options in [['-T1'],['-T4'],['--format=lzma']]:
+        for kind,data in (('source',source),('mixed',mixed)):
+            process=run([binary,'xz'],[level,*options,'-c'],data)
+            checks+=1
+            best=len(lzma.compress(data,preset=preset)) if options==['-T1'] else None
+            if process.returncode or lzma.decompress(process.stdout)!=data:failures.append(('xz',level,options,kind,process.returncode,process.stderr))
+            elif best and len(process.stdout)>best*1.05:failures.append(('xz size',level,kind,len(process.stdout),best))
 for failure in failures:print('FAIL',repr(failure))
 print(f'{checks-len(failures)}/{checks} gzip/lzma interoperability/option checks passed')
 raise SystemExit(bool(failures))

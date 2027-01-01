@@ -193,6 +193,8 @@ pub const applets = [_]Applet{
     a("blkid", @import("blk.zig").blkid),
     a("lsblk", @import("blk.zig").lsblk),
     a("findmnt", @import("blk.zig").findmnt),
+    a("amixer", @import("alsa.zig").amixer),
+    a("alsactl", @import("alsa.zig").alsactl),
     a("pstree", @import("pstree.zig").run),
     a("top", @import("top.zig").run),
     a("xz", @import("xz.zig").xz),
